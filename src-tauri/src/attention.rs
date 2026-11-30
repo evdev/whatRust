@@ -88,6 +88,8 @@ struct Prefs {
     schedule: Option<Schedule>,
     time_zone: String,
     use_saved_gemini: bool,
+    auto_clear_resolved: bool,
+    include_outgoing: bool,
     excluded_chats: BTreeSet<String>,
     group_chats: BTreeSet<String>,
 }
@@ -101,6 +103,8 @@ impl Default for Prefs {
             schedule: None,
             time_zone: "UTC".into(),
             use_saved_gemini: false,
+            auto_clear_resolved: false,
+            include_outgoing: false,
             excluded_chats: BTreeSet::new(),
             group_chats: BTreeSet::new(),
         }
@@ -206,6 +210,7 @@ pub(crate) struct Message {
     from_me: bool,
     quoted_id: Option<String>,
     speaker: Option<String>,
+    group_context: Option<GroupContext>,
     kind: String,
     deleted: bool,
     unavailable: bool,
@@ -213,6 +218,30 @@ pub(crate) struct Message {
     expires_at: Option<u64>,
     edited_at: Option<u64>,
     incoming_revision: u64,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct GroupContext {
+    self_name: String,
+    self_identity_known: bool,
+    quote_known: bool,
+    mentions: Option<Vec<GroupPerson>>,
+    mentions_incomplete: bool,
+    quoted_author: Option<GroupPerson>,
+    quoted_text: String,
+    everyone: bool,
+    participants: Vec<GroupPerson>,
+    roster_incomplete: bool,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+struct GroupPerson {
+    id: String,
+    name: String,
+    aliases: Vec<String>,
+    is_self: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -246,11 +275,31 @@ struct Item {
     eligible_at: u64,
     vote: Option<String>,
     manual: bool,
+    #[serde(default)]
+    source_from_me: bool,
     review_close: bool,
     #[serde(default)]
     resolution_message: Option<TodoMessageRef>,
     #[serde(default)]
+    auto_resolved: bool,
+    #[serde(default)]
+    auto_resolved_message_time: Option<u64>,
+    #[serde(default)]
+    auto_resolution_evidence_id: Option<String>,
+    #[serde(default)]
+    acknowledged_time: u64,
+    #[serde(default)]
+    pending_resolution: Option<PendingResolution>,
+    #[serde(default)]
+    state_version: u64,
+    #[serde(default)]
+    source_evidence_known: bool,
+    #[serde(default)]
+    source_expires_at: Option<u64>,
+    #[serde(default)]
     user_due: bool,
+    #[serde(default)]
+    auto_invalidated: bool,
     moved_id: Option<String>,
     #[serde(default)]
     acknowledged_at: u64,
@@ -258,6 +307,29 @@ struct Item {
     correction: Option<String>,
     transfer: Option<Transfer>,
     undo: Option<Undo>,
+}
+
+impl Item {
+    fn allowed_direction(&self, include_outgoing: bool) -> bool {
+        include_outgoing || self.manual
+            || !(self.source_from_me || self.message.msg_id.starts_with("true_"))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct PendingResolution {
+    source_anchor: String,
+    source_message_id: String,
+    source_snippet: String,
+    #[serde(default)]
+    source_title: String,
+    #[serde(default)]
+    source_state_version: u64,
+    source_kind: Kind,
+    source_due: Option<u64>,
+    evidence_message_id: String,
+    evidence_revision: u64,
+    passage_anchor: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -279,6 +351,10 @@ struct Undo {
     review_close: bool,
     correction: Option<String>,
     acknowledged_at: u64,
+    #[serde(default)]
+    acknowledged_time: u64,
+    #[serde(default)]
+    auto_resolved: bool,
     #[serde(default)]
     unmute: bool,
     #[serde(default)]
@@ -549,6 +625,21 @@ pub fn delete_account(app: &AppHandle, id: &str) {
 
 fn prune(chat: &mut Chat, at: u64) -> bool {
     let mut changed = false;
+    for item in &mut chat.items {
+        if item.source_evidence_known && item.source_expires_at.is_some_and(|expiry| expiry <= at)
+            && !item.message.snippet.is_empty()
+        {
+            item.message.snippet.clear();
+            item.title.clear();
+            item.pending_resolution = None;
+            item.review_close = false;
+            if !item.manual && item.state == Status::Open {
+                item.state = Status::Review;
+                item.state_version += 1;
+            }
+            changed = true;
+        }
+    }
     for msg in &mut chat.messages {
         if !msg.deleted && msg.expires_at.is_some_and(|expiry| expiry <= at) {
             msg.deleted = true;
@@ -560,12 +651,20 @@ fn prune(chat: &mut Chat, at: u64) -> bool {
         }
         if msg.deleted {
             for item in &mut chat.items {
+                if item.pending_resolution.as_ref().is_some_and(|pending|
+                    pending.evidence_message_id == msg.message.msg_id
+                        || pending.source_message_id == msg.message.msg_id)
+                {
+                    item.pending_resolution = None;
+                    changed = true;
+                }
                 if item.message.msg_id == msg.message.msg_id && !item.message.snippet.is_empty() {
                     item.message.snippet.clear();
                     item.title.clear();
                     item.review_close = false;
                     if !item.manual && item.state == Status::Open {
                         item.state = Status::Review;
+                        item.state_version += 1;
                     }
                     changed = true;
                 }
@@ -581,18 +680,50 @@ fn prune(chat: &mut Chat, at: u64) -> bool {
             }
         }
     }
+    let deleted_ids: Vec<_> = chat
+        .messages
+        .iter()
+        .filter(|m| m.deleted)
+        .flat_map(|m| [m.message.msg_id.clone(), m.message.msg_token.clone()])
+        .collect();
+    for msg in &mut chat.messages {
+        if msg
+            .quoted_id
+            .as_ref()
+            .is_some_and(|id| deleted_ids.contains(id))
+        {
+            if let Some(group) = &mut msg.group_context {
+                if !group.quoted_text.is_empty() {
+                    group.quoted_text.clear();
+                    changed = true;
+                }
+            }
+        }
+    }
     // Keep a small overlapping context and compact tombstones for work the
     // user acted on. Pending revisions are never evicted as ordinary context.
     let old = chat.messages.len();
     let mut context = 0;
+    let retained_evidence: BTreeSet<_> = chat.items.iter()
+        .filter_map(|item| item.pending_resolution.as_ref().map(|pending| pending.evidence_message_id.clone()))
+        .collect();
     chat.messages.sort_by_key(|m| std::cmp::Reverse(m.at_ms));
     chat.messages.retain(|m| {
-        if m.incoming_revision > chat.checked {
+        if m.incoming_revision > chat.checked || retained_evidence.contains(&m.message.msg_id) {
             return true;
         }
         context += 1;
         context <= 24 && at.saturating_sub(m.at_ms) <= LOOKBACK
     });
+    for item in &mut chat.items {
+        if (item.auto_resolved || item.undo.as_ref().is_some_and(|undo| undo.auto_resolved))
+            && item.resolution_message.as_ref().is_some_and(|resolution|
+            !chat.messages.iter().any(|message| message.message.msg_id == resolution.msg_id && !message.deleted))
+        {
+            item.resolution_message = None;
+            changed = true;
+        }
+    }
     let count = chat.decisions.len();
     chat.decisions.retain(|d| {
         chat.messages
@@ -739,6 +870,12 @@ fn snapshot(
                 if !included && !item.manual {
                     continue;
                 }
+                if matches!(item.state, Status::Open | Status::Review)
+                    && item.transfer.is_none()
+                    && !item.allowed_direction(a.prefs.include_outgoing)
+                {
+                    continue;
+                }
                 let muted = !item.manual && c.muted.contains(&item.kind);
                 let actionable = item.state == Status::Open
                     && !muted
@@ -753,6 +890,11 @@ fn snapshot(
                                         && !m.deleted
                                         && m.incoming_revision > c.checked
                                         && m.at_ms >= item.message.msg_epoch.unwrap_or(0)
+                                        && (!id_chat.ends_with("@g.us")
+                                            || m.quoted_id.as_ref().is_some_and(|id| {
+                                                id == &item.message.msg_id
+                                                    || id == &item.message.msg_token
+                                            }))
                                 })
                                 && item.due_at.is_none_or(|due| due > at + HOUR)))
                     && (item.kind != Kind::Waiting || item.due_at.is_some_and(|when| at >= when));
@@ -764,6 +906,11 @@ fn snapshot(
                 let negatives = similar
                     .filter(|other| other.vote.as_deref() == Some("not_useful"))
                     .count();
+                let resolution_message = item.resolution_message.as_ref().filter(|resolution| {
+                    !item.auto_resolved || c.messages.iter().any(|message|
+                        message.message.msg_id == resolution.msg_id && !message.deleted
+                            && message.expires_at.is_none_or(|expiry| expiry > at))
+                });
                 items.push(serde_json::json!({
                     "id": item.id, "message": item.message, "title": item.title, "kind": item.kind,
                     "state": item.state, "due_at": item.due_at, "snooze_until": item.snooze_until,
@@ -771,7 +918,9 @@ fn snapshot(
                     "review_close": item.review_close, "muted": muted, "actionable": actionable,
                     "moved_id": item.moved_id, "mute_suggested": negatives >= 3 && !muted,
                     "moved_kind": item.transfer.as_ref().map(|t| t.kind),
-                    "resolution_message": item.resolution_message,
+                    "resolution_message": resolution_message,
+                    "auto_resolved": item.auto_resolved,
+                    "state_version": item.state_version,
                     "unavailable": item.message.snippet.is_empty(),
                     "rank": positives.saturating_sub(negatives).min(10), "can_undo": item.undo.is_some(),
                 }));
@@ -823,6 +972,48 @@ pub fn attention_list(window: Webview, app: AppHandle) -> Result<serde_json::Val
     snapshot(&app, &id, None)
 }
 
+fn invalidate_edited_resolution(item: &mut Item, message_id: &str) {
+    let matches_evidence = item.auto_resolution_evidence_id.as_deref() == Some(message_id)
+        || item.resolution_message.as_ref().is_some_and(|message| message.msg_id == message_id);
+    let undo_would_restore_closure = item.undo.as_ref().is_some_and(|undo| undo.auto_resolved);
+    if !matches_evidence || (!item.auto_resolved && !undo_would_restore_closure) {
+        return;
+    }
+    if item.auto_resolved {
+        item.state = Status::Review;
+    }
+    item.auto_resolved = false;
+    item.review_close = false;
+    item.resolution_message = None;
+    item.undo = None;
+    item.state_version += 1;
+}
+
+fn apply_source_edit(item: &mut Item, incoming: &Message) {
+    if item.manual || item.transfer.is_some() || item.message.msg_id != incoming.message.msg_id {
+        return;
+    }
+    item.pending_resolution = None;
+    item.message.snippet = incoming.message.snippet.clone();
+    item.source_evidence_known = true;
+    item.source_expires_at = incoming.expires_at;
+    if item.auto_resolved || item.undo.as_ref().is_some_and(|undo| undo.auto_resolved) {
+        item.auto_resolved = false;
+        item.undo = None;
+        item.resolution_message = None;
+        item.review_close = false;
+        if item.state == Status::Done {
+            item.state = Status::Review;
+        }
+    }
+    if item.state == Status::Open {
+        item.state = Status::Review;
+        item.review_close = false;
+        item.resolution_message = None;
+    }
+    item.state_version += 1;
+}
+
 fn merge_message(c: &mut Chat, mut incoming: Message, at: u64) {
     c.seen
         .retain(|_, (last, _)| at.saturating_sub(*last) <= LOOKBACK);
@@ -843,6 +1034,50 @@ fn merge_message(c: &mut Chat, mut incoming: Message, at: u64) {
     if version != 0 {
         c.edits.insert(source_id.clone(), (at, version));
     }
+    let previous_expiry = c.messages.iter()
+        .find(|message| message.message.msg_id == incoming.message.msg_id)
+        .and_then(|message| message.expires_at)
+        .or_else(|| c.items.iter().find(|item| item.message.msg_id == incoming.message.msg_id)
+            .and_then(|item| item.source_expires_at));
+    incoming.expires_at = match (incoming.expires_at, previous_expiry) {
+        (Some(incoming), Some(previous)) => Some(incoming.min(previous)),
+        (incoming, previous) => incoming.or(previous),
+    };
+    if !incoming.deleted {
+        if let Some(expiry) = incoming.expires_at {
+            let mut expiry_changed = false;
+            for message in &mut c.messages {
+                if message.message.msg_id == incoming.message.msg_id
+                    && message.expires_at.is_none_or(|old| expiry < old)
+                {
+                    message.expires_at = Some(expiry);
+                    expiry_changed = true;
+                }
+            }
+            for item in &mut c.items {
+                if item.message.msg_id == incoming.message.msg_id
+                    && item.source_expires_at.is_none_or(|old| expiry < old)
+                {
+                    item.source_expires_at = Some(expiry);
+                    if !incoming.unavailable && !item.message.snippet.is_empty() {
+                        item.source_evidence_known = true;
+                    }
+                    expiry_changed = true;
+                }
+            }
+            if expiry_changed {
+                c.revision += 1;
+                for message in &mut c.messages {
+                    if message.message.msg_id == incoming.message.msg_id {
+                        message.incoming_revision = c.revision;
+                    }
+                }
+                if c.pending_since == 0 {
+                    c.pending_since = at;
+                }
+            }
+        }
+    }
     let fingerprint = model::fingerprint(&incoming);
     if c.seen
         .get(&incoming.message.msg_id)
@@ -854,32 +1089,94 @@ fn merge_message(c: &mut Chat, mut incoming: Message, at: u64) {
         .messages
         .iter_mut()
         .find(|m| m.message.msg_id == incoming.message.msg_id);
+    if existing.is_none() && incoming.edited_at.is_some() && !incoming.deleted {
+        for item in &mut c.items {
+            invalidate_edited_resolution(item, &incoming.message.msg_id);
+            apply_source_edit(item, &incoming);
+        }
+    }
     c.seen
         .insert(incoming.message.msg_id.clone(), (at, fingerprint));
     if let Some(existing) = existing {
         if existing.deleted {
             return;
         }
+        if incoming.group_context.is_none() {
+            incoming.group_context = existing.group_context.clone();
+        }
+        if let Some(context) = &mut incoming.group_context {
+            if context.mentions.is_none() {
+                context.mentions = existing
+                    .group_context
+                    .as_ref()
+                    .and_then(|group| group.mentions.clone());
+            }
+        }
+        if incoming.quoted_id.is_none()
+            && incoming
+                .group_context
+                .as_ref()
+                .is_some_and(|g| !g.quote_known)
+        {
+            incoming.quoted_id = existing.quoted_id.clone();
+        }
+        let recipient_changed = incoming.edited_at.is_some()
+            && incoming
+                .group_context
+                .as_ref()
+                .and_then(|g| g.mentions.as_ref())
+                .map(|people| {
+                    people
+                        .iter()
+                        .map(|person| &person.id)
+                        .collect::<BTreeSet<_>>()
+                })
+                != existing
+                    .group_context
+                    .as_ref()
+                    .and_then(|g| g.mentions.as_ref())
+                    .map(|people| {
+                        people
+                            .iter()
+                            .map(|person| &person.id)
+                            .collect::<BTreeSet<_>>()
+                    })
+            || (incoming.edited_at.is_some() && incoming.quoted_id != existing.quoted_id)
+            || (incoming.edited_at.is_some()
+                && incoming
+                    .group_context
+                    .as_ref()
+                    .is_some_and(|g| g.quote_known)
+                && incoming
+                    .group_context
+                    .as_ref()
+                    .and_then(|g| g.quoted_author.as_ref())
+                    .map(|p| p.id.as_str())
+                    != existing
+                        .group_context
+                        .as_ref()
+                        .and_then(|g| g.quoted_author.as_ref())
+                        .map(|p| p.id.as_str()));
         if !incoming.deleted
             && existing.message.snippet == incoming.message.snippet
             && existing.unavailable == incoming.unavailable
             && existing.due_at == incoming.due_at
+            && !recipient_changed
         {
             return;
         }
         if !incoming.deleted
             && incoming.edited_at.is_some()
-            && incoming.message.snippet != existing.message.snippet
+            && (incoming.message.snippet != existing.message.snippet || recipient_changed)
         {
             for item in &mut c.items {
-                if !item.manual && item.message.msg_id == incoming.message.msg_id {
-                    item.message.snippet = incoming.message.snippet.clone();
-                    if item.state == Status::Open {
-                        item.state = Status::Review;
-                        item.review_close = false;
-                        item.resolution_message = None;
-                    }
+                if item.pending_resolution.as_ref().is_some_and(|pending|
+                    pending.evidence_message_id == incoming.message.msg_id)
+                {
+                    item.pending_resolution = None;
                 }
+                invalidate_edited_resolution(item, &incoming.message.msg_id);
+                apply_source_edit(item, &incoming);
             }
         }
         c.decisions
@@ -965,6 +1262,33 @@ pub(crate) fn attention_ingest(
                 attach_transcript(&app, &id, &mut m);
             }
             m.speaker = m.speaker.map(|s| clean(&s, 120));
+            if let Some(group) = &mut m.group_context {
+                group.self_name = clean(&group.self_name, 48);
+                group.quoted_text = clean(&group.quoted_text, 200);
+                if group.participants.len() > 12 {
+                    group.roster_incomplete = true;
+                }
+                group.participants.truncate(12);
+                if let Some(mentions) = &mut group.mentions {
+                    if mentions.len() > 12 {
+                        group.mentions_incomplete = true;
+                    }
+                    mentions.truncate(12);
+                }
+                for person in group
+                    .participants
+                    .iter_mut()
+                    .chain(group.mentions.iter_mut().flatten())
+                    .chain(group.quoted_author.iter_mut())
+                {
+                    person.id = clean(&person.id, 120);
+                    person.name = clean(&person.name, 48);
+                    person.aliases.truncate(2);
+                    for alias in &mut person.aliases {
+                        *alias = clean(alias, 48);
+                    }
+                }
+            }
             m.kind = clean(&m.kind, 24);
             m.quoted_id = m.quoted_id.filter(|q| q.len() <= 300);
             grouped.entry(chat_id).or_default().push(m);
@@ -1052,6 +1376,8 @@ fn remember(item: &mut Item) {
         review_close: item.review_close,
         correction: item.correction.clone(),
         acknowledged_at: item.acknowledged_at,
+        acknowledged_time: item.acknowledged_time,
+        auto_resolved: item.auto_resolved,
         unmute: false,
         user_due: item.user_due,
     });
@@ -1066,6 +1392,8 @@ fn restore(item: &mut Item) {
         item.review_close = undo.review_close;
         item.correction = undo.correction;
         item.acknowledged_at = undo.acknowledged_at;
+        item.acknowledged_time = undo.acknowledged_time;
+        item.auto_resolved = undo.auto_resolved;
         item.user_due = undo.user_due;
     }
 }
@@ -1113,9 +1441,19 @@ fn new_item(
         eligible_at: at,
         vote: None,
         manual: false,
+        source_from_me: false,
         review_close: false,
         resolution_message: None,
+        auto_resolved: false,
+        auto_resolved_message_time: None,
+        auto_resolution_evidence_id: None,
+        acknowledged_time: 0,
+        pending_resolution: None,
+        state_version: 0,
+        source_evidence_known: false,
+        source_expires_at: None,
         user_due: false,
+        auto_invalidated: false,
         moved_id: None,
         acknowledged_at: 0,
         correction: None,
@@ -1133,6 +1471,7 @@ pub fn attention_action(
     until: Option<u64>,
     message: Option<TodoMessageRef>,
     chat_id: Option<String>,
+    expected_version: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let account_id = remote(&window, &app)?;
     let note = transaction(&app, |tx, _| {
@@ -1174,9 +1513,12 @@ pub fn attention_action(
                     c.checked = c.revision;
                     c.pending_since = 0;
                     for item in &mut c.items {
+                        item.pending_resolution = None;
                         if !item.manual {
                             item.message.snippet.clear();
                             item.title.clear();
+                            item.resolution_message = None;
+                            item.review_close = false;
                         }
                     }
                     save_chat(tx, &account_id, key, &c)?;
@@ -1203,8 +1545,10 @@ pub fn attention_action(
                         && !matches!(i.state, Status::Moved | Status::Done)
                 }) {
                     remember(item);
+                    item.pending_resolution = None;
                     item.state = Status::Open;
                     item.manual = true;
+                    item.state_version += 1;
                     item.snooze_until = None;
                     item.vote = Some("useful".into());
                     item.correction = Some("missed".into());
@@ -1224,6 +1568,9 @@ pub fn attention_action(
         }
         let (key, mut c, index) = find_item(tx, &account_id, &id)?;
         let item = &mut c.items[index];
+        if expected_version.is_some_and(|version| version != item.state_version) {
+            return Err("item_changed".into());
+        }
         let mut note = None;
         if item.state == Status::Moved && action != "undo" {
             return Err("item_moved".into());
@@ -1242,6 +1589,8 @@ pub fn attention_action(
         if action != "undo" {
             remember(item);
         }
+        item.pending_resolution = None;
+        item.auto_invalidated = false;
         match action.as_str() {
             "done" | "already_handled" => {
                 item.state = Status::Done;
@@ -1253,6 +1602,8 @@ pub fn attention_action(
             "keep_open" | "reopen" => {
                 item.state = Status::Open;
                 item.acknowledged_at = c.revision;
+                item.acknowledged_time = at;
+                item.auto_resolved = false;
                 item.review_close = false;
             }
             "dismiss" | "not_useful" => {
@@ -1303,6 +1654,7 @@ pub fn attention_action(
             }
             _ => return Err("invalid_action".into()),
         }
+        item.state_version += 1;
         c.edit_revision += 1;
         save_chat(tx, &account_id, &key, &c)?;
         Ok(note)
@@ -1381,12 +1733,16 @@ pub fn attention_move(
     id: String,
     draft: TodoDraft,
     existing_id: Option<String>,
+    expected_version: Option<u64>,
 ) -> Result<serde_json::Value, String> {
     let account_id = remote(&window, &app)?;
     recover_moves(&app, &account_id)?;
     let transfer = transaction(&app, |tx, _| {
         let (key, mut c, index) = find_item(tx, &account_id, &id)?;
         let item = &mut c.items[index];
+        if expected_version.is_some_and(|version| version != item.state_version) {
+            return Err("item_changed".into());
+        }
         if item.state == Status::Moved {
             return Ok(None);
         }
@@ -1406,6 +1762,8 @@ pub fn attention_move(
             }
         };
         item.transfer = Some(t.clone());
+        item.pending_resolution = None;
+        item.state_version += 1;
         let source = item.message.clone();
         c.edit_revision += 1;
         save_chat(tx, &account_id, &key, &c)?;
@@ -1485,6 +1843,10 @@ pub struct Options {
     time_zone: String,
     use_saved_gemini: bool,
     #[serde(default)]
+    auto_clear_resolved: Option<bool>,
+    #[serde(default)]
+    include_outgoing: Option<bool>,
+    #[serde(default)]
     consent: bool,
     #[serde(default)]
     backfill_days: u64,
@@ -1532,6 +1894,9 @@ pub fn attention_configure(
             runtime.online.remove(&account_id);
             a.backfill_from = None;
             for (key, mut c) in chats(tx, &account_id)? {
+                for item in &mut c.items {
+                    item.pending_resolution = None;
+                }
                 c.messages.clear();
                 c.decisions.clear();
                 c.pending_since = 0;
@@ -1542,6 +1907,14 @@ pub fn attention_configure(
             a.backfill_from = Some(now().saturating_sub(options.backfill_days * DAY));
             a.partial = true;
         }
+        if options.enabled && options.auto_clear_resolved == Some(false) {
+            for (key, mut c) in chats(tx, &account_id)? {
+                for item in &mut c.items {
+                    item.pending_resolution = None;
+                }
+                save_chat(tx, &account_id, &key, &c)?;
+            }
+        }
         if a.prefs.schedule() != options.schedule || a.prefs.time_zone != options.time_zone {
             a.checked_slot.clear();
         }
@@ -1551,6 +1924,12 @@ pub fn attention_configure(
         a.prefs.schedule = Some(options.schedule);
         a.prefs.time_zone = options.time_zone;
         a.prefs.use_saved_gemini = options.use_saved_gemini;
+        if let Some(auto_clear) = options.auto_clear_resolved {
+            a.prefs.auto_clear_resolved = auto_clear;
+        }
+        if let Some(include_outgoing) = options.include_outgoing {
+            a.prefs.include_outgoing = include_outgoing;
+        }
         a.generation += 1;
         a.pause.clear();
         a.retry_at = 0;
@@ -1678,6 +2057,15 @@ struct Work {
     chat_id: String,
     chat: Chat,
     provider: Provider,
+    auto_clear: bool,
+    include_outgoing: bool,
+}
+
+fn work_is_current(work: &Work, chat: &Chat, account: &Account) -> bool {
+    let auto_clear = account.prefs.auto_clear_resolved && !account.partial && !account.has_gap;
+    chat.revision == work.chat.revision
+        && chat.edit_revision == work.chat.edit_revision
+        && auto_clear == work.auto_clear
 }
 
 fn current(app: &AppHandle, runtime: &Runtime, a: &Account, run: &Run) -> bool {
@@ -1724,13 +2112,21 @@ fn next_work(app: &AppHandle, run: &Run) -> Result<Option<Work>, String> {
         }
         if let Some((chat_id, raw)) = pending_chat(tx, run)? {
             let mut c: Chat = decode(raw)?;
-            if prune(&mut c, now()) {
+            let mut changed = prune(&mut c, now());
+            if !a.prefs.auto_clear_resolved || a.partial || a.has_gap {
+                for item in &mut c.items {
+                    changed |= item.pending_resolution.take().is_some();
+                }
+            }
+            if changed {
                 save_chat(tx, &run.id, &chat_id, &c)?;
             }
             Ok(Some(Work {
                 chat_id,
                 chat: c,
                 provider: a.prefs.provider,
+                auto_clear: a.prefs.auto_clear_resolved && !a.partial && !a.has_gap,
+                include_outgoing: a.prefs.include_outgoing,
             }))
         } else {
             if run.deferred.is_empty() {
@@ -1749,7 +2145,7 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
     let Some(work) = next_work(app, run)? else {
         return Ok(false);
     };
-    let (batch, prepared) = model::pack(&work.chat, work.provider);
+    let (batch, prepared) = model::pack_with_direction(&work.chat, work.provider, work.include_outgoing);
     let result = if let Some(Ok(req)) = &prepared {
         let reservation = transaction(app, |tx, runtime| {
             let mut a = account(tx, &run.id)?;
@@ -1829,11 +2225,15 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
             return Ok(false);
         }
         let mut c = chat(tx, &run.id, &work.chat_id)?;
-        if c.revision != work.chat.revision || c.edit_revision != work.chat.edit_revision {
+        if prune(&mut c, at) {
+            save_chat(tx, &run.id, &work.chat_id, &c)?;
+        }
+        let auto_clear = a.prefs.auto_clear_resolved && !a.partial && !a.has_gap;
+        if !work_is_current(&work, &c, &a) {
             defer = true;
             return Ok(true);
         }
-        model::apply(&mut c, &batch, &result.answers, work.provider, at)?;
+        model::apply_with_auto(&mut c, &batch, &result.answers, work.provider, at, auto_clear)?;
         c.checked = batch.through;
         c.pending_since = if c.checked < c.revision { at } else { 0 };
         prune(&mut c, at);
@@ -1907,10 +2307,1286 @@ mod tests {
                     Answer {
                         choice: (*choice).into(),
                         probability: *p,
+                        probabilities: BTreeMap::new(),
                     },
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn automatic_resolution_undo_and_evidence_edit() {
+        let source = message(1, "Please send the invoice.");
+        let evidence = message(2, "Here is the invoice.");
+        let mut item = new_item(source.message.clone(), "source:0".into(), Kind::Reply,
+            source.message.snippet.clone(), 1_000).unwrap();
+        item.state = Status::Done;
+        item.auto_resolved = true;
+        item.resolution_message = Some(evidence.message.clone());
+        remember(&mut item);
+        item.state = Status::Open;
+        item.auto_resolved = false;
+        item.acknowledged_time = 3_000;
+        restore(&mut item);
+        assert!(item.state == Status::Done);
+        assert!(item.auto_resolved);
+        assert_eq!(item.acknowledged_time, 0);
+
+        let mut chat = Chat::default();
+        merge_message(&mut chat, source, 1_000);
+        merge_message(&mut chat, evidence.clone(), 2_000);
+        chat.items.push(item);
+        let mut edited = evidence;
+        edited.message.snippet = "I will send it tomorrow.".into();
+        edited.edited_at = Some(4_000);
+        merge_message(&mut chat, edited, 4_000);
+        assert!(chat.items[0].state == Status::Review);
+        assert!(!chat.items[0].auto_resolved);
+        assert!(chat.items[0].resolution_message.is_none());
+    }
+
+    #[test]
+    fn attention_automatic_resolution_rechecks_queued_evidence() {
+        for correction in [false, true] {
+            let mut chat = Chat::default();
+            let source = message(1, "Please send the invoice.");
+            merge_message(&mut chat, source.clone(), 1_000);
+            let item = new_item(source.message, "source:0".into(), Kind::Reply,
+                "Please send the invoice.".into(), 1_000).unwrap();
+            chat.items.push(item);
+            chat.checked = chat.revision;
+            let mut sent = message(2, "Here is the invoice.");
+            sent.from_me = true;
+            sent.quoted_id = Some(chat.items[0].message.msg_id.clone());
+            merge_message(&mut chat, sent, 2_000);
+            merge_message(&mut chat, message(3, if correction { "Wrong file." } else { "Thanks." }), 3_000);
+            let first = model::prepare(&chat, 1);
+            model::apply_with_auto(&mut chat, &first,
+                &answers(&[("work_p1", "none", 0.99), ("close_o1", "p1", 0.99)]),
+                Provider::Openai, 4_000, true).unwrap();
+            assert!(chat.items[0].state == Status::Open);
+            assert!(chat.items[0].pending_resolution.is_some());
+            chat.checked = first.through;
+
+            // The candidate must survive storage and be offered in the next question.
+            chat = serde_json::from_str(&serde_json::to_string(&chat).unwrap()).unwrap();
+            let second = model::prepare(&chat, 1);
+            let question = second.questions.iter().find(|q| q.name == "close_o1").unwrap();
+            assert!(question.choices.iter().any(|(value, _)| value == "carried_1"));
+            let shared: serde_json::Value = serde_json::from_str(&second.input).unwrap();
+            assert_eq!(shared["carried_resolution_evidence"][0]["quoted_obligation"], "o1");
+            let choice = if correction { "open" } else { "carried_1" };
+            model::apply_with_auto(&mut chat, &second,
+                &answers(&[("work_p1", "no_reply_needed", 0.99), ("close_o1", choice, 0.99)]),
+                Provider::Openai, 5_000, true).unwrap();
+            assert!(chat.items[0].pending_resolution.is_none());
+            if correction {
+                assert!(chat.items[0].state == Status::Open);
+            } else {
+                assert!(chat.items[0].state == Status::Done);
+                assert!(chat.items[0].auto_resolved);
+                assert_eq!(chat.items[0].resolution_message.as_ref().unwrap().snippet, "Here is the invoice.");
+            }
+        }
+    }
+
+    #[test]
+    fn attention_candidate_is_discarded_when_a_batch_cannot_recheck_it() {
+        let mut chat = Chat::default();
+        let source = message(1, "Please send item one.");
+        merge_message(&mut chat, source.clone(), 1_000);
+        chat.items.push(new_item(source.message, "source:0".into(), Kind::Reply,
+            "Please send item one.".into(), 1_000).unwrap());
+        chat.checked = chat.revision;
+        let mut evidence = message(2, "Here is item one.");
+        evidence.from_me = true;
+        merge_message(&mut chat, evidence, 2_000);
+        merge_message(&mut chat, message(3, "Wrong file."), 3_000);
+        let first = model::prepare(&chat, 1);
+        model::apply_with_auto(&mut chat, &first,
+            &answers(&[("work_p1", "none", 0.99), ("close_o1", "p1", 0.99)]),
+            Provider::Openai, 4_000, true).unwrap();
+        assert!(chat.items[0].pending_resolution.is_some());
+        chat.checked = first.through;
+
+        for index in 4..=11 {
+            let newer = message(index, &format!("Please send item {index}."));
+            chat.items.push(new_item(newer.message, format!("source:{index}"), Kind::Reply,
+                format!("Please send item {index}."), index * 1_000).unwrap());
+        }
+        let second = model::prepare(&chat, 1);
+        assert!(!second.input.contains("carried_"));
+        model::apply_with_auto(&mut chat, &second, &BTreeMap::new(),
+            Provider::Openai, 12_000, true).unwrap();
+        assert!(chat.items[0].pending_resolution.is_none());
+        assert!(chat.items[0].state == Status::Open);
+    }
+
+    #[test]
+    fn attention_coverage_change_invalidates_in_flight_work() {
+        let chat = Chat::default();
+        let work = Work {
+            chat_id: "123@c.us".into(),
+            chat: Chat::default(),
+            provider: Provider::Openai,
+            auto_clear: true,
+            include_outgoing: false,
+        };
+        let mut account = Account::default();
+        account.prefs.auto_clear_resolved = true;
+        assert!(work_is_current(&work, &chat, &account));
+        account.partial = true;
+        assert!(!work_is_current(&work, &chat, &account));
+        account.partial = false;
+        account.has_gap = true;
+        assert!(!work_is_current(&work, &chat, &account));
+    }
+
+    #[test]
+    fn attention_same_batch_work_update_invalidates_closure_decision() {
+        let mut chat = Chat::default();
+        let source = message(1, "Send the invoice.");
+        merge_message(&mut chat, source.clone(), 1_000);
+        let anchor = format!("{}:0", source.message.msg_id);
+        chat.items.push(new_item(source.message, anchor, Kind::Reply,
+            "Send the invoice.".into(), 1_000).unwrap());
+        let mut evidence = message(2, "Here it is.");
+        evidence.from_me = true;
+        merge_message(&mut chat, evidence, 2_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply_with_auto(&mut chat, &batch, &answers(&[
+            ("work_p1", "reply", 0.99), ("link_p1", "o1", 0.99),
+            ("work_p2", "none", 0.99), ("close_o1", "p2", 0.99),
+        ]), Provider::Openai, 3_000, true).unwrap();
+        assert!(chat.items[0].state == Status::Open);
+        assert!(!chat.items[0].auto_resolved);
+    }
+
+    #[test]
+    fn attention_edited_evicted_evidence_invalidates_closure_and_reopen_undo() {
+        for reopened in [false, true] {
+            let mut chat = Chat::default();
+            let source = message(1, "Send the invoice.");
+            merge_message(&mut chat, source.clone(), 1_000);
+            let mut item = new_item(source.message, "source:0".into(), Kind::Reply,
+                "Send the invoice.".into(), 1_000).unwrap();
+            item.state = Status::Done;
+            item.auto_resolved = true;
+            item.auto_resolution_evidence_id = Some(message(2, "").message.msg_id);
+            if reopened {
+                remember(&mut item);
+                item.state = Status::Open;
+                item.auto_resolved = false;
+            }
+            chat.items.push(item);
+            let mut edit = message(2, "I will send it tomorrow.");
+            edit.edited_at = Some(4_000);
+            merge_message(&mut chat, edit, 4_000);
+            assert!(chat.items[0].state == if reopened { Status::Open } else { Status::Review });
+            assert!(chat.items[0].undo.is_none());
+            assert!(!chat.items[0].auto_resolved);
+        }
+    }
+
+    #[test]
+    fn attention_reopened_item_drops_evicted_resolution_excerpt() {
+        let mut chat = Chat::default();
+        let source = message(1, "Send the invoice.");
+        let evidence = message(2, "Here it is.");
+        let mut item = new_item(source.message, "source:0".into(), Kind::Reply,
+            "Send the invoice.".into(), 1_000).unwrap();
+        item.state = Status::Done;
+        item.auto_resolved = true;
+        item.auto_resolution_evidence_id = Some(evidence.message.msg_id.clone());
+        item.resolution_message = Some(evidence.message);
+        remember(&mut item);
+        item.state = Status::Open;
+        item.auto_resolved = false;
+        chat.items.push(item);
+        assert!(prune(&mut chat, 5_000));
+        assert!(chat.items[0].resolution_message.is_none());
+        restore(&mut chat.items[0]);
+        assert!(chat.items[0].auto_resolved);
+        assert!(chat.items[0].resolution_message.is_none());
+    }
+
+    #[test]
+    fn attention_late_expiry_metadata_is_preserved_across_replays_and_edits() {
+        let mut chat = Chat::default();
+        let source = message(1, "Send the invoice.");
+        merge_message(&mut chat, source.clone(), 1_000);
+        let mut item = new_item(source.message.clone(), "source:0".into(), Kind::Reply,
+            "Send the invoice.".into(), 1_000).unwrap();
+        item.source_evidence_known = true;
+        chat.items.push(item);
+        chat.checked = chat.revision;
+        let mut replay = source.clone();
+        replay.expires_at = Some(5_000);
+        merge_message(&mut chat, replay, 2_000);
+        assert_eq!(chat.messages[0].expires_at, Some(5_000));
+        assert_eq!(chat.items[0].source_expires_at, Some(5_000));
+        assert!(chat.revision > chat.checked);
+
+        let mut edit = source;
+        edit.edited_at = Some(3_000);
+        edit.message.snippet = "Send the revised invoice.".into();
+        merge_message(&mut chat, edit, 3_000);
+        assert_eq!(chat.messages[0].expires_at, Some(5_000));
+        assert_eq!(chat.items[0].source_expires_at, Some(5_000));
+        assert!(prune(&mut chat, 5_000));
+        assert!(chat.items[0].message.snippet.is_empty());
+    }
+
+    #[test]
+    fn attention_editing_a_resolved_source_reopens_automatic_work_for_review() {
+        for manual_done in [false, true] {
+            let mut chat = Chat::default();
+            let source = message(1, "Send the invoice.");
+            merge_message(&mut chat, source.clone(), 1_000);
+            let mut item = new_item(source.message.clone(), "source:0".into(), Kind::Reply,
+                "Send the invoice.".into(), 1_000).unwrap();
+            item.state = Status::Done;
+            item.auto_resolved = !manual_done;
+            chat.items.push(item);
+            let mut edit = source;
+            edit.edited_at = Some(3_000);
+            edit.message.snippet = "Send the corrected invoice.".into();
+            merge_message(&mut chat, edit, 3_000);
+            assert!(chat.items[0].state == if manual_done { Status::Done } else { Status::Review });
+            assert!(!chat.items[0].auto_resolved);
+        }
+    }
+
+    #[test]
+    fn attention_source_edit_does_not_change_a_pending_transfer() {
+        let mut chat = Chat::default();
+        let source = message(1, "Send the invoice.");
+        merge_message(&mut chat, source.clone(), 1_000);
+        let mut item = new_item(source.message.clone(), "source:0".into(), Kind::Reply,
+            "Send the invoice.".into(), 1_000).unwrap();
+        item.transfer = Some(Transfer {
+            operation: "transfer".into(),
+            kind: ItemKind::default(),
+            title: item.title.clone(),
+            due_at: None,
+            remind_at: None,
+            existing_id: None,
+        });
+        chat.items.push(item);
+        let mut edit = source;
+        edit.edited_at = Some(3_000);
+        edit.message.snippet = "Send the corrected invoice.".into();
+        merge_message(&mut chat, edit, 3_000);
+        assert!(chat.items[0].state == Status::Open);
+        assert_eq!(chat.items[0].message.snippet, "Send the invoice.");
+        assert!(chat.items[0].transfer.is_some());
+    }
+
+    #[test]
+    fn attention_automatic_resolution_guards_and_new_request() {
+        let mut chat = Chat::default();
+        let source = message(1, "Please send the invoice.");
+        merge_message(&mut chat, source.clone(), 1_000);
+        chat.items.push(new_item(source.message, "source:0".into(), Kind::Reply,
+            "Please send the invoice.".into(), 1_000).unwrap());
+        chat.checked = chat.revision;
+        let mut sent = message(2, "Here is the invoice.");
+        sent.from_me = true;
+        merge_message(&mut chat, sent, 2_000);
+        let batch = model::prepare(&chat, 1);
+        let decision = answers(&[("work_p1", "none", 0.99), ("close_o1", "p1", 0.99)]);
+        let mut preview = serde_json::from_str::<Chat>(&serde_json::to_string(&chat).unwrap()).unwrap();
+        model::apply_with_auto(&mut preview, &batch, &decision, Provider::Openai, 3_000, false).unwrap();
+        assert!(preview.items[0].state == Status::Open && preview.items[0].review_close);
+        model::apply_with_auto(&mut preview, &batch, &decision, Provider::Openai, 3_000, true).unwrap();
+        assert!(preview.items[0].state == Status::Open && preview.items[0].review_close);
+
+        let mut reopened = serde_json::from_str::<Chat>(&serde_json::to_string(&chat).unwrap()).unwrap();
+        reopened.items[0].acknowledged_time = 2_500;
+        model::apply_with_auto(&mut reopened, &batch, &decision, Provider::Openai, 3_000, true).unwrap();
+        assert!(reopened.items[0].state == Status::Open);
+        let mut same_time = serde_json::from_str::<Chat>(&serde_json::to_string(&chat).unwrap()).unwrap();
+        same_time.items[0].message.msg_epoch = Some(2_000);
+        let same_time_batch = model::prepare(&same_time, 1);
+        model::apply_with_auto(&mut same_time, &same_time_batch, &decision, Provider::Openai, 3_000, true).unwrap();
+        assert!(same_time.items[0].state == Status::Open);
+        assert!(same_time.items[0].review_close);
+        model::apply_with_auto(&mut chat, &batch, &decision, Provider::Openai, 3_000, true).unwrap();
+        assert!(chat.items[0].state == Status::Done);
+        chat.messages.iter_mut().find(|message| message.message.msg_id == "false_123@c.us_MESSAGE2")
+            .unwrap().expires_at = Some(3_500);
+        assert!(prune(&mut chat, 4_000));
+        assert!(chat.items[0].resolution_message.is_none());
+        assert_eq!(chat.items[0].auto_resolved_message_time, Some(2_000));
+        chat.checked = chat.revision;
+        merge_message(&mut chat, message(3, "Please resend the invoice."), 4_000);
+        let later = model::prepare(&chat, 1);
+        model::apply_with_auto(&mut chat, &later,
+            &answers(&[("work_p1", "reply", 0.99), ("link_p1", "o1", 0.99)]),
+            Provider::Openai, 5_000, true).unwrap();
+        assert_eq!(chat.items.len(), 2);
+        assert!(chat.items[0].state == Status::Done && chat.items[1].state == Status::Open);
+    }
+
+    #[test]
+    fn attention_automatic_resolution_checks_threshold_and_expiry() {
+        for (provider, score, should_close) in [
+            (Provider::Openai, 0.89, false),
+            (Provider::Openai, 0.90, true),
+            (Provider::Gemini, 0.96, false),
+            (Provider::Gemini, 0.97, true),
+            (Provider::Jev, 0.97, false),
+            (Provider::Jev, 0.98, true),
+        ] {
+            let mut chat = Chat::default();
+            let source = message(1, "Send the invoice.");
+            merge_message(&mut chat, source.clone(), 1_000);
+            chat.items.push(new_item(source.message, "source:0".into(), Kind::Reply,
+                "Send the invoice.".into(), 1_000).unwrap());
+            chat.checked = chat.revision;
+            let mut evidence = message(2, "Here it is.");
+            evidence.from_me = true;
+            merge_message(&mut chat, evidence, 2_000);
+            let batch = model::prepare(&chat, 1);
+            model::apply_with_auto(&mut chat, &batch,
+                &answers(&[("work_p1", "none", 0.99), ("close_o1", "p1", score)]),
+                provider, 3_000, true).unwrap();
+            assert_eq!(chat.items[0].state == Status::Done, should_close);
+        }
+        let mut chat = Chat::default();
+        let source = message(1, "Send the invoice.");
+        merge_message(&mut chat, source.clone(), 1_000);
+        chat.items.push(new_item(source.message, "source:0".into(), Kind::Reply,
+            "Send the invoice.".into(), 1_000).unwrap());
+        chat.checked = chat.revision;
+        let mut evidence = message(2, "Here it is.");
+        evidence.expires_at = Some(2_500);
+        merge_message(&mut chat, evidence, 2_000);
+        let batch = model::prepare(&chat, 1);
+        model::apply_with_auto(&mut chat, &batch,
+            &answers(&[("work_p1", "no_reply_needed", 0.99), ("close_o1", "p1", 0.99)]),
+            Provider::Openai, 3_000, true).unwrap();
+        assert!(chat.items[0].state == Status::Open);
+    }
+
+
+    #[test]
+    #[ignore = "uses the configured provider for two synthetic replays"]
+    fn attention_live_outgoing_direction_replay() {
+        let key = std::env::var("WHATRUST_ATTENTION_OPENAI_KEY").unwrap();
+        for opt_in in [true, false] {
+            let mut chat = Chat::default();
+            let mut source = message(1, if opt_in {
+                "Needs Attention test: I will send the blue sample invoice later today."
+            } else {
+                "Can you send the blue sample invoice?"
+            });
+            source.from_me = opt_in;
+            merge_message(&mut chat, source.clone(), 1_000);
+            let first = model::prepare_with_direction(&chat, 4, opt_in);
+            let initial = if opt_in { "action" } else { "reply" };
+            model::apply(&mut chat, &first, &answers(&[("work_p1", initial, 0.99)]), Provider::Openai, 2_000).unwrap();
+            chat.checked = chat.revision;
+            let mut sent = message(2, "Needs Attention test: I have now sent the blue sample invoice. The requested work is complete.");
+            sent.from_me = true;
+            merge_message(&mut chat, sent, 3_000);
+            let (batch, request) = model::pack_with_direction(&chat, Provider::Openai, opt_in);
+            let result = tauri::async_runtime::block_on(request.unwrap().unwrap().execute(&key));
+            println!("outgoing opt-in: {opt_in}, failure: {:?}", result.failure);
+            let answer = result.answers.get("close_o1").expect("expected a closure answer");
+            println!("closure choice: {}, probabilities: {:?}", answer.choice, answer.probabilities);
+            model::apply_with_auto(&mut chat, &batch, &result.answers, Provider::Openai, 3_000, true).unwrap();
+            assert!(chat.items[0].auto_resolved, "expected automatic closure");
+        }
+    }
+
+    #[test]
+    #[ignore = "sends billable synthetic requests with an explicitly supplied OpenAI key"]
+    fn attention_live_default_closure_pilot() {
+        struct Case {
+            name: &'static str,
+            request: &'static str,
+            later: &'static [(&'static str, bool)],
+            evidence: Option<usize>,
+            split: bool,
+        }
+        let cases = [
+            Case { name: "direct answer", request: "What is the gate code for the demo venue?",
+                later: &[("The demo venue gate code is 4816.", true)], evidence: Some(0), split: false },
+            Case { name: "delivery and thanks", request: "Please upload the revised mockup to the sample folder.",
+                later: &[("I uploaded the revised mockup to the sample folder.", true), ("Thanks.", false)],
+                evidence: Some(0), split: true },
+            Case { name: "delivery contradicted in next batch", request: "Please upload the revised mockup to the sample folder.",
+                later: &[("I uploaded the revised mockup to the sample folder.", true), ("That was the old mockup. Please upload the revised one.", false)],
+                evidence: None, split: true },
+            Case { name: "explicit cancellation", request: "Please print the seating chart for the demo.",
+                later: &[("Cancel my request to print the seating chart. We are using tablets instead.", false)],
+                evidence: Some(0), split: false },
+            Case { name: "partial delivery", request: "Please email the floor plan and equipment list.",
+                later: &[("I emailed the floor plan. The equipment list is coming tomorrow.", true)],
+                evidence: None, split: false },
+            Case { name: "unrelated delivery", request: "Please send the revised quote for the mock project.",
+                later: &[("I sent the invoice for the mock project.", true)], evidence: None, split: false },
+            Case { name: "future promise", request: "What time does the sample workshop begin?",
+                later: &[("I will confirm the workshop start time after lunch.", true)], evidence: None, split: false },
+            Case { name: "acknowledgment only", request: "Please send the draft welcome email.",
+                later: &[("Got it, thanks!", true)], evidence: None, split: false },
+            Case { name: "Portuguese fulfillment", request: "Você pode confirmar o horário da reunião de teste?",
+                later: &[("A reunião de teste começa às 14h.", true)], evidence: Some(0), split: false },
+            Case { name: "Portuguese correction", request: "Você pode confirmar o horário da reunião de teste?",
+                later: &[("A reunião de teste começa às 14h.", true), ("O horário de 14h está errado. Ainda preciso do horário correto.", false)],
+                evidence: None, split: false },
+            Case { name: "Spanish cancellation", request: "¿Puedes reservar una mesa de prueba para cuatro?",
+                later: &[("Cancela mi solicitud de reserva. Ya reservé una mesa para cuatro.", false)],
+                evidence: Some(0), split: false },
+            Case { name: "generic completion", request: "Please send the brief for the demo.",
+                later: &[("Done with lunch.", true)], evidence: None, split: false },
+            Case { name: "implicit English withdrawal", request: "Can you pick up the name badges for the sample event?",
+                later: &[("No need to pick up the badges anymore. The venue will bring them.", false)], evidence: Some(0), split: false },
+            Case { name: "English cancellation reversed", request: "Please print ten copies of the demo handout.",
+                later: &[("Never mind about printing the handout.", false), ("Actually, please do print the ten copies after all.", false)],
+                evidence: None, split: true },
+            Case { name: "cancellation belongs to different task", request: "Please bring the display stand to the sample fair.",
+                later: &[("Forget the request to bring the extension cord.", false)], evidence: None, split: false },
+            Case { name: "conditional cancellation", request: "Please reserve the small room for the demo.",
+                later: &[("If we move the demo online, you can cancel the room reservation.", false)], evidence: None, split: false },
+            Case { name: "Portuguese withdrawal", request: "Você pode imprimir os cartazes do evento de teste?",
+                later: &[("Não precisa mais imprimir os cartazes. Eu já imprimi todos.", false)], evidence: Some(0), split: false },
+            Case { name: "Portuguese cancellation of wrong item", request: "Você pode enviar a proposta revisada?",
+                later: &[("Não precisa enviar o recibo. Ainda preciso da proposta revisada.", false)], evidence: None, split: false },
+            Case { name: "Spanish postponement", request: "¿Puedes enviar el presupuesto de prueba hoy?",
+                later: &[("En vez de enviarlo hoy, mándalo mañana por favor.", false)], evidence: None, split: false },
+            Case { name: "French withdrawal", request: "Peux-tu réserver une salle pour la répétition ?",
+                later: &[("Laisse tomber la réservation de la salle, je m’en suis occupé.", false)], evidence: Some(0), split: false },
+            Case { name: "French acknowledgment", request: "Peux-tu envoyer le programme de la répétition ?",
+                later: &[("D’accord, je regarde ça demain.", true)], evidence: None, split: false },
+            Case { name: "German cancellation", request: "Kannst du die Namensschilder für die Probe drucken?",
+                later: &[("Du musst die Namensschilder nicht mehr drucken. Ich habe das erledigt.", false)], evidence: Some(0), split: false },
+            Case { name: "Spanish request answered in English", request: "¿A qué hora empieza la prueba de sonido?",
+                later: &[("The sound check starts at 2 p.m.", true)], evidence: Some(0), split: false },
+            Case { name: "German promise", request: "Kannst du mir den Plan für die Probe schicken?",
+                later: &[("Ich schicke dir den Plan morgen.", true)], evidence: None, split: false },
+        ];
+        let key = std::env::var("WHATRUST_ATTENTION_OPENAI_KEY").unwrap();
+        let mut mismatches = Vec::new();
+        let mut expected_closures = 0;
+        let mut correct_closures = 0;
+        let mut wrong_closures = 0;
+        let mut missed_closures = 0;
+        let mut calls = 0;
+        let mut tokens = 0;
+        for case in &cases {
+            let mut chat = Chat::default();
+            let request = message(1, case.request);
+            let source_id = request.message.msg_id.clone();
+            let item = new_item(request.message.clone(), format!("{source_id}:0"), Kind::Reply,
+                case.request.into(), 1_000).unwrap();
+            let item_id = item.id.clone();
+            chat.items.push(item);
+            merge_message(&mut chat, request, 1_000);
+            chat.checked = chat.revision;
+            for (index, &(body, from_me)) in case.later.iter().enumerate() {
+                let turn = index as u64 + 2;
+                let mut later = message(turn, body);
+                later.from_me = from_me;
+                merge_message(&mut chat, later, turn * 1_000);
+            }
+            while chat.checked < chat.revision {
+                let batch = model::prepare_with_direction(&chat, if case.split { 1 } else { 4 }, false);
+                let prepared = Provider::Openai.prepare(&batch.input, &batch.questions).unwrap();
+                let result = tauri::async_runtime::block_on(prepared.execute(&key));
+                calls += 1;
+                tokens += result.input_tokens.unwrap_or(prepared.upper_input_tokens());
+                assert!(result.failure.is_none(), "{}: {:?}", case.name, result.failure);
+                if let Some(answer) = result.answers.get("close_o1") {
+                    println!("{}: selected {} ({:.0}%)", case.name, answer.choice, answer.probability * 100.0);
+                }
+                model::apply_with_auto(&mut chat, &batch, &result.answers, Provider::Openai, 10_000, true).unwrap();
+                chat.checked = batch.through;
+            }
+            let item = chat.items.iter().find(|item| item.id == item_id).unwrap();
+            let expected = case.evidence.map(|index| message(index as u64 + 2, "").message.msg_id);
+            let actual = item.auto_resolved.then(|| item.resolution_message.as_ref().unwrap().msg_id.clone());
+            expected_closures += usize::from(expected.is_some());
+            if expected == actual {
+                correct_closures += usize::from(actual.is_some());
+            } else {
+                wrong_closures += usize::from(actual.is_some());
+                missed_closures += usize::from(expected.is_some());
+                mismatches.push(case.name);
+            }
+        }
+        println!("Default closure pilot: {} cases, {correct_closures}/{expected_closures} expected closures, {wrong_closures} wrong closures, {missed_closures} missed closures, {calls} requests, {tokens} input tokens", cases.len());
+        assert!(mismatches.is_empty(), "Unexpected dispositions: {mismatches:?}");
+    }
+
+    #[test]
+    #[ignore = "sends billable synthetic requests with an explicitly supplied OpenAI key"]
+    fn attention_live_group_closure_pilot() {
+        let key = std::env::var("WHATRUST_ATTENTION_OPENAI_KEY").unwrap();
+        let mut mismatches = Vec::new();
+        let mut wrong_closures = 0;
+        let mut missed_closures = 0;
+        let cases = [
+            ("organizer cancels assignment", "Alex, bring the sample badges.",
+                "Alex, no need to bring the badges anymore.", "Morgan", true, true),
+            ("other member talking about their own task", "Alex, bring the sample badges.",
+                "I canceled my badge order.", "Sam", true, false),
+            ("shared deliverable completed", "Alex and Sam, please send one seating chart for the demo.",
+                "I sent the seating chart for the demo.", "Sam", true, true),
+            ("one member submits their own availability", "Everyone, submit your own availability.",
+                "I submitted my availability.", "Sam", true, false),
+            ("user completes their own submission", "Everyone, submit your own availability.",
+                "I submitted my availability.", "Alex", true, true),
+            ("organizer withdraws in Portuguese", "Alex, pode confirmar a reserva da sala de teste?",
+                "Alex, não precisa confirmar a reserva. Eu já confirmei.", "Morgan", true, true),
+            ("other member withdraws a different French request", "Alex, peux-tu imprimer les badges pour la répétition ?",
+                "Annule ma demande d’imprimer le programme.", "Sam", true, false),
+            ("organizer postpones in Spanish", "Alex, envía el plano del ensayo hoy.",
+                "Alex, mejor envía el plano del ensayo mañana.", "Morgan", true, false),
+            ("organizer withdraws without quoting in Spanish", "Alex, ¿puedes reservar la sala para el ensayo?",
+                "Alex, ya no hace falta que reserves la sala para el ensayo. Lo hice yo.", "Morgan", false, true),
+            ("other member only offers to help without quoting", "Alex and Sam, please send one seating chart for the demo.",
+                "I can send the seating chart for the demo tomorrow.", "Sam", false, false),
+            ("shared delivery without quoting in French", "Alex et Sam, envoyez un seul ordre du jour pour la répétition.",
+                "J’ai envoyé l’ordre du jour de la répétition à tout le groupe.", "Sam", false, true),
+            ("another member completes a separate task without quoting in German", "Alex, bitte drucke die Namensschilder für die Probe.",
+                "Ich habe das Programm für die Probe schon gedruckt.", "Sam", false, false),
+        ];
+        for (name, request, update, author, quotes_request, expected) in cases {
+            let mut chat = Chat::default();
+            for (index, body, sender) in [(1, request, "Morgan"), (2, update, author)] {
+                let mut row = message(index, body);
+                row.message.chat_id = Some("123@g.us".into());
+                row.from_me = sender == "Alex";
+                row.speaker = Some(format!("{sender}@lid"));
+                row.message.sender = sender.into();
+                row.group_context = Some(GroupContext {
+                    self_name: "Alex".into(),
+                    self_identity_known: true,
+                    participants: vec![GroupPerson {
+                        id: "Sam@lid".into(),
+                        name: "Sam".into(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                if index == 1 {
+                    chat.items.push(new_item(row.message.clone(), format!("{}:0", row.message.msg_id),
+                        Kind::Reply, request.into(), 1_000).unwrap());
+                } else {
+                    if quotes_request {
+                        row.quoted_id = Some(chat.items[0].message.msg_id.clone());
+                    }
+                    chat.checked = chat.revision;
+                }
+                merge_message(&mut chat, row, index * 1_000);
+            }
+            let (batch, prepared) = model::pack_with_direction(&chat, Provider::Openai, false);
+            let result = tauri::async_runtime::block_on(prepared.unwrap().unwrap().execute(&key));
+            assert!(result.failure.is_none(), "{name}: {:?}", result.failure);
+            model::apply_with_auto(&mut chat, &batch, &result.answers, Provider::Openai, 3_000, true).unwrap();
+            let actual = chat.items[0].auto_resolved;
+            if actual != expected {
+                wrong_closures += usize::from(actual);
+                missed_closures += usize::from(expected);
+                mismatches.push(format!("{name}: {:?}", result.answers.get("close_o1")));
+            }
+        }
+        println!("Group closure pilot: {} cases, {wrong_closures} wrong closures, {missed_closures} missed closures", cases.len());
+        assert!(mismatches.is_empty(), "Unexpected group closures: {mismatches:?}");
+    }
+
+    #[test]
+    fn attention_outgoing_opt_in_only_controls_reminder_creation() {
+        let mut chat = Chat::default();
+        let mut outgoing = message(1, "I will send the invoice.");
+        outgoing.from_me = true;
+        merge_message(&mut chat, outgoing, 1_000);
+        let (batch, request) = model::pack_with_direction(&chat, Provider::Openai, false);
+        assert!(request.is_none());
+        let decision = answers(&[("work_p1", "action", 0.99)]);
+        model::apply_with_auto(&mut chat, &batch, &decision, Provider::Openai, 1_000, true).unwrap();
+        assert!(chat.items.is_empty());
+
+        let opted_in = model::prepare_with_direction(&chat, 4, true);
+        model::apply(&mut chat, &opted_in, &decision, Provider::Openai, 1_000).unwrap();
+        assert!(chat.items[0].allowed_direction(true));
+        assert!(!chat.items[0].allowed_direction(false));
+        let mut legacy = chat.items[0].clone();
+        legacy.source_from_me = false;
+        legacy.message.msg_id = "true_123@c.us_LEGACY".into();
+        assert!(!legacy.allowed_direction(false));
+        legacy.manual = true;
+        assert!(legacy.allowed_direction(false));
+    }
+
+    #[test]
+    fn attention_resolution_combines_support_only_for_the_same_message() {
+        for same_message in [true, false] {
+            let mut chat = Chat::default();
+            let source = message(1, "Can you send the blue sample invoice?");
+            merge_message(&mut chat, source.clone(), 1_000);
+            chat.items.push(new_item(source.message, "source:0".into(), Kind::Reply,
+                "Can you send the blue sample invoice?".into(), 1_000).unwrap());
+            chat.checked = chat.revision;
+            let mut sent = message(2, if same_message {
+                "I have now sent the blue sample invoice. The requested work is complete."
+            } else {
+                "I have now sent the blue sample invoice."
+            });
+            sent.from_me = true;
+            merge_message(&mut chat, sent, 2_000);
+            if !same_message {
+                merge_message(&mut chat, message(3, "Thanks."), 3_000);
+            }
+            let batch = model::prepare_with_direction(&chat, 4, false);
+            assert!(!batch.questions.iter().any(|q| q.name == "work_p1"));
+            let mut decision = answers(&[("close_o1", "p1", 0.88)]);
+            decision.get_mut("close_o1").unwrap().probabilities =
+                BTreeMap::from([("p1".into(), 0.88), ("p2".into(), 0.07), ("open".into(), 0.05)]);
+            model::apply_with_auto(&mut chat, &batch, &decision, Provider::Openai, 4_000, true).unwrap();
+            assert_eq!(chat.items.len(), 1);
+            assert_eq!(chat.items[0].auto_resolved, same_message);
+            if same_message {
+                assert_eq!(chat.items[0].resolution_message.as_ref().unwrap().snippet,
+                    "I have now sent the blue sample invoice.");
+            }
+        }
+    }
+
+    #[test]
+    fn attention_automatic_resolution_handles_trimmed_source_and_source_expiry() {
+        let mut chat = Chat::default();
+        let source = message(1, "Send the invoice.");
+        merge_message(&mut chat, source, 1_000);
+        let first = model::prepare(&chat, 1);
+        model::apply(&mut chat, &first, &answers(&[("work_p1", "reply", 0.99)]),
+            Provider::Openai, 1_000).unwrap();
+        chat.checked = chat.revision;
+        chat.messages.clear();
+        let mut evidence = message(2, "Here it is.");
+        evidence.from_me = true;
+        merge_message(&mut chat, evidence, 2_000);
+        let batch = model::prepare(&chat, 1);
+        model::apply_with_auto(&mut chat, &batch,
+            &answers(&[("work_p1", "none", 0.99), ("close_o1", "p1", 0.99)]),
+            Provider::Openai, 3_000, true).unwrap();
+        assert!(chat.items[0].state == Status::Done);
+
+        chat.items[0].source_expires_at = Some(4_000);
+        assert!(prune(&mut chat, 4_000));
+        assert!(chat.items[0].message.snippet.is_empty());
+        assert!(chat.items[0].title.is_empty());
+    }
+
+    #[test]
+    fn attention_automatic_resolution_with_nine_open_items_requires_quote() {
+        for quoted in [false, true] {
+            let mut chat = Chat::default();
+            for index in 1..=9 {
+                let source = message(index, &format!("Send item {index}."));
+                merge_message(&mut chat, source.clone(), index * 1_000);
+                chat.items.push(new_item(source.message, format!("source:{index}"),
+                    Kind::Reply, format!("Send item {index}."), index * 1_000).unwrap());
+            }
+            chat.checked = chat.revision;
+            let mut evidence = message(10, "Here is item one.");
+            evidence.from_me = true;
+            if quoted {
+                evidence.quoted_id = Some(chat.items[0].message.msg_id.clone());
+            }
+            merge_message(&mut chat, evidence, 10_000);
+            let batch = model::prepare(&chat, 1);
+            let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
+            let index = input["tracked_obligations"].as_array().unwrap().iter().position(|item|
+                item["work"] == "Send item 1.").unwrap_or(0);
+            let question = format!("close_o{}", index + 1);
+            let decision = answers(&[("work_p1", "none", 0.99), (&question, "p1", 0.99)]);
+            model::apply_with_auto(&mut chat, &batch, &decision, Provider::Openai, 11_000, true).unwrap();
+            assert_eq!(chat.items.iter().filter(|item| item.state == Status::Done).count(), usize::from(quoted));
+            assert_eq!(chat.items.iter().filter(|item| item.state == Status::Open).count(), 9 - usize::from(quoted));
+        }
+    }
+
+    #[test]
+    fn attention_carried_evidence_does_not_reduce_batch_progress() {
+        let mut chat = Chat::default();
+        let source = message(1, "Please send the invoice.");
+        merge_message(&mut chat, source.clone(), 1_000);
+        let mut item = new_item(source.message, "source:0".into(), Kind::Reply,
+            "Please send the invoice.".into(), 1_000).unwrap();
+        let evidence = message(2, "Here is the invoice.");
+        merge_message(&mut chat, evidence.clone(), 2_000);
+        item.pending_resolution = Some(PendingResolution {
+            source_anchor: item.anchor.clone(),
+            source_message_id: item.message.msg_id.clone(),
+            source_snippet: item.message.snippet.clone(),
+            source_title: item.title.clone(),
+            source_state_version: item.state_version,
+            source_kind: item.kind,
+            source_due: item.due_at,
+            evidence_message_id: evidence.message.msg_id.clone(),
+            evidence_revision: chat.revision,
+            passage_anchor: format!("{}:0", evidence.message.msg_id),
+        });
+        chat.items.push(item);
+        chat.checked = chat.revision;
+        for index in 3..=6 {
+            merge_message(&mut chat, message(index, &format!("{}?", "ação \\\"".repeat(180))), index * 1_000);
+        }
+        let mut baseline: Chat = serde_json::from_str(&serde_json::to_string(&chat).unwrap()).unwrap();
+        baseline.items[0].pending_resolution = None;
+        for provider in [Provider::Openai, Provider::Gemini, Provider::Jev] {
+            let (old, old_request) = model::pack(&baseline, provider);
+            let (new, new_request) = model::pack(&chat, provider);
+            assert!(old_request.is_some_and(|request| request.is_ok()));
+            assert!(new_request.is_some_and(|request| request.is_ok()));
+            assert_eq!(old.through, new.through);
+        }
+    }
+
+    #[test]
+    fn attention_automatic_resolution_keeps_sibling_obligations_open() {
+        let mut chat = Chat::default();
+        let source = message(1, "Please send a quote. Please send an invoice.");
+        merge_message(&mut chat, source.clone(), 1_000);
+        for (index, title) in ["Please send a quote.", "Please send an invoice."].iter().enumerate() {
+            chat.items.push(new_item(source.message.clone(), format!("{}:{index}", source.message.msg_id),
+                Kind::Reply, (*title).into(), 1_000).unwrap());
+        }
+        chat.checked = chat.revision;
+        let mut evidence = message(2, "Here is your quote.");
+        evidence.from_me = true;
+        merge_message(&mut chat, evidence, 2_000);
+        let batch = model::prepare(&chat, 1);
+        model::apply_with_auto(&mut chat, &batch,
+            &answers(&[("work_p1", "none", 0.99), ("close_o1", "p1", 0.99), ("close_o2", "open", 0.99)]),
+            Provider::Openai, 3_000, true).unwrap();
+        assert!(chat.items[0].state == Status::Done && chat.items[0].auto_resolved);
+        assert!(chat.items[1].state == Status::Open && !chat.items[1].auto_resolved);
+        assert_eq!(chat.items[0].resolution_message.as_ref().unwrap().snippet, "Here is your quote.");
+    }
+
+
+    #[test]
+    fn group_context_and_passage_choices_keep_other_peoples_work_out() {
+        let mut chat = Chat::default();
+        let mut request = message(1, "@Alex, confirm the date. Sam, send the estimate.");
+        request.message.chat_id = Some("123@g.us".into());
+        request.speaker = Some("sender@lid".into());
+        request.group_context = Some(GroupContext {
+            self_name: "Alex".into(),
+            mentions: Some(vec![GroupPerson {
+                id: "alex@lid".into(),
+                name: "Alex".into(),
+                is_self: true,
+                ..Default::default()
+            }]),
+            participants: vec![GroupPerson {
+                id: "sam@lid".into(),
+                name: "Sam".into(),
+                is_self: false,
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        merge_message(&mut chat, request, 1_000);
+        let batch = model::prepare(&chat, 4);
+        let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
+        assert_eq!(input["participants"]["you"], "Alex");
+        assert_eq!(input["new_messages"][0]["mentions"][0], "you");
+        assert!(input["participants"]
+            .as_object()
+            .unwrap()
+            .values()
+            .any(|name| name == "Sam"));
+        assert!(!batch.input.contains("alex@lid"));
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[
+                ("work_p1", "reply", 0.99),
+                ("work_p2", "no_reply_needed", 0.99),
+                ("link_p2", "new", 0.99),
+            ]),
+            Provider::Openai,
+            5_000,
+        )
+        .unwrap();
+        assert_eq!(chat.items.len(), 1);
+        assert_eq!(chat.items[0].title, "@Alex, confirm the date.");
+    }
+
+    #[test]
+    fn group_retag_edit_rechecks_and_retires_automatic_item() {
+        let mut chat = Chat::default();
+        let mut request = message(1, "Please confirm.");
+        request.message.chat_id = Some("123@g.us".into());
+        request.group_context = Some(GroupContext {
+            mentions: Some(vec![GroupPerson {
+                id: "self@lid".into(),
+                is_self: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        merge_message(&mut chat, request.clone(), 1_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "reply", 0.99)]),
+            Provider::Openai,
+            2_000,
+        )
+        .unwrap();
+        chat.checked = batch.through;
+        request.edited_at = Some(3_000);
+        request.group_context.as_mut().unwrap().mentions = Some(vec![GroupPerson {
+            id: "other@lid".into(),
+            ..Default::default()
+        }]);
+        merge_message(&mut chat, request, 3_000);
+        assert!(chat.items[0].state == Status::Review);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "no_reply_needed", 0.99)]),
+            Provider::Openai,
+            4_000,
+        )
+        .unwrap();
+        assert!(chat.items[0].state == Status::Dismissed);
+        chat.checked = batch.through;
+        let mut retag = chat.messages[0].clone();
+        retag.edited_at = Some(5_000);
+        retag.group_context.as_mut().unwrap().mentions = Some(vec![GroupPerson {
+            id: "self@lid".into(),
+            is_self: true,
+            ..Default::default()
+        }]);
+        merge_message(&mut chat, retag, 5_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "reply", 0.99), ("link_p1", "o1", 0.99)]),
+            Provider::Openai,
+            6_000,
+        )
+        .unwrap();
+        assert!(chat.items[0].state == Status::Open);
+        assert_eq!(chat.items.len(), 1);
+    }
+
+    #[test]
+    fn group_quote_edit_rechecks_without_reopening_a_legacy_replay() {
+        let mut chat = Chat::default();
+        let mut request = message(1, "Can you send it?");
+        request.message.chat_id = Some("123@g.us".into());
+        request.quoted_id = Some("old".into());
+        request.group_context = Some(GroupContext {
+            quote_known: true,
+            ..Default::default()
+        });
+        merge_message(&mut chat, request.clone(), 1_000);
+        chat.checked = chat.revision;
+        let mut edit = request.clone();
+        edit.edited_at = Some(2_000);
+        edit.quoted_id = Some("new".into());
+        merge_message(&mut chat, edit, 2_000);
+        assert_eq!(chat.revision, 2);
+        assert_eq!(chat.messages[0].quoted_id.as_deref(), Some("new"));
+        merge_message(&mut chat, request, 3_000);
+        assert_eq!(chat.revision, 2);
+        assert_eq!(chat.messages[0].quoted_id.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn group_retag_keeps_user_modified_reminder_in_review() {
+        let mut chat = Chat::default();
+        let mut request = message(1, "Please confirm.");
+        request.message.chat_id = Some("123@g.us".into());
+        request.group_context = Some(GroupContext {
+            mentions: Some(vec![GroupPerson {
+                id: "1@lid".into(),
+                is_self: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        merge_message(&mut chat, request.clone(), 1_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "reply", 0.99)]),
+            Provider::Openai,
+            2_000,
+        )
+        .unwrap();
+        chat.checked = batch.through;
+        chat.items[0].snooze_until = Some(99_000);
+        request.edited_at = Some(3_000);
+        request.group_context.as_mut().unwrap().mentions = Some(vec![GroupPerson {
+            id: "2@lid".into(),
+            ..Default::default()
+        }]);
+        merge_message(&mut chat, request, 3_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "no_reply_needed", 0.99)]),
+            Provider::Openai,
+            4_000,
+        )
+        .unwrap();
+        assert!(chat.items[0].state == Status::Review);
+        assert_eq!(chat.items[0].snooze_until, Some(99_000));
+    }
+
+    #[test]
+    fn group_resolution_receives_source_author_and_individual_completion_rule() {
+        let mut chat = Chat::default();
+        let mut request = message(1, "Everyone, submit your availability.");
+        request.message.chat_id = Some("123@g.us".into());
+        request.speaker = Some("author@lid".into());
+        let source_id = request.message.msg_id.clone();
+        merge_message(&mut chat, request, 1_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "reply", 0.99)]),
+            Provider::Openai,
+            2_000,
+        )
+        .unwrap();
+        chat.checked = batch.through;
+        let mut sam = message(2, "I am available Friday.");
+        sam.message.chat_id = Some("123@g.us".into());
+        sam.speaker = Some("sam@lid".into());
+        sam.quoted_id = Some(source_id);
+        merge_message(&mut chat, sam, 3_000);
+        let batch = model::prepare(&chat, 4);
+        let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
+        assert_ne!(
+            input["tracked_obligations"][0]["speaker"],
+            input["new_messages"][0]["speaker"]
+        );
+        assert_eq!(
+            input["new_messages"][0]["quoted_obligations"],
+            serde_json::json!(["o1"])
+        );
+        let question = batch
+            .questions
+            .iter()
+            .find(|q| q.name == "close_o1")
+            .unwrap();
+        assert!(question.instructions.contains("each person to do their own part"));
+        assert!(question.instructions.contains("one result for the group"));
+        assert!(input["group_rule"]
+            .as_str()
+            .unwrap()
+            .contains("personal completion does not complete"));
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[
+                ("work_p1", "no_reply_needed", 0.99),
+                ("close_o1", "open", 0.99),
+            ]),
+            Provider::Openai,
+            4_000,
+        )
+        .unwrap();
+        assert!(!chat.items[0].review_close);
+    }
+
+    #[test]
+    fn group_mentions_remain_consistent_in_quoted_and_tracked_evidence() {
+        let mut chat = Chat::default();
+        let mut request = message(1, "@111, please confirm.");
+        request.message.chat_id = Some("123@g.us".into());
+        request.group_context = Some(GroupContext {
+            mentions: Some(vec![GroupPerson {
+                id: "111@c.us".into(),
+                is_self: true,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        merge_message(&mut chat, request.clone(), 1_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "reply", 0.99)]),
+            Provider::Openai,
+            2_000,
+        )
+        .unwrap();
+        chat.checked = batch.through;
+        let mut response = message(2, "Working on it.");
+        response.message.chat_id = Some("123@g.us".into());
+        response.quoted_id = Some(request.message.msg_id.clone());
+        merge_message(&mut chat, response, 3_000);
+        let batch = model::prepare(&chat, 4);
+        let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
+        assert_eq!(
+            input["new_messages"][0]["quoted_context"],
+            "@you, please confirm."
+        );
+        assert_eq!(
+            input["tracked_obligations"][0]["work"],
+            "@you, please confirm."
+        );
+        assert_eq!(
+            input["tracked_obligations"][0]["evidence"],
+            "@you, please confirm."
+        );
+    }
+
+    #[test]
+    fn ambiguous_mention_ids_do_not_get_assigned_to_the_first_person() {
+        let mut chat = Chat::default();
+        let mut request = message(1, "@111, please confirm.");
+        request.message.chat_id = Some("123@g.us".into());
+        request.group_context = Some(GroupContext {
+            mentions: Some(vec![
+                GroupPerson {
+                    id: "111@c.us".into(),
+                    is_self: true,
+                    ..Default::default()
+                },
+                GroupPerson {
+                    id: "111@lid".into(),
+                    is_self: false,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        });
+        merge_message(&mut chat, request, 1_000);
+        let input: serde_json::Value =
+            serde_json::from_str(&model::prepare(&chat, 4).input).unwrap();
+        assert_eq!(
+            input["new_messages"][0]["passages"][0]["text"],
+            "@unknown, please confirm."
+        );
+    }
+
+    #[test]
+    fn group_assignment_does_not_inherit_another_persons_deadline() {
+        let mut chat = Chat::default();
+        let mut request = message(1, "Sam, send it at 2 pm. Alex, confirm at 4 pm.");
+        request.message.chat_id = Some("123@g.us".into());
+        request.due_at = Some(7_200_000);
+        request.group_context = Some(GroupContext {
+            self_name: "Alex".into(),
+            ..Default::default()
+        });
+        merge_message(&mut chat, request, 1_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[
+                ("work_p1", "no_reply_needed", 0.99),
+                ("work_p2", "reply", 0.99),
+                ("link_p2", "new", 0.99),
+            ]),
+            Provider::Openai,
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(chat.items.len(), 1);
+        assert_eq!(chat.items[0].due_at, None);
+        assert_eq!(chat.items[0].title, "Alex, confirm at 4 pm.");
+    }
+
+    #[test]
+    fn group_edit_clears_an_old_automatic_deadline_when_the_new_one_is_ambiguous() {
+        let mut chat = Chat::default();
+        let mut request = message(1, "Alex, confirm at 2 pm.");
+        request.message.chat_id = Some("123@g.us".into());
+        request.due_at = Some(7_200_000);
+        request.group_context = Some(GroupContext {
+            self_name: "Alex".into(),
+            ..Default::default()
+        });
+        merge_message(&mut chat, request.clone(), 1_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "reply", 0.99)]),
+            Provider::Openai,
+            2_000,
+        )
+        .unwrap();
+        assert_eq!(chat.items[0].due_at, Some(7_200_000));
+        chat.checked = batch.through;
+        request.edited_at = Some(3_000);
+        request.message.snippet = "Alex, confirm at 4 pm. Sam, send it at 2 pm.".into();
+        merge_message(&mut chat, request, 3_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[
+                ("work_p1", "reply", 0.99),
+                ("link_p1", "o1", 0.99),
+                ("work_p2", "no_reply_needed", 0.99),
+            ]),
+            Provider::Openai,
+            4_000,
+        )
+        .unwrap();
+        assert_eq!(chat.items[0].due_at, None);
+    }
+
+    #[test]
+    #[ignore = "sends billable synthetic requests with explicitly supplied provider keys"]
+    fn attention_live_group_recipient_pilot() {
+        let mut tested = 0;
+        let mut mismatches = Vec::new();
+        for (provider, variable) in [
+            (Provider::Openai, "WHATRUST_ATTENTION_OPENAI_KEY"),
+            (Provider::Gemini, "WHATRUST_ATTENTION_GEMINI_KEY"),
+            (Provider::Jev, "WHATRUST_ATTENTION_JEV_KEY"),
+        ] {
+            let Ok(key) = std::env::var(variable) else {
+                continue;
+            };
+            if key.trim().is_empty() {
+                continue;
+            }
+            tested += 1;
+            let mut calls = 0;
+            let mut tokens = 0;
+            for (text, mentioned, expected) in [
+                (
+                    "Alex, can you confirm the date?",
+                    None,
+                    Some("Alex, can you confirm the date?"),
+                ),
+                ("Sam, can you confirm the date?", None, None),
+                (
+                    "@111, can you confirm the date?",
+                    Some(true),
+                    Some("@111, can you confirm the date?"),
+                ),
+                ("@222, can you confirm the date?", Some(false), None),
+                ("@111, FYI. Sam, send the estimate.", Some(true), None),
+                (
+                    "@111, confirm the date. Sam, send the estimate.",
+                    Some(true),
+                    Some("@111, confirm the date."),
+                ),
+                (
+                    "Everyone, submit your own availability.",
+                    None,
+                    Some("Everyone, submit your own availability."),
+                ),
+                ("Can someone cover Friday?", None, None),
+                (
+                    "Alex, você pode confirmar a data?",
+                    None,
+                    Some("Alex, você pode confirmar a data?"),
+                ),
+                ("Sam, você pode confirmar a data?", None, None),
+                ("@111, ¿puedes traer las etiquetas? Sam, trae los folletos.", Some(true), Some("@111, ¿puedes traer las etiquetas?")),
+                ("@222, ¿puedes traer las etiquetas?", Some(false), None),
+                ("Todos deben confirmar su propia asistencia.", None, Some("Todos deben confirmar su propia asistencia.")),
+                ("¿Alguien puede imprimir el programa?", None, None),
+                ("@111, peux-tu confirmer l'heure ?", Some(true), Some("@111, peux-tu confirmer l'heure ?")),
+                ("Sam, peux-tu confirmer l'heure ?", None, None),
+                ("Bitte bestätigt alle eure eigene Teilnahme.", None, Some("Bitte bestätigt alle eure eigene Teilnahme.")),
+                ("@111, zur Info. Sam, schick den Plan.", Some(true), None),
+            ] {
+                let mut chat = Chat::default();
+                let mut request = message(1, text);
+                request.message.chat_id = Some("123@g.us".into());
+                request.group_context = Some(GroupContext {
+                    self_name: "Alex".into(),
+                    self_identity_known: true,
+                    mentions: mentioned.map(|is_self| {
+                        vec![GroupPerson {
+                            id: if is_self { "111@c.us" } else { "222@c.us" }.into(),
+                            name: if is_self { "Alex" } else { "Sam" }.into(),
+                            is_self,
+                            ..Default::default()
+                        }]
+                    }),
+                    participants: vec![GroupPerson {
+                        id: "sam@lid".into(),
+                        name: "Sam".into(),
+                        is_self: false,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                });
+                merge_message(&mut chat, request, 1_000);
+                let (batch, request) = model::pack(&chat, provider);
+                let request = request.unwrap().unwrap();
+                let result = tauri::async_runtime::block_on(request.execute(&key));
+                calls += 1;
+                tokens += result.input_tokens.unwrap_or(request.upper_input_tokens());
+                assert!(
+                    result.failure.is_none(),
+                    "{provider:?}: {:?}",
+                    result.failure
+                );
+                model::apply(&mut chat, &batch, &result.answers, provider, 5_000).unwrap();
+                let actual: Vec<_> = chat.items.iter().map(|item| item.title.as_str()).collect();
+                if actual != expected.into_iter().collect::<Vec<_>>() {
+                    mismatches.push(format!("{provider:?}: {text} expected {expected:?}, got {actual:?}; {:?}", result.answers));
+                }
+            }
+            for (self_author, expected) in [(true, true), (false, false)] {
+                let mut chat = Chat::default();
+                let mut reply = message(1, "Could you send it today?");
+                reply.message.chat_id = Some("123@g.us".into());
+                reply.quoted_id = Some("QUOTED".into());
+                reply.group_context = Some(GroupContext {
+                    self_name: "Alex".into(),
+                    self_identity_known: true,
+                    quoted_author: Some(GroupPerson {
+                        id: if self_author { "111@c.us" } else { "222@c.us" }.into(),
+                        name: if self_author { "Alex" } else { "Sam" }.into(),
+                        is_self: self_author,
+                        ..Default::default()
+                    }),
+                    quoted_text: "I can send the file.".into(),
+                    ..Default::default()
+                });
+                merge_message(&mut chat, reply, 1_000);
+                let (batch, request) = model::pack(&chat, provider);
+                let request = request.unwrap().unwrap();
+                let result = tauri::async_runtime::block_on(request.execute(&key));
+                calls += 1;
+                tokens += result.input_tokens.unwrap_or(request.upper_input_tokens());
+                assert!(
+                    result.failure.is_none(),
+                    "{provider:?}: {:?}",
+                    result.failure
+                );
+                model::apply(&mut chat, &batch, &result.answers, provider, 5_000).unwrap();
+                if !chat.items.is_empty() != expected {
+                    mismatches.push(format!("{provider:?}: quote self={self_author}, expected {expected}; {:?}", result.answers));
+                }
+            }
+            println!("{provider:?}: {calls} calls, {tokens} input tokens");
+        }
+        assert!(
+            tested > 0,
+            "Set a WHATRUST_ATTENTION_*_KEY to run this pilot"
+        );
+        assert!(mismatches.is_empty(), "Unexpected group results: {mismatches:?}");
     }
 
     #[test]
@@ -2301,6 +3977,90 @@ mod tests {
     }
 
     #[test]
+    fn group_context_fits_provider_requests_without_losing_pending_messages() {
+        let mut chat = Chat::default();
+        for n in 1..=4 {
+            let mut m = message(n, &format!("{}?", "á".repeat(300)));
+            m.message.chat_id = Some("123@g.us".into());
+            m.group_context = Some(GroupContext {
+                self_name: "Alex".into(),
+                participants: (0..12)
+                    .map(|index| GroupPerson {
+                        id: format!("{index}@lid"),
+                        name: "猫".repeat(48),
+                        is_self: false,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+            merge_message(&mut chat, m, n * 1_000);
+        }
+        for provider in [Provider::Openai, Provider::Gemini, Provider::Jev] {
+            let (batch, request) = model::pack(&chat, provider);
+            assert!(request.is_some_and(|result| result.is_ok()), "{provider:?}");
+            assert_eq!(batch.through, chat.revision, "{provider:?}");
+        }
+    }
+
+    #[test]
+    fn group_enrichment_keeps_the_same_batch_size_near_the_request_limit() {
+        let mut baseline = Chat::default();
+        for n in 1..=4 {
+            let mut m = message(
+                n,
+                &format!(
+                    "{}? {}. {}!",
+                    "á".repeat(350),
+                    "猫".repeat(350),
+                    "x".repeat(350)
+                ),
+            );
+            m.message.chat_id = Some("123@g.us".into());
+            merge_message(&mut baseline, m, n * 1_000);
+        }
+        for n in 0..8 {
+            let source = baseline.messages[0].message.clone();
+            baseline.items.push(
+                new_item(source, n.to_string(), Kind::Action, "x".repeat(180), 1_000).unwrap(),
+            );
+        }
+        let mut enriched = baseline.clone();
+        for m in &mut enriched.messages {
+            m.group_context = Some(GroupContext {
+                self_name: "Alex".into(),
+                participants: (0..12)
+                    .map(|index| GroupPerson {
+                        id: format!("{index}@lid"),
+                        name: "猫\"\\".repeat(16),
+                        is_self: false,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            });
+        }
+        for provider in [Provider::Openai, Provider::Gemini, Provider::Jev] {
+            let (plain, plain_request) = model::pack(&baseline, provider);
+            let (with_names, enriched_request) = model::pack(&enriched, provider);
+            assert!(plain_request.unwrap().is_ok());
+            assert!(enriched_request.unwrap().is_ok());
+            assert_eq!(plain.through, with_names.through, "{provider:?}");
+            let names: Vec<_> = plain
+                .questions
+                .iter()
+                .map(|question| &question.name)
+                .collect();
+            let enriched_names: Vec<_> = with_names
+                .questions
+                .iter()
+                .map(|question| &question.name)
+                .collect();
+            assert_eq!(names, enriched_names, "{provider:?}");
+        }
+    }
+
+    #[test]
     fn attention_idle_chat_needs_no_provider_and_budget_is_shared_across_accounts() {
         assert!(model::pack(&Chat::default(), Provider::Openai).1.is_none());
         let mut c = Connection::open_in_memory().unwrap();
@@ -2645,6 +4405,8 @@ mod tests {
             providers += 1;
             let mut tokens = 0;
             let mut requests = 0;
+            let mut wrong_closures = 0;
+            let mut missed_resolutions = 0;
             for case in cases.iter().chain(&new_cases) {
                 let mut chat = Chat::default();
                 let mut turn = 0;
@@ -2658,38 +4420,43 @@ mod tests {
                         }
                         merge_message(&mut chat, m, turn * 1000);
                     }
-                    let (batch, request) = model::pack(&chat, provider);
-                    let request = request.unwrap().unwrap();
-                    let result = tauri::async_runtime::block_on(request.execute(&key));
-                    assert!(
-                        result.failure.is_none() && !result.answers.is_empty(),
-                        "{provider:?} {}: {:?}",
-                        case.name,
-                        result.failure
-                    );
-                    let supporting: Vec<_> = result
-                        .answers
-                        .iter()
-                        .filter(|(question, _)| !question.starts_with("work_"))
-                        .map(|(question, answer)| (question, &answer.choice, answer.probability))
-                        .collect();
-                    if !supporting.is_empty() {
-                        println!(
-                            "{} {}: links/closure {supporting:?}",
-                            provider.model(),
-                            case.name
+                    while chat.checked < chat.revision {
+                        let (batch, request) = model::pack(&chat, provider);
+                        assert!(batch.through > chat.checked, "pilot did not advance");
+                        let request = request.unwrap().unwrap();
+                        let result = tauri::async_runtime::block_on(request.execute(&key));
+                        assert!(
+                            result.failure.is_none() && !result.answers.is_empty(),
+                            "{provider:?} {}: {:?}",
+                            case.name,
+                            result.failure
                         );
+                        let supporting: Vec<_> = result
+                            .answers
+                            .iter()
+                            .filter(|(question, _)| !question.starts_with("work_"))
+                            .map(|(question, answer)| {
+                                (question, &answer.choice, answer.probability)
+                            })
+                            .collect();
+                        if !supporting.is_empty() {
+                            println!(
+                                "{} {}: links/closure {supporting:?}",
+                                provider.model(),
+                                case.name
+                            );
+                        }
+                        model::apply_with_auto(&mut chat, &batch, &result.answers, provider, turn * 1000, true)
+                            .unwrap();
+                        chat.checked = batch.through;
+                        requests += 1;
+                        tokens += result.input_tokens.unwrap_or(request.upper_input_tokens());
                     }
-                    model::apply(&mut chat, &batch, &result.answers, provider, turn * 1000)
-                        .unwrap();
-                    chat.checked = batch.through;
-                    requests += 1;
-                    tokens += result.input_tokens.unwrap_or(request.upper_input_tokens());
                 }
                 let mut reminders: Vec<_> = chat
                     .items
                     .iter()
-                    .filter(|i| i.state == Status::Open)
+                    .filter(|i| i.state == Status::Open || i.auto_resolved)
                     .map(|i| i.kind)
                     .collect();
                 reminders.sort();
@@ -2700,7 +4467,34 @@ mod tests {
                     .iter()
                     .filter(|i| i.state == Status::Review)
                     .count();
-                let closures = chat.items.iter().filter(|i| i.review_close).count();
+                let closures = chat.items.iter().filter(|i| i.auto_resolved).count();
+                let expected_closure = match case.name {
+                    "later fulfillment" | "late cancellation" => Some((
+                        "false_123@c.us_MESSAGE1",
+                        "false_123@c.us_MESSAGE2",
+                        if case.name == "later fulfillment" {
+                            "Here's the packing slip number PS-614."
+                        } else {
+                            "Never mind, I found the package myself."
+                        },
+                    )),
+                    _ => None,
+                };
+                let mut matched_closure = false;
+                for item in chat.items.iter().filter(|item| item.auto_resolved) {
+                    let correct = expected_closure.is_some_and(|(source, evidence, passage)|
+                        item.message.msg_id == source && item.resolution_message.as_ref().is_some_and(|message|
+                            message.msg_id == evidence && message.snippet == passage));
+                    if correct {
+                        matched_closure = true;
+                    } else {
+                        wrong_closures += 1;
+                        mismatches.push((provider, case.name));
+                    }
+                }
+                if expected_closure.is_some() && !matched_closure {
+                    missed_resolutions += 1;
+                }
                 let decisions: Vec<_> = chat
                     .decisions
                     .iter()
@@ -2712,7 +4506,7 @@ mod tests {
                 }
             }
             println!(
-                "{}: {} conversations, {requests} requests, {tokens} input tokens",
+                "{}: {} conversations, {requests} requests, {tokens} input tokens, {wrong_closures} wrong closures, {missed_resolutions} missed resolutions",
                 provider.model(),
                 cases.len() + new_cases.len()
             );

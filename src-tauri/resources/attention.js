@@ -19,6 +19,7 @@
   let mutations = 0;
   let wakeTimer;
   let tickPending;
+  const groupRoster = new Map();
 
   function el(tag, text, className) {
     const node = document.createElement(tag);
@@ -215,8 +216,8 @@
 
     const error = () => options.toast(L("Não foi possível salvar essa alteração.", "Could not save that change."));
 
-    function undo(id) {
-      return action(id, "undo").then(value => {
+    function undo(id, version) {
+      return action(id, "undo", { expected_version: version }).then(value => {
         if (value?.undo_note) options.toast(L("O item de destino foi mantido.", "The destination item was kept."));
       }).catch(error);
     }
@@ -225,7 +226,7 @@
       return action(id, name, fields).then(value => {
         if (allowUndo) options.toast(L("Alteração salva.", "Change saved."), {
           label: L("Desfazer", "Undo"),
-          fn: () => undo(id),
+          fn: () => undo(id, value?.items?.find(item => item.id === id)?.state_version),
         });
         return value;
       });
@@ -285,6 +286,7 @@
       if (group) scopeBody.append(button(allowed ? L("Desativar grupo", "Disable group") : L("Ativar grupo", "Enable group"), () => {
         accept("", allowed ? "disable_group" : "enable_group", { chat_id: current.id }, false).then(tick).catch(error);
       }));
+      if (group) scopeBody.append(el("p", L("O provedor recebe nomes relevantes, menções e contexto de respostas deste grupo.", "The provider receives relevant names, mentions and reply context from this group.")));
     }
 
     function setEditor(box, form) {
@@ -341,7 +343,7 @@
       const previous = name === "follow_at" ? item.due_at : item.snooze_until;
       when.value = localInput(previous > Date.now() + MINUTE ? previous : Date.now() + HOUR);
       field(form, name === "follow_at" ? L("Acompanhar em", "Follow up at") : L("Mostrar novamente em", "Show again at"), when);
-      formControls(form, L("Salvar", "Save"), () => accept(item.id, name, { until: new Date(when.value).getTime() }));
+      formControls(form, L("Salvar", "Save"), () => accept(item.id, name, { until: new Date(when.value).getTime(), expected_version: item.state_version }));
       setEditor(box, form);
     }
 
@@ -349,7 +351,7 @@
       const form = el("form");
       form.append(el("p", L("Ocultar sugestões automáticas deste tipo nesta conversa?", "Hide automatic suggestions of this kind in this chat?")));
       form.append(el("p", [item.message?.chat_name, kindLabel(item.kind)].filter(Boolean).join(" · "), "muted"));
-      formControls(form, L("Silenciar", "Mute"), () => accept(item.id, "mute"));
+      formControls(form, L("Silenciar", "Mute"), () => accept(item.id, "mute", { expected_version: item.state_version }));
       setEditor(box, form);
     }
 
@@ -390,14 +392,14 @@
         const draft = { title: title.value.trim(), kind };
         if (task && due.value) draft.due_at = new Date(due.value).getTime();
         if (remind.value) draft.remind_at = new Date(remind.value).getTime();
-        const value = await mutate("attention_move", { id: item.id, draft, existing_id: select.value || null });
+        const value = await mutate("attention_move", { id: item.id, draft, existing_id: select.value || null, expected_version: item.state_version });
         const moved = value?.items?.find(entry => entry.id === item.id);
         if (moved?.moved_id) {
           options.openDestination(moved.moved_id, moved.moved_kind || kind);
         }
         options.toast(task ? L("Movido para Tarefas.", "Moved to To-Do.") : L("Movido para Respostas.", "Moved to Replies."), {
           label: L("Desfazer", "Undo"),
-          fn: () => undo(item.id),
+          fn: () => undo(item.id, moved?.state_version),
         });
       });
       let matchesSeq = 0;
@@ -464,15 +466,23 @@
       const doAction = (label, name, className, pressed) => {
         const node = button(label, () => {
           node.disabled = true;
-          accept(item.id, name).catch(() => { node.disabled = false; error(); });
+          accept(item.id, name, { expected_version: item.state_version }).catch(() => { node.disabled = false; error(); });
         }, className);
         if (pressed !== undefined) node.setAttribute("aria-pressed", String(pressed));
         row.append(node);
       };
       if (item.state === "moved") {
         if (item.moved_id) row.append(button(L("Abrir destino", "Open destination"), () => options.openDestination(item.moved_id, item.moved_kind)));
-        row.append(button(L("Desfazer", "Undo"), () => undo(item.id)));
+        row.append(button(L("Desfazer", "Undo"), () => undo(item.id, item.state_version)));
       } else if (item.state === "done" || item.state === "dismissed") {
+        if (item.auto_resolved) {
+          box.append(el("p", L("Resolvido automaticamente", "Resolved automatically"), "muted"));
+          const later = item.resolution_message;
+          if (later?.snippet) box.append(el("blockquote", later.snippet));
+          if (later?.chat_id && (later.msg_id || later.msg_token)) {
+            row.append(button(L("Abrir mensagem posterior", "Open later message"), () => options.openMessage(later)));
+          }
+        }
         doAction(L("Reabrir", "Reopen"), "reopen");
       } else {
         if (item.review_close && section === "review") {
@@ -500,7 +510,7 @@
           more.append(el("summary", L("Mais opções", "More options")));
           const actions = el("div", null, "actions");
           actions.append(button(L("Muito cedo…", "Too soon…"), () => editSnooze(box, item, "too_soon")));
-          actions.append(button(L("Já resolvido", "Already handled"), () => accept(item.id, "already_handled").catch(error)));
+          actions.append(button(L("Já resolvido", "Already handled"), () => accept(item.id, "already_handled", { expected_version: item.state_version }).catch(error)));
           if (!item.muted) actions.append(button(L("Silenciar este tipo", "Mute this kind"), () => editMute(box, item)));
           more.append(actions);
           box.append(row, more);
@@ -719,6 +729,7 @@
 
   function clearCollection() {
     liveQueue.clear();
+    groupRoster.clear();
     clearTimeout(liveTimer);
     liveTimer = null;
     discovery = null;
@@ -728,9 +739,11 @@
   function idOf(value) {
     if (!value) return "";
     if (typeof value === "string") return value;
-    if (typeof value._serialized === "string") return value._serialized;
-    const out = value.toString?.();
-    return out && out !== "[object Object]" ? out : "";
+    try {
+      if (typeof value._serialized === "string") return value._serialized;
+      const out = value.toString?.();
+      return out && out !== "[object Object]" ? out : "";
+    } catch { return ""; }
   }
 
   function stamp(value) {
@@ -757,6 +770,77 @@
     return !chat.endsWith("@g.us") || (state.group_chats || []).includes(chat);
   }
 
+  function safeField(object, key) {
+    try { return object?.[key]; } catch { return undefined; }
+  }
+
+  function groupContext(raw, data, speakerId, includeRoster = false) {
+    const conn = root.WPP?.conn;
+    const selfIds = [];
+    for (const method of ["getMyUserWid", "getMyUserLid", "getMyUserId"]) {
+      try {
+        const id = canonicalChat(conn?.[method]?.()).replace(/@s\.whatsapp\.net$/, "@c.us");
+        if (id) selfIds.push(id);
+      } catch {}
+    }
+    function person(value, fallbackName = "") {
+      const id = canonicalChat(value).replace(/@s\.whatsapp\.net$/, "@c.us");
+      if (!id || id.endsWith("@g.us")) return null;
+      let contact;
+      try { contact = root.WPP?.whatsapp?.ContactStore?.get(value) || root.WPP?.whatsapp?.ContactStore?.get(id); } catch {}
+      function humanName(source) {
+        if (typeof source !== "string") return "";
+        const name = source.replace(/\s+/g, " ").trim();
+        if (!name || /^(?:@?\d{6,}|\+?\d[\d\s().-]{5,}|\S+@\S+)$/.test(name)) return "";
+        return name.slice(0, 120);
+      }
+      const names = [safeField(contact, "name"), safeField(contact, "shortName"), safeField(contact, "pushname"),
+        safeField(value, "name"), safeField(value, "pushname"), fallbackName].map(humanName).filter(Boolean);
+      const uniqueNames = [...new Set(names)];
+      return { id, name: uniqueNames[0] || "", aliases: uniqueNames.slice(1, 3), is_self: selfIds.includes(id) };
+    }
+    const rawMentions = safeField(raw, "mentionedJidList") ?? safeField(data, "mentionedJidList");
+    let mentionList = null;
+    if (rawMentions != null) {
+      try {
+        mentionList = typeof rawMentions !== "string" && typeof rawMentions.length === "number"
+          ? Array.from(rawMentions) : [rawMentions];
+      } catch { mentionList = null; }
+    }
+    const mentionPeople = mentionList == null ? null : mentionList.map(value => person(value)).filter(Boolean);
+    const mentions = mentionPeople == null ? null : mentionPeople.slice().sort((a, b) => Number(b.is_self) - Number(a.is_self)).slice(0, 12);
+    const quoted = safeField(raw, "quotedMsg") || safeField(data, "quotedMsg");
+    const quoteKey = safeField(quoted, "id");
+    const quoteId = idOf(quoteKey);
+    const stanza = safeField(raw, "quotedStanzaID") ?? safeField(data, "quotedStanzaID");
+    const quoteKnown = !!quoteId || stanza !== undefined || Object.hasOwn(data, "quotedStanzaID");
+    let quotedAuthor = person(safeField(raw, "quotedParticipant") || safeField(data, "quotedParticipant"));
+    if (safeField(quoteKey, "fromMe") === true || quoteId.startsWith("true_")) {
+      quotedAuthor = { id: selfIds[0] || "", name: "", is_self: true };
+    }
+    const participants = [];
+    const speaker = person(speakerId, safeField(safeField(raw, "sender"), "formattedName") || safeField(raw, "notifyName"));
+    if (speaker) participants.push(speaker);
+    const metadata = safeField(safeField(raw, "chat"), "groupMetadata");
+    const members = safeField(metadata, "participants");
+    let models = [];
+    try { models = members?.getModelsArray?.() || members?.models || []; } catch {}
+    const messageWords = new Set(String(safeField(raw, "body") || safeField(data, "body") || safeField(raw, "caption") || "").toLocaleLowerCase().match(/[\p{L}\p{N}]+/gu) || []);
+    for (const member of models) {
+      const candidate = person(safeField(member, "id"));
+      const named = candidate && [candidate.name, ...candidate.aliases].some(name => name.toLocaleLowerCase().split(/[^\p{L}\p{N}]+/u).some(word => word.length >= 2 && messageWords.has(word)));
+      if (candidate && (includeRoster || named) && !participants.some(existing => existing.id === candidate.id)) participants.push(candidate);
+    }
+    let selfName = "";
+    try { selfName = String(root.WPP?.profile?.getMyProfileName?.() || "").slice(0, 48); } catch {}
+    return {
+      self_name: selfName, self_identity_known: selfIds.some(id => id.endsWith("@c.us")) && selfIds.some(id => id.endsWith("@lid")), quote_known: quoteKnown, mentions, mentions_incomplete: !!mentionPeople && mentionPeople.length > mentions.length, quoted_author: quotedAuthor,
+      quoted_text: quoteId ? String(safeField(quoted, "body") || safeField(quoted, "caption") || "").slice(0, 200) : "",
+      everyone: (Number(safeField(raw, "nonJidMentions") ?? safeField(data, "nonJidMentions")) & 1) === 1,
+      participants: includeRoster ? participants : participants.slice(0, 12), roster_incomplete: true,
+    };
+  }
+
   function mapMessage(raw, chatHint, nameHint, edited = false) {
     if (!raw) return null;
     const data = raw.attributes || raw;
@@ -773,11 +857,14 @@
     const snippet = deleted ? "" : String(raw.caption || data.caption || (format === "chat" ? (raw.body || data.body || "") : "")).slice(0, 1000);
     if (!deleted && format === "chat" && !snippet.trim()) return null;
     const fromMe = msgKey?.fromMe === true || id.startsWith("true_");
-    const quote = idOf(raw.quotedMsg?.id || data.quotedMsg?.id || raw.quotedStanzaID || data.quotedStanzaID);
-    const sender = fromMe ? L("Você", "You") : String(raw.sender?.formattedName || raw.sender?.name || raw.notifyName || data.notifyName || "").slice(0, 160);
-    const chatName = String(nameHint || raw.chat?.formattedTitle || raw.chat?.name || "").slice(0, 160);
-    const speaker = fromMe ? "" : idOf(raw.author || data.author || msgKey?.participant || raw.from || data.from);
-    const duration = Number(raw.ephemeralDuration || data.ephemeralDuration || raw.chat?.ephemeralDuration) || 0;
+    const quoted = safeField(raw, "quotedMsg") || safeField(data, "quotedMsg");
+    const quote = idOf(safeField(quoted, "id") || safeField(raw, "quotedStanzaID") || safeField(data, "quotedStanzaID"));
+    const senderObject = safeField(raw, "sender");
+    const chatObject = safeField(raw, "chat");
+    const sender = fromMe ? L("Você", "You") : String(safeField(senderObject, "formattedName") || safeField(senderObject, "name") || safeField(raw, "notifyName") || safeField(data, "notifyName") || "").slice(0, 160);
+    const chatName = String(nameHint || safeField(chatObject, "formattedTitle") || safeField(chatObject, "name") || "").slice(0, 160);
+    const speaker = fromMe ? "" : canonicalChat(safeField(raw, "author") || safeField(data, "author") || safeField(msgKey, "participant") || safeField(raw, "from") || safeField(data, "from")).replace(/@s\.whatsapp\.net$/, "@c.us");
+    const duration = Number(safeField(raw, "ephemeralDuration") || safeField(data, "ephemeralDuration") || safeField(chatObject, "ephemeralDuration")) || 0;
     const version = stamp(raw.latestEditSenderTimestampMs || data.latestEditSenderTimestampMs);
     let due = null;
     try {
@@ -792,6 +879,7 @@
       },
       at_ms: sent, from_me: fromMe, quoted_id: quote || null, kind: kinds[format] || "other",
       speaker: speaker || null, deleted, unavailable: !deleted && !snippet,
+      group_context: chat.endsWith("@g.us") && !deleted ? groupContext(raw, data, speaker) : null,
       edited_at: version || (edited ? Date.now() : null),
       expires_at: duration > 0 && (raw.isEphemeral || data.isEphemeral || data.ephemeralDuration) ? sent + duration * 1000 : null,
       due_at: Number.isFinite(due) ? due : null,
@@ -811,9 +899,39 @@
 
   async function ingest(messages, coverage) {
     if (!snapshot?.enabled || root.__whatrustLocked) return;
+    const scope = scopeKey(snapshot);
     const allowedMessages = messages.filter(row => allowed(row.message.chat_id));
     if (!allowedMessages.length && !coverage) return;
-    await invoke("attention_ingest", { messages: allowedMessages, coverage });
+    const groupIds = [...new Set(allowedMessages.filter(row => row.group_context).map(row => row.message.chat_id))];
+    for (const chatId of groupIds) {
+      let cached = groupRoster.get(chatId);
+      if ((!cached || Date.now() - cached.at > 5 * MINUTE) && root.WPP?.group?.getParticipants) {
+        try {
+          const models = await bounded(() => root.WPP.group.getParticipants(chatId));
+          if (Array.isArray(models)) {
+            cached = { at: Date.now(), models };
+            groupRoster.set(chatId, cached);
+          }
+        } catch {}
+      }
+      if (!cached) continue;
+      for (const row of allowedMessages.filter(item => item.message.chat_id === chatId && item.group_context)) {
+        const synthetic = { chat: { groupMetadata: { participants: { models: cached.models } } } };
+        const roster = groupContext(synthetic, synthetic, "", true).participants;
+        const text = row.message.snippet.toLocaleLowerCase();
+        const words = new Set(text.match(/[\p{L}\p{N}]+/gu) || []);
+        const relevant = roster.filter(person => [person.name, ...person.aliases].some(name => name.toLocaleLowerCase().split(/[^\p{L}\p{N}]+/u).some(word => word.length >= 2 && words.has(word))));
+        const incomplete = roster.length !== cached.models.length || roster.some(person => !person.name);
+        for (const person of relevant) {
+          if (!row.group_context.participants.some(current => current.id === person.id)) row.group_context.participants.push(person);
+        }
+        row.group_context.roster_incomplete = incomplete || row.group_context.participants.length > 12;
+        row.group_context.participants = row.group_context.participants.slice(0, 12);
+      }
+    }
+    if (!snapshot?.enabled || root.__whatrustLocked || scopeKey(snapshot) !== scope) throw new Error("WhatsApp scope changed");
+    const currentMessages = allowedMessages.filter(row => allowed(row.message.chat_id));
+    await invoke("attention_ingest", { messages: currentMessages, coverage });
   }
 
   function flushSoon() {
@@ -841,7 +959,10 @@
   function queue(row) {
     if (!row || (!row.deleted && row.at_ms < (snapshot?.backfill_from || snapshot?.since || 0) - OVERLAP)) return;
     const id = row.message.msg_id;
-    if (!liveQueue.get(id)?.deleted || row.deleted) liveQueue.set(id, row);
+    const previous = liveQueue.get(id);
+    if ((!previous?.deleted || row.deleted) && (!previous?.edited_at || (row.edited_at || 0) >= previous.edited_at || row.deleted)) {
+      liveQueue.set(id, row);
+    }
     if (liveQueue.size > 1000) liveQueue.delete(liveQueue.keys().next().value);
     flushSoon();
   }
@@ -877,7 +998,7 @@
     };
     wpp.on("conn.online", reconnect);
     wpp.on("conn.main_ready", reconnect);
-    wpp.on("conn.logout", () => reconnect(false));
+    wpp.on("conn.logout", () => { groupRoster.clear(); reconnect(false); });
   }
 
   function bounded(job) {
@@ -1005,6 +1126,10 @@
     return tickPending;
   }
 
+  if (root.__WHATRUST_TEST) {
+    root.__whatrustAttentionApi = { groupContext, mapMessage, ingest, badge, mount, setSnapshot: value => { snapshot = value; } };
+    return;
+  }
   root.__wrAttention = { mount, badge, mark, refresh };
   root.__whatrustAttentionRefresh = refresh;
   root.dispatchEvent(new Event("whatrust-attention-ready"));

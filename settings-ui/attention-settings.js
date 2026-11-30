@@ -63,6 +63,8 @@
     profile.value = selected;
     profile.onchange = () => { selected = profile.value; render(); };
     const enabled = input("checkbox", { checked: entry.prefs.enabled });
+    const autoClear = input("checkbox", { checked: entry.prefs.auto_clear_resolved });
+    const includeOutgoing = input("checkbox", { checked: entry.prefs.include_outgoing });
     const provider = select(Object.entries(providers).map(([id, [name]]) => [id, name]));
     provider.value = entry.prefs.provider;
     const schedule = entry.schedule;
@@ -82,6 +84,7 @@
     ));
     const consent = input("checkbox");
     const consentRow = row(l("Allow the selected provider to process eligible messages", "Permitir que o provedor selecionado processe mensagens elegíveis"), consent);
+    const groupPrivacy = el("p", l("For enabled groups, the provider also receives relevant participant names, mentions and reply context.", "Para grupos ativados, o provedor também recebe nomes relevantes, menções e contexto de respostas."), { className: "group-note" });
     const providerNote = el("p", "", { className: "group-note" });
     const backfill = select([["0", l("New activity only", "Somente atividade nova")], ["1", l("Past day", "Último dia")], ["3", l("Past 3 days", "Últimos 3 dias")], ["7", l("Past 7 days", "Últimos 7 dias")]]);
     const chats = input("number", { value: 10, min: 0, max: 100000, step: 1 });
@@ -137,6 +140,10 @@
     box.append(
       row(l("Account", "Conta"), profile),
       row(l("Enable automatic checks", "Ativar verificações automáticas"), enabled),
+      row(l("Automatically clear resolved items", "Limpar automaticamente itens resolvidos"), autoClear,
+        l("Resolved items move to History, where you can reopen them.", "Itens resolvidos vão para o Histórico, onde podem ser reabertos.")),
+      row(l("Create reminders from messages I send", "Criar lembretes a partir de mensagens que envio"), includeOutgoing,
+        l("Include promises and requests you send. Your replies can still resolve existing items.", "Inclui promessas e pedidos que você envia. Suas respostas ainda podem resolver itens existentes.")),
       row(l("Decision provider", "Provedor de decisões"), provider),
       row(l("API key", "Chave de API"), key),
       reuseRow, consentRow,
@@ -152,7 +159,7 @@
     );
     const actions = el("div", "", { className: "group-actions" });
     actions.append(save, remove);
-    form.append(box, providerNote, actions);
+    form.append(box, providerNote, groupPrivacy, actions);
     const calculator = el("div", "", { className: "boxed-list" });
     const calculatorHeading = el("h3", l("Cost calculator", "Calculadora de custo"));
     const calculatorHint = el("p", l(
@@ -193,6 +200,8 @@
       const enteredKey = key.value.trim();
       const options = {
         enabled: enabled.checked, provider: provider.value, schedule: currentSchedule(),
+        auto_clear_resolved: autoClear.checked,
+        include_outgoing: includeOutgoing.checked,
         time_zone: zone.value.trim(), use_saved_gemini: !reuseRow.hidden && reuse.checked,
         consent: consent.checked, backfill_days: enabled.checked ? Number(backfill.value) : 0
       };

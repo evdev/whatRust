@@ -40,6 +40,7 @@ pub(crate) struct Prepared {
 pub(crate) struct Answer {
     pub choice: String,
     pub probability: f64,
+    pub probabilities: BTreeMap<String, f64>,
 }
 
 #[derive(Debug, Default)]
@@ -361,6 +362,7 @@ fn parse_answer(answer: &Value, provider: Provider, allowed: &BTreeSet<String>) 
     Some(Answer {
         choice: choice.to_owned(),
         probability: selected,
+        probabilities: probabilities.into_iter().map(|(name, value)| (name.to_owned(), value)).collect(),
     })
 }
 
@@ -469,7 +471,8 @@ mod tests {
                 result.answers["r1"],
                 Answer {
                     choice: "open".into(),
-                    probability: 0.91
+                    probability: 0.91,
+                    probabilities: BTreeMap::from([("open".into(), 0.91), ("unclear".into(), 0.09)]),
                 }
             );
         }
