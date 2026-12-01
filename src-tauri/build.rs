@@ -33,6 +33,7 @@ fn main() {
             "switch_account",
             "reload_account_page",
             "report_sync_status",
+            "gap_recovery_report",
             "zoom_step",
             "voice_prefs",
             "voice_lookup",

@@ -292,6 +292,10 @@ macro_rules! account_webview {
                 },
             )
             .initialization_script(include_str!("../resources/sync-status.js"))
+            // Offline detection (above) offers Reconnect; this turns a
+            // reconnect into the messages that were missed while the socket
+            // was dead, read back from WhatsApp's own store.
+            .initialization_script(include_str!("../resources/gap-recovery.js"))
             .initialization_script(MEDIA_JS)
             .initialization_script(include_str!("../resources/privacy.js"))
             // WA-JS (Apache-2.0) reads WhatsApp's own media loader so a voice

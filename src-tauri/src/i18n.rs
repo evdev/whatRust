@@ -50,6 +50,19 @@ pub fn set(lang: Lang) {
     CURRENT.store(lang as u8, Ordering::Relaxed);
 }
 
+/// Force a language for one test. The setting is process-wide, so a test that
+/// asserts on displayed text must hold [`TEST_LANG`] across the assertion.
+#[cfg(test)]
+pub static TEST_LANG: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Take the language lock and select `lang`, so parallel tests cannot race.
+#[cfg(test)]
+pub fn set_lang_for_tests(lang: Lang) -> std::sync::MutexGuard<'static, ()> {
+    let guard = TEST_LANG.lock().unwrap_or_else(|e| e.into_inner());
+    set(lang);
+    guard
+}
+
 pub fn current() -> Lang {
     if CURRENT.load(Ordering::Relaxed) == Lang::En as u8 {
         Lang::En
@@ -222,6 +235,13 @@ static EN_TABLE: &[(&str, &str)] = &[
     ("Nova mensagem", "New message"),
     ("Você tem uma nova mensagem.", "You have a new message."),
     ("Você tem novas mensagens em {0} conversas.", "You have new messages in {0} chats."),
+    // recovered while offline
+    ("Uma mensagem chegou enquanto você estava offline.", "One message arrived while you were offline."),
+    ("{0} mensagens chegaram enquanto você estava offline.", "{0} messages arrived while you were offline."),
+    (" e mais {0} conversas", " and {0} more chats"),
+    ("Conversa", "Chat"),
+    ("Novas mensagens", "New messages"),
+    ("Chegaram mensagens enquanto você estava offline.", "Messages arrived while you were offline."),
     ("Você recebeu uma mensagem no WhatsApp.", "You received a message on WhatsApp."),
     ("Teste do whatRust", "whatRust test"),
     ("Se você está vendo este aviso, o Windows exibiu o teste.", "If you can see this notice, Windows displayed the test."),

@@ -93,6 +93,10 @@ jobs:
         if: matrix.js
         run: node --test src-tauri/resources/sync-status.test.mjs
 
+      - name: offline recovery tests — what a reconnect brings back
+        if: matrix.js
+        run: node --test src-tauri/resources/gap-recovery.test.mjs
+
       - name: voice.js tests — queue and transcript box
         if: matrix.js
         run: node src-tauri/resources/voice.test.mjs

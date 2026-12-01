@@ -479,6 +479,14 @@
       shown = next;
       paint(shown);
       desiredStatus = raw === "offline" ? "offline" : shown === "stale" ? "stale" : "online";
+      // The session is known to be down, whether or not the user presses
+      // Reconnect. Record it here too, so a socket that recovers on its own is
+      // still swept for the messages it missed (gap-recovery.js).
+      if (raw === "offline" && typeof target.__wrGapMark === "function") {
+        try {
+          target.__wrGapMark();
+        } catch (gapErr) {}
+      }
       report();
     }
     var wppBound = false;

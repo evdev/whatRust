@@ -104,6 +104,88 @@ pub fn reconnect_from_tray(app: &AppHandle) {
     }
 }
 
+#[derive(serde::Deserialize)]
+pub struct RecoveredChat {
+    /// Kept so the sweep is auditable and a malformed report can be rejected;
+    /// the summary itself names conversations, not ids.
+    #[serde(default)]
+    chat_id: String,
+    #[serde(default)]
+    chat_name: String,
+    #[serde(default)]
+    count: u32,
+    #[serde(default)]
+    senders: Vec<String>,
+    #[serde(default)]
+    latest_at: u64,
+}
+
+/// Bound and order a page's report. Pure, so the "the newest conversation
+/// survives the trim" rule is testable without a live webview.
+fn prepare_report(chats: Vec<RecoveredChat>) -> Vec<crate::notify::RecoveredChat> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out: Vec<crate::notify::RecoveredChat> = chats
+        .into_iter()
+        // A repeated report (a retried sweep) must not name a chat twice.
+        .filter(|chat| {
+            !chat.chat_id.is_empty() && chat.count > 0 && seen.insert(chat.chat_id.clone())
+        })
+        .map(|chat| crate::notify::RecoveredChat {
+            chat_name: chat.chat_name.chars().take(160).collect(),
+            count: chat.count.min(999),
+            senders: chat
+                .senders
+                .into_iter()
+                .take(3)
+                .map(|name| name.chars().take(48).collect())
+                .collect(),
+            latest_at: chat.latest_at,
+        })
+        .collect();
+    // Newest first *before* trimming, so the conversation that moved most
+    // recently is never the one the cap drops.
+    out.sort_by_key(|chat| std::cmp::Reverse(chat.latest_at));
+    out.truncate(40);
+    out
+}
+
+/// Messages that arrived while an account's socket was dead, gathered by
+/// `gap-recovery.js` once the connection came back.
+///
+/// What WhatsApp wrote to its own store after the socket came back, plus chats
+/// whose unread count grew but whose messages are not stored yet. The sweep
+/// does not open those chats: opening them marks them read. One summary is
+/// raised per recovery, not per message.
+#[tauri::command]
+pub fn gap_recovery_report(
+    window: tauri::Webview,
+    app: tauri::AppHandle,
+    scope: u64,
+    chats: Vec<RecoveredChat>,
+) -> Result<(), String> {
+    crate::integration::remote(&window)?;
+    crate::lock::require_unlocked(&app)?;
+    let label = window.label().to_string();
+    if crate::accounts::id_from_label(&label).is_none() {
+        return Err("forbidden".into());
+    }
+    // The page computes the summary; keep it to what the page can legitimately
+    // have seen so a compromised page cannot forge an unbounded notice.
+    let chats = prepare_report(chats);
+    if chats.is_empty() {
+        return Ok(());
+    }
+    let total: u32 = chats.iter().map(|chat| chat.count).sum();
+    // Counts only. Chat names are the user's contacts, and the diagnostic log
+    // does not keep those.
+    crate::dlog::log(&format!(
+        "sync: recovered {total} message(s) in {} chat(s) after {scope}",
+        chats.len(),
+    ));
+    crate::notify::recovered(&app, &label, &chats, scope);
+    Ok(())
+}
+
 #[tauri::command]
 pub fn report_sync_status(
     window: tauri::Webview,
@@ -134,8 +216,63 @@ pub fn report_sync_status(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_report, forget_label, highest_status, SyncStatus::*};
+    use super::SyncStatus::*;
+    use super::{apply_report, forget_label, highest_status, prepare_report, RecoveredChat};
     use std::collections::HashMap;
+
+    fn report(id: &str, at: u64) -> RecoveredChat {
+        RecoveredChat {
+            chat_id: id.into(),
+            chat_name: id.into(),
+            count: 1,
+            senders: Vec::new(),
+            latest_at: at,
+        }
+    }
+
+    #[test]
+    fn the_newest_conversation_survives_the_cap() {
+        // Sent oldest-last on purpose: the cap must not drop the newest chat
+        // just because the page listed it last.
+        let chats = (0..50)
+            .map(|i| report(&format!("chat-{i}"), 100 - i))
+            .collect();
+        let out = prepare_report(chats);
+        assert_eq!(out.len(), 40, "bounded");
+        assert_eq!(out[0].chat_name, "chat-0", "newest first");
+        assert!(
+            out.iter().any(|chat| chat.chat_name == "chat-0"),
+            "the newest conversation must never be the one trimmed"
+        );
+    }
+
+    #[test]
+    fn a_repeated_report_names_each_conversation_once() {
+        let out = prepare_report(vec![
+            report("a@c.us", 2),
+            report("a@c.us", 2),
+            report("b@c.us", 1),
+        ]);
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn a_malformed_or_empty_report_produces_no_notice() {
+        assert!(prepare_report(Vec::new()).is_empty());
+        let mut blank = report("", 5);
+        blank.chat_id.clear();
+        assert!(prepare_report(vec![blank]).is_empty());
+        let mut none = report("c@c.us", 5);
+        none.count = 0;
+        assert!(prepare_report(vec![none]).is_empty());
+    }
+
+    #[test]
+    fn a_huge_count_is_bounded_before_it_reaches_the_notice() {
+        let mut chat = report("c@c.us", 5);
+        chat.count = 100_000;
+        assert_eq!(prepare_report(vec![chat])[0].count, 999);
+    }
 
     #[test]
     fn a_repeat_report_does_not_count_as_a_change() {

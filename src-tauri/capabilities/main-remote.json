@@ -20,6 +20,7 @@
     "allow-switch-account",
     "allow-reload-account-page",
     "allow-report-sync-status",
+    "allow-gap-recovery-report",
     "allow-zoom-step",
     "allow-paste-clipboard",
     "notification:allow-is-permission-granted",

@@ -18,6 +18,10 @@ pub enum Source {
     WebView2,
     UnreadFallback,
     Visual,
+    /// Messages from a stretch when the socket was dead, gathered after the
+    /// connection returned. One summary per conversation, never per message:
+    /// a night offline must not raise a toast storm.
+    Recovered,
     Test,
 }
 
@@ -237,6 +241,59 @@ pub fn fallback_text(n: u32) -> (String, String) {
     )
 }
 
+/// One conversation that received messages while the socket was down.
+pub struct RecoveredChat {
+    pub chat_name: String,
+    pub count: u32,
+    pub senders: Vec<String>,
+    pub latest_at: u64,
+}
+
+/// The single notice for a recovery: a title naming how much came back and a
+/// body naming the conversations. `None` when nothing is worth showing.
+///
+/// A group with six messages is one line, not six alerts, because the user was
+/// away for the whole span and only needs to know what to read now.
+pub fn recovered_text(chats: &[RecoveredChat], shown: usize) -> Option<(String, String)> {
+    let total: u32 = chats.iter().map(|c| c.count).sum();
+    if total == 0 || chats.is_empty() {
+        return None;
+    }
+    let title = if total == 1 {
+        tr("Uma mensagem chegou enquanto você estava offline.").into_owned()
+    } else {
+        trf(
+            "{0} mensagens chegaram enquanto você estava offline.",
+            &[&total],
+        )
+    };
+    let named: Vec<String> = chats
+        .iter()
+        .take(shown)
+        .map(|chat| {
+            let who = if chat.chat_name.is_empty() {
+                chat.senders
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| tr("Conversa").into_owned())
+            } else {
+                chat.chat_name.clone()
+            };
+            if chat.count > 1 {
+                format!("{who} ({})", chat.count)
+            } else {
+                who
+            }
+        })
+        .collect();
+    let mut body = named.join(" · ");
+    let hidden = chats.len().saturating_sub(shown);
+    if hidden > 0 {
+        body.push_str(&trf(" e mais {0} conversas", &[&hidden]));
+    }
+    Some((title, body))
+}
+
 pub fn suppression(
     s: &crate::settings::Settings,
     unlocked: bool,
@@ -254,10 +311,14 @@ pub fn suppression(
     if source != Source::Test && crate::settings::quiet_now(s) {
         return Some("quiet_hours");
     }
-    if source != Source::Test && focused && !s.notify_when_focused {
+    // A recovered message is old by definition, so "the window is in front" is
+    // not a reason to stay silent: the user is only seeing it now because the
+    // app was offline when it arrived. Every other rule still applies.
+    let live_arrival = source != Source::Test && source != Source::Recovered;
+    if live_arrival && focused && !s.notify_when_focused {
         return Some("foreground_disabled");
     }
-    if source != Source::Test && active && focused && !s.notify_active_chat {
+    if live_arrival && active && focused && !s.notify_active_chat {
         return Some("active_chat_disabled");
     }
     if source == Source::Visual && s.respect_muted {
@@ -471,6 +532,67 @@ pub fn unread_increased(app: &AppHandle, label: &str, n: u32) {
             from_account(&app, &label, &t, &b, None, Source::UnreadFallback);
         }
     });
+}
+
+/// Deliver the single summary for messages that arrived while offline.
+///
+/// Recovered messages are old by definition, so the "you are looking at the
+/// window" suppressions do not apply the way they do to a live arrival: the
+/// point is to tell the user what they missed while they were away. Quiet
+/// hours, a locked app and notifications off still win.
+pub fn recovered(app: &AppHandle, label: &str, chats: &[RecoveredChat], scope: u64) -> bool {
+    let Some((title, body)) = recovered_text(chats, 6) else {
+        return false;
+    };
+    let s = crate::settings::load(app);
+    if !crate::lock::is_unlocked(app) {
+        crate::dlog::log("notification: recovered summary suppressed (locked)");
+        return false;
+    }
+    if !s.notifications {
+        crate::dlog::log("notification: recovered summary suppressed (notifications_disabled)");
+        return false;
+    }
+    if crate::settings::quiet_now(&s) {
+        crate::dlog::log("notification: recovered summary suppressed (quiet_hours)");
+        return false;
+    }
+    if !crate::accounts::notifications_on(&crate::accounts::load(app), label) {
+        crate::dlog::log(
+            "notification: recovered summary suppressed (account_notifications_disabled)",
+        );
+        return false;
+    }
+    if app.state::<Recent>().privacy_masked(label) {
+        // Same identity as the named summary, so a retried report does not
+        // raise a second generic notice. The text carries no chat names.
+        from_event(
+            app,
+            label,
+            tr("Novas mensagens").as_ref(),
+            tr("Chegaram mensagens enquanto você estava offline.").as_ref(),
+            None,
+            Source::Recovered,
+            &format!("recovered:{scope}"),
+            false,
+            None,
+        );
+        return true;
+    }
+    // One identity per gap. A retried report of the same outage is de-duplicated
+    // by the usual 60 s window; the next outage has its own scope.
+    from_event(
+        app,
+        label,
+        &title,
+        &body,
+        None,
+        Source::Recovered,
+        &format!("recovered:{scope}"),
+        false,
+        None,
+    );
+    true
 }
 
 pub fn visual_signal(
@@ -1137,6 +1259,100 @@ mod tests {
         assert!(!fallback_due(None, 2, false, true));
         assert!(!fallback_due(Some(1), 2, true, true));
         assert!(!fallback_due(Some(1), 2, false, false));
+    }
+
+    fn recovered(name: &str, count: u32, at: u64) -> RecoveredChat {
+        RecoveredChat {
+            chat_name: name.into(),
+            count,
+            senders: vec![name.into()],
+            latest_at: at,
+        }
+    }
+
+    #[test]
+    fn a_recovery_is_one_notice_summarising_every_chat() {
+        let _lang = crate::i18n::set_lang_for_tests(crate::i18n::Lang::En);
+        let chats = [recovered("Ana", 3, 30), recovered("Bo", 1, 20)];
+        let (title, body) = recovered_text(&chats, 6).unwrap();
+        assert_eq!(title, "4 messages arrived while you were offline.");
+        assert_eq!(
+            body, "Ana (3) · Bo",
+            "one line per conversation, not per message"
+        );
+    }
+
+    #[test]
+    fn a_single_recovered_message_reads_as_sentences_not_a_count() {
+        let _lang = crate::i18n::set_lang_for_tests(crate::i18n::Lang::En);
+        let (title, body) = recovered_text(&[recovered("Ana", 1, 10)], 6).unwrap();
+        assert_eq!(title, "One message arrived while you were offline.");
+        assert_eq!(body, "Ana");
+    }
+
+    #[test]
+    fn a_long_recovery_is_cut_off_with_a_remainder() {
+        let _lang = crate::i18n::set_lang_for_tests(crate::i18n::Lang::En);
+        let chats = [
+            recovered("Ana", 1, 50),
+            recovered("Bo", 1, 40),
+            recovered("Cy", 1, 30),
+            recovered("Di", 1, 20),
+        ];
+        let (_, body) = recovered_text(&chats, 2).unwrap();
+        assert_eq!(body, "Ana · Bo and 2 more chats");
+    }
+
+    #[test]
+    fn nothing_recovered_raises_nothing() {
+        assert!(recovered_text(&[], 6).is_none());
+        assert!(recovered_text(&[recovered("Ana", 0, 10)], 6).is_none());
+    }
+
+    #[test]
+    fn a_recovery_does_not_borrow_the_live_arrival_suppressions() {
+        // A recovered message is old by definition. The "you are looking at the
+        // window" rules must not drop it; quiet hours and a locked app still do.
+        let mut s = crate::settings::Settings::default();
+        s.notifications = true;
+        s.notify_when_focused = false;
+        s.notify_active_chat = false;
+        // Anchor the quiet window around the current minute so this assertion
+        // does not depend on the clock.
+        s.quiet_hours = false;
+        {
+            use chrono::Timelike;
+            let now = chrono::Local::now();
+            let minute = (now.hour() * 60 + now.minute()) as u32;
+            let next = (minute + 1) % 1440;
+            s.quiet_start = format!("{:02}:{:02}", minute / 60, minute % 60);
+            s.quiet_end = format!("{:02}:{:02}", next / 60, next % 60);
+        }
+        assert_eq!(
+            suppression(&s, true, true, true, Source::Recovered, Some(false)),
+            None,
+            "a focused window must not swallow the summary of what it missed"
+        );
+        // The same settings DO silence a live arrival, which is the whole point.
+        assert_eq!(
+            suppression(&s, true, true, true, Source::Page, None),
+            Some("foreground_disabled")
+        );
+        s.quiet_hours = true;
+        assert_eq!(
+            suppression(&s, true, true, true, Source::Recovered, Some(false)),
+            Some("quiet_hours")
+        );
+        s.quiet_hours = false;
+        assert_eq!(
+            suppression(&s, false, false, false, Source::Recovered, None),
+            Some("locked")
+        );
+        s.notifications = false;
+        assert_eq!(
+            suppression(&s, true, false, false, Source::Recovered, None),
+            Some("notifications_disabled")
+        );
     }
     #[test]
     fn lock_generation_invalidates_queued_work_across_unlocks() {

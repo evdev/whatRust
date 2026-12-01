@@ -242,6 +242,12 @@
     if (window.__whatrustLocked || recovery < 0) return;
     recovery = -1;
     allowReload();
+    // Record the gap before the page is replaced. A reload throws away the
+    // socket's resume state, so the messages the server still owed this device
+    // are never replayed — gap-recovery.js sweeps for them on the next load.
+    try {
+      if (typeof window.__wrGapMark === "function") window.__wrGapMark();
+    } catch (e) {}
     var hid = false;
     window.addEventListener("pagehide", function () { hid = true; }, { capture: true, once: true });
     if (typeof nativeReload === "function") reloadFresh();

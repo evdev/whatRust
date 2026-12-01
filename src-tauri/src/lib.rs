@@ -290,6 +290,7 @@ pub fn run() {
             commands::switch_account,
             commands::reload_account_page,
             sync_status::report_sync_status,
+            sync_status::gap_recovery_report,
             commands::zoom_step,
             clipboard::paste_clipboard,
             commands::get_settings,
