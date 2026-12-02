@@ -141,6 +141,7 @@ const SETTINGS_COMMANDS: &[&str] = &[
     "get_update_status",
     "check_for_updates",
     "install_update",
+    "reinstall_update",
     "restart_to_update",
     "open_release_page",
     "set_activity_recording",

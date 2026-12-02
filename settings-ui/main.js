@@ -802,14 +802,13 @@ window.addEventListener("DOMContentLoaded", () => {
   loadLock();
   wireLock();
   document.getElementById("save").addEventListener("click", save);
-  // Fork: update switches are commented out of the settings page.
   document.getElementById("relaunch").addEventListener("click", async () => {
     try { await invoke("restart_app"); } catch (e) { flash(String(e), 6000); }
   });
   // The update switches apply at once, like zoom and language.
-  // for (const id of ["auto_update_check", "auto_update_install"]) {
-  //   document.getElementById(id).addEventListener("change", save);
-  // }
+  for (const id of ["auto_update_check", "auto_update_install"]) {
+    document.getElementById(id).addEventListener("change", save);
+  }
   document.getElementById("proxy_mode").addEventListener("change", syncProxyRows);
   document.getElementById("proxy_restart_btn").addEventListener("click", async () => {
     try {

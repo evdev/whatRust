@@ -121,6 +121,7 @@ fn main() {
             "get_update_status",
             "check_for_updates",
             "install_update",
+            "reinstall_update",
             "restart_to_update",
             "open_release_page",
             // settings window and lock screen

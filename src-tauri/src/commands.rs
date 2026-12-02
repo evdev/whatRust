@@ -634,6 +634,17 @@ pub fn install_update(window: tauri::Webview, app: tauri::AppHandle) -> Result<(
     Ok(())
 }
 
+/// Reinstall the currently installed version from the latest release.
+#[tauri::command]
+pub fn reinstall_update(window: tauri::Webview, app: tauri::AppHandle) -> Result<(), String> {
+    if is_remote(&window) {
+        return Err("forbidden".into());
+    }
+    lock::require_unlocked(&app)?;
+    crate::update_service::reinstall_now(&app);
+    Ok(())
+}
+
 /// "Restart now" after an update replaced the app in place.
 #[tauri::command]
 pub fn restart_to_update(window: tauri::Webview, app: tauri::AppHandle) -> Result<(), String> {

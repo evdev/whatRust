@@ -43,11 +43,20 @@
     let title = "";
     let message = "";
     let progress = null;
-    let install = false, apply = false, restart = false, page = false;
+    let install = false, reinstall = false, apply = false, restart = false, page = false;
     const busy = s.state === "downloading" || s.state === "installing";
     switch (s.state) {
       case "checking": title = t("Looking for updates…"); break;
-      case "current": title = t("You are on the latest version"); break;
+      case "current":
+        title = t("You are on the latest version");
+        if (s.sameVersion) {
+          page = true;
+          if (!m.canInstall) message = m.howTo;
+          else if (m.id === "windows-msi") message = t("To reinstall this MSI version, download it from GitHub and run the installer manually.");
+          else if (!m.assetAvailable) message = t("This release has no file for your install type.");
+          else reinstall = true;
+        }
+        break;
       case "available":
       case "error":
         if (s.newer) {
@@ -58,6 +67,7 @@
           else install = true;
         } else if (s.state === "error") {
           title = t("Could not look for updates");
+          if (s.sameVersion && m.canInstall && m.id !== "windows-msi" && m.assetAvailable) reinstall = true;
         }
         break;
       case "downloading":
@@ -107,6 +117,7 @@
     $("upd_error").textContent = s.error || "";
     show("upd_error", !!s.error && s.state !== "checking");
     show("upd_install", install && !busy);
+    show("upd_reinstall", reinstall && !busy);
     $("upd_install").textContent = t("Download and install");
     show("upd_apply", apply);
     show("upd_restart", restart);
@@ -166,6 +177,7 @@
   window.addEventListener("DOMContentLoaded", () => {
     $("upd_check").addEventListener("click", () => act("check_for_updates"));
     $("upd_install").addEventListener("click", () => act("install_update"));
+    $("upd_reinstall").addEventListener("click", () => act("reinstall_update"));
     $("upd_apply").addEventListener("click", () => act("install_update"));
     $("upd_restart").addEventListener("click", () => act("restart_to_update"));
     $("upd_page").addEventListener("click", () => act("open_release_page"));

@@ -10,7 +10,7 @@
   </head>
   <body>
     <header class="app-header"><div><strong>Settings</strong><span>whatRust</span></div><button id="back-to-chat" type="button" class="secondary back-button" aria-label="Back to WhatsApp" title="Back to WhatsApp" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5 M12 5l-7 7 7 7"/></svg><span>Back to WhatsApp</span></button></header>
-    <div class="settings-layout"><nav class="settings-nav" aria-label="Settings"><a href="#sec-contas">Accounts</a><a href="#sec-notificacoes">Notifications</a><a href="#sec-voz">Transcription</a><a href="#sec-attention">Needs Attention</a><a href="#sec-standin">Stand-in</a><a href="#sec-aparencia">Appearance</a><a href="#sec-seguranca">Security</a><a href="#sec-sistema">Startup</a><a href="#sec-rede">Network</a><!-- Fork: hide self-update. Upstream releases would replace this build. <a href="#sec-atualizacoes">Updates</a> --><a href="#sec-atalhos">Shortcuts</a><a href="#sec-diagnostico">Diagnostics</a></nav>
+    <div class="settings-layout"><nav class="settings-nav" aria-label="Settings"><a href="#sec-contas">Accounts</a><a href="#sec-notificacoes">Notifications</a><a href="#sec-voz">Transcription</a><a href="#sec-attention">Needs Attention</a><a href="#sec-standin">Stand-in</a><a href="#sec-aparencia">Appearance</a><a href="#sec-seguranca">Security</a><a href="#sec-sistema">Startup</a><a href="#sec-rede">Network</a><a href="#sec-atualizacoes">Updates</a><a href="#sec-atalhos">Shortcuts</a><a href="#sec-diagnostico">Diagnostics</a></nav>
     <!-- Local preferences use familiar WhatsApp rows: titled
          groups of boxed-list rows, a title + subtitle on the left and the control
          on the right. Element ids are what main.js uses; keep them stable. -->
@@ -449,7 +449,6 @@ Set asked_if_ai to true only when the contact asks whether you are an AI, a bot,
         <p id="proxy_restart" class="hotkey-hint" hidden><span>Restart whatRust to apply the proxy.</span> <button type="button" id="proxy_restart_btn" class="secondary">Restart now</button></p>
       </section>
 
-      <!-- Fork: self-update section hidden.
       <section class="group" id="sec-atualizacoes">
         <h2 class="group-title">Updates</h2>
         <div class="boxed-list">
@@ -486,6 +485,7 @@ Set asked_if_ai to true only when the contact asks whether you are an AI, a bot,
           <p id="upd_error" class="hotkey-hint" role="alert" hidden></p>
           <div class="group-actions">
             <button type="button" id="upd_install" hidden>Download and install</button>
+            <button type="button" id="upd_reinstall" hidden>Reinstall this version</button>
             <button type="button" id="upd_apply" hidden>Restart and install</button>
             <button type="button" id="upd_restart" hidden>Restart now</button>
             <button type="button" id="upd_page" class="secondary" hidden>View on GitHub</button>
@@ -499,9 +499,8 @@ Set asked_if_ai to true only when the contact asks whether you are an AI, a bot,
           <h3>What's new</h3>
           <div id="upd_notes" class="notes"></div>
         </div>
-        <p class="group-note">Versions 0.6.10 and older cannot update themselves: install this version by hand once. Every downloaded file is checked against the checksum (SHA-256) published with the release before it is installed.</p>
+        <p class="group-note">Every downloaded file is checked against the checksum (SHA-256) published with this fork's GitHub release before it is installed.</p>
       </section>
-      -->
 
       <section class="group" id="sec-atalhos">
         <h2 class="group-title">Shortcuts</h2>
@@ -605,6 +604,6 @@ Set asked_if_ai to true only when the contact asks whether you are an AI, a bot,
     <script src="attention-settings.js"></script>
     <script src="panel.js"></script>
     <script src="notes.js"></script>
-    <!-- <script src="updates.js"></script> -->
+    <script src="updates.js"></script>
   </body>
 </html>

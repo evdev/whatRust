@@ -123,7 +123,9 @@ jobs:
 
       - name: summary.js tests — ranges and menu placement
         if: matrix.js
-        run: node src-tauri/resources/summary.test.mjs
+        run: |
+          node src-tauri/resources/summary.test.mjs
+          node --test src-tauri/resources/summary-background.test.mjs
 
       - name: autoreply.js tests — 1:1 chats, echo, and search
         if: matrix.js
@@ -151,6 +153,10 @@ jobs:
       - name: settings-ui language tests (every UI string has an English entry)
         if: matrix.js
         run: node settings-ui/i18n.test.mjs
+
+      - name: settings-ui update controls
+        if: matrix.js
+        run: node settings-ui/updates.test.mjs
 
       - name: notification tests
         if: matrix.js

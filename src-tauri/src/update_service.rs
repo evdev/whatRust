@@ -22,16 +22,10 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 
-// The fork does not call `start` (see lib.rs). These stay so the scheduler can
-// be turned back on, and the tests still exercise them.
-#[allow(dead_code)]
 const FIRST_CHECK_DELAY: Duration = Duration::from_secs(60);
 /// With `WHATRUST_UPDATE_FEED` set (tests, local end-to-end runs) nobody waits a minute.
-#[allow(dead_code)]
 const FIRST_CHECK_DELAY_OVERRIDDEN: Duration = Duration::from_secs(3);
-#[allow(dead_code)]
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
-#[allow(dead_code)]
 const TICK: Duration = Duration::from_secs(5 * 60);
 
 // ---- persisted bookkeeping --------------------------------------------------------------------
@@ -154,6 +148,7 @@ pub fn status_json(app: &AppHandle) -> Value {
         "current": env!("CARGO_PKG_VERSION"),
         "state": s.state,
         "newer": s.latest.as_ref().is_some_and(|r| r.version > updater::current_version()),
+        "sameVersion": s.latest.as_ref().is_some_and(|r| r.version == updater::current_version()),
         "latest": s.latest.as_ref().map(|r| json!({
             "version": r.version.to_string(),
             "name": r.name,
@@ -192,7 +187,7 @@ fn publish(app: &AppHandle) {
 
 // ---- checking -----------------------------------------------------------------------------------
 
-/// Ask GitHub for the newest release. Returns the newer release, if any.
+/// Ask GitHub for the newest release. Returns it only if the check succeeds.
 fn check(app: &AppHandle) -> Option<Release> {
     if BUSY.swap(true, Ordering::SeqCst) {
         return None;
@@ -219,9 +214,7 @@ fn check(app: &AppHandle) -> Option<Release> {
                 rel.version,
                 if newer { "newer" } else { "current" }
             ));
-            if newer {
-                found = Some(rel.clone());
-            }
+            found = Some(rel.clone());
             set(|s| {
                 if !busy_with_install {
                     s.state = if newer { "available" } else { "current" };
@@ -265,7 +258,9 @@ pub fn check_now(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
         if let Some(rel) = check(&app) {
-            announce(&app, &rel);
+            if rel.version > updater::current_version() {
+                announce(&app, &rel);
+            }
         }
     });
 }
@@ -362,13 +357,35 @@ fn finish(app: &AppHandle, rel: &Release, outcome: Outcome, auto: bool) {
 
 /// Download, verify and (unless `auto` on a type that restarts the app) apply
 /// the release found by the last check.
-fn run_install(app: &AppHandle, auto: bool) {
+#[derive(Clone, Copy)]
+enum InstallIntent {
+    AutomaticUpdate,
+    ManualUpdate,
+    Reinstall,
+}
+
+fn version_allowed(
+    intent: InstallIntent,
+    release: &semver::Version,
+    current: &semver::Version,
+) -> bool {
+    match intent {
+        InstallIntent::AutomaticUpdate | InstallIntent::ManualUpdate => release > current,
+        InstallIntent::Reinstall => release == current,
+    }
+}
+
+fn run_install(app: &AppHandle, intent: InstallIntent) {
     let Some(rel) = crate::lock::guard(status()).latest.clone() else {
         return;
     };
-    if rel.version <= updater::current_version() || BUSY.swap(true, Ordering::SeqCst) {
+    if !version_allowed(intent, &rel.version, &updater::current_version())
+        || (matches!(intent, InstallIntent::Reinstall) && matches!(method(), Method::WindowsMsi))
+        || BUSY.swap(true, Ordering::SeqCst)
+    {
         return;
     }
+    let auto = matches!(intent, InstallIntent::AutomaticUpdate);
     set(|s| {
         s.state = "downloading";
         s.received = 0;
@@ -447,7 +464,23 @@ pub fn install_now(app: &AppHandle) {
                 apply_staged(&app, &rel, staged, false)
             }
             Some(_) => {}
-            None => run_install(&app, false),
+            None => run_install(&app, InstallIntent::ManualUpdate),
+        }
+    });
+}
+
+/// Refresh the release metadata before reinstalling, so replaced assets are picked up.
+pub fn reinstall_now(app: &AppHandle) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Some(rel) = check(&app) {
+            if version_allowed(
+                InstallIntent::Reinstall,
+                &rel.version,
+                &updater::current_version(),
+            ) {
+                run_install(&app, InstallIntent::Reinstall);
+            }
         }
     });
 }
@@ -499,12 +532,10 @@ pub fn release_page_url(app: &AppHandle) -> Option<tauri::Url> {
 // ---- background loop ------------------------------------------------------------------------------
 
 /// Whether a background check is due: never checked this run, or six hours ago.
-#[allow(dead_code)]
 fn due(last: Option<std::time::Instant>) -> bool {
     last.is_none_or(|t| t.elapsed() >= CHECK_EVERY)
 }
 
-#[allow(dead_code)]
 fn first_delay(feed_overridden: bool) -> Duration {
     if feed_overridden {
         FIRST_CHECK_DELAY_OVERRIDDEN
@@ -513,7 +544,6 @@ fn first_delay(feed_overridden: bool) -> Duration {
     }
 }
 
-#[allow(dead_code)]
 pub fn start(app: &AppHandle) {
     updater::clean_stale();
     method(); // decide while the executable is still the one we started from
@@ -529,10 +559,12 @@ pub fn start(app: &AppHandle) {
                 let s = crate::settings::load(&app);
                 if s.auto_update_check && due(last) {
                     last = Some(std::time::Instant::now());
-                    if let Some(rel) = check(&app) {
+                    if let Some(rel) =
+                        check(&app).filter(|r| r.version > updater::current_version())
+                    {
                         announce(&app, &rel);
                         if s.auto_update_install && method().auto_install_default() {
-                            run_install(&app, true);
+                            run_install(&app, InstallIntent::AutomaticUpdate);
                         }
                     }
                 }
@@ -563,5 +595,24 @@ mod tests {
         let p: Persisted = serde_json::from_str("{}").unwrap();
         assert_eq!(p.last_check_ms, 0);
         assert_eq!(p.notified, "");
+    }
+
+    #[test]
+    fn reinstall_is_explicit_and_never_installs_an_older_or_newer_release() {
+        let current = semver::Version::new(1, 2, 3);
+        let older = semver::Version::new(1, 2, 2);
+        let newer = semver::Version::new(1, 2, 4);
+        for intent in [InstallIntent::AutomaticUpdate, InstallIntent::ManualUpdate] {
+            assert!(!version_allowed(intent, &older, &current));
+            assert!(!version_allowed(intent, &current, &current));
+            assert!(version_allowed(intent, &newer, &current));
+        }
+        assert!(!version_allowed(InstallIntent::Reinstall, &older, &current));
+        assert!(version_allowed(
+            InstallIntent::Reinstall,
+            &current,
+            &current
+        ));
+        assert!(!version_allowed(InstallIntent::Reinstall, &newer, &current));
     }
 }

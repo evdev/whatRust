@@ -328,6 +328,7 @@ pub fn run() {
             commands::get_update_status,
             commands::check_for_updates,
             commands::install_update,
+            commands::reinstall_update,
             commands::restart_to_update,
             commands::open_release_page,
             commands::unlock_password,
@@ -563,9 +564,7 @@ pub fn run() {
             // restore or a hot-unplugged display never strands a window where
             // it cannot be grabbed.
             window::start_offscreen_watchdog(handle);
-            // Fork: do not start the upstream self-updater. It would check
-            // the original repo and can install those releases over this build.
-            // update_service::start(handle);
+            update_service::start(handle);
             memory::start(handle);
             // Let setup return before accessing tray/window APIs again. This
             // avoids waiting on the Windows UI loop while it is being created.

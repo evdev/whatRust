@@ -137,7 +137,8 @@ Translation sends the transcript text to your chosen provider. Summarizing a cha
 - **Settings → Network** supports HTTP and SOCKS5 proxies. Restart after changing the proxy. Proxies that require credentials need a local relay.
 - Voice messages are supported. Voice and video calls work on Windows and macOS when WhatsApp enables browser calling for your account. Both call types were verified in this fork’s 0.6.16 Windows ARM64 test build. Screen sharing during calls also works on Windows. Choose **Move to New Window** during a call to open it in a movable, resizable window. Linux builds do not currently support calls. Press **Ctrl/Cmd+Shift+P** to open the privacy blur controls before sharing your screen.
 - WhatsApp’s Acrobat-powered PDF tools work in whatRust on Windows, subject to WhatsApp’s feature availability.
-- To update this fork, use the installer linked above. On Windows, the PowerShell installer verifies the download against the published checksum.
+- Settings → Updates checks this fork's GitHub releases and can download and verify updates automatically. On Windows, restart and install the staged update when prompted. Source builds and some package-managed installations must be updated manually. Existing builds without this feature need to be installed again once.
+- After checking for updates, choose **Reinstall this version** to download the current release again when its files have been replaced without changing the version. MSI installations need to be reinstalled manually.
 
 whatRust uses WebView2 on Windows, WKWebView on macOS, and WebKitGTK on Linux. The Linux build needs WebKitGTK 2.46.1 or newer for WhatsApp's QR login. The macOS build targets Apple Silicon and requires macOS 12.1 or newer.
 

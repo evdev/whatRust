@@ -31,12 +31,14 @@ jobs:
           else
             tag="$INPUT_TAG"
           fi
-          if [ -n "$tag" ] && [ "$GITHUB_REF_TYPE" != tag ]; then
+          if [ -n "$tag" ]; then
             version=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n1)
             case "$tag" in
               "v$version") ;;
               *) echo "::error::tag $tag does not match the version being built (v$version)"; exit 1 ;;
             esac
+          fi
+          if [ -n "$tag" ] && [ "$GITHUB_REF_TYPE" != tag ]; then
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
               echo "::error::tag $tag already exists"; exit 1
             fi
@@ -124,6 +126,29 @@ jobs:
           releaseDraft: ${{ env.RELEASE_TAG != '' }}
           prerelease: false
           args: ${{ matrix.args }}
+
+      # Tauri builds the .app and DMG, but this updater also needs an archive
+      # containing the .app for in-place macOS updates.
+      - name: Package macOS update archive
+        if: startsWith(matrix.platform, 'macos-') && env.RELEASE_TAG != ''
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          if [ -n "$TARGET" ]; then bundle_dir="src-tauri/target/$TARGET/release/bundle/macos"; else bundle_dir="src-tauri/target/release/bundle/macos"; fi
+          case "${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}" in
+            aarch64-*) arch=aarch64 ;;
+            x86_64-*) arch=x64 ;;
+            *) echo "::error::unsupported macOS target"; exit 1 ;;
+          esac
+          app="$bundle_dir/whatRust.app"
+          test -d "$app/Contents/MacOS"
+          archive="$RUNNER_TEMP/whatRust_${RELEASE_TAG#v}_${arch}.app.tar.gz"
+          tar -czf "$archive" -C "$bundle_dir" whatRust.app
+          gh release upload "$RELEASE_TAG" "$archive" --clobber
 
       # Build-only runs (no tag) publish nothing, so keep the Windows installers
       # as run artifacts for testing a branch before it is released.

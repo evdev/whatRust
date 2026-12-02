@@ -588,6 +588,7 @@
   var openId = "";
   var entries = [];
   var ENTRY_CAP = 40;
+  var entriesVersion = Object.create(null);
 
   function trimEntries() {
     if (entries.length > ENTRY_CAP) entries = entries.slice(entries.length - ENTRY_CAP);
@@ -1187,8 +1188,9 @@
   }
 
   function loadEntries(chatId) {
+    var version = entriesVersion[chatId] || 0;
     return invoke("chat_summaries", { chat_id: chatId }).then(function (list) {
-      if (chatId !== openId) return;
+      if (chatId !== openId || version !== (entriesVersion[chatId] || 0)) return;
       entriesChat = chatId;
       entries = entries.filter(function (item) { return item.chat_id !== chatId; }).concat(list || []);
       trimEntries();
@@ -1397,8 +1399,12 @@
       inflight = false;
     }
     if (run && run.drop) return;
-    if (!entry || entry.chat_id !== openId) return;
+    if (!entry) return;
+    entriesVersion[entry.chat_id] = (entriesVersion[entry.chat_id] || 0) + 1;
     remember(entry);
+    if (entry.chat_id !== openId || !sameChat({ id: entry.chat_id })) return;
+    entriesChat = "";
+    loadEntries(entry.chat_id);
     paintAll();
     if (!current) return;
     hideCard();
@@ -1409,6 +1415,17 @@
     }
   }
 
+  function showRun(runId, text, canCancel) {
+    var run = runs[runId];
+    if (!run || run.drop) return;
+    run.text = text;
+    run.canCancel = canCancel;
+    if (!sameChat({ id: run.chat })) return;
+    paintCard(text, canCancel ? [
+      { label: L("Cancelar", "Cancel"), fn: function () { dropRun(runId); inflight = false; currentRun = 0; hideCard(); } },
+    ] : []);
+  }
+
   function start(chat, range) {
     if (inflight) return;
     inflight = true;
@@ -1417,9 +1434,7 @@
     runs[runId] = { drop: false, chat: chat.id, range: range };
     var offset = tzOffset();
     var bounds = windowBounds(range, Date.now(), offset);
-    paintCard(L("Lendo as mensagens…", "Reading messages…"), [
-      { label: L("Cancelar", "Cancel"), fn: function () { dropRun(runId); inflight = false; currentRun = 0; hideCard(); } },
-    ]);
+    showRun(runId, L("Lendo as mensagens…", "Reading messages…"), true);
     collect(chat.id, bounds.start, runId).then(function (result) {
       var messages = result && result.messages || [];
       if (runId !== currentRun || (runs[runId] && runs[runId].drop)) return finish(runId, null);
@@ -1434,15 +1449,13 @@
           if (currentRun === runId) {
             currentRun = 0;
             inflight = false;
-            paintCard(L("Não há mensagens nesse intervalo.", "No messages in that range."), [
+            if (sameChat(chat)) paintCard(L("Não há mensagens nesse intervalo.", "No messages in that range."), [
               { label: L("Fechar", "Close"), fn: hideCard },
             ]);
           }
           return;
         }
-        paintCard(L("Resumindo…", "Summarizing…"), [
-          { label: L("Cancelar", "Cancel"), fn: function () { dropRun(runId); inflight = false; currentRun = 0; hideCard(); } },
-        ]);
+        showRun(runId, L("Resumindo…", "Summarizing…"), true);
         return invoke("summarize_chat", {
           chat_id: chat.id,
           chat_name: chat.name,
@@ -1457,10 +1470,10 @@
           message_count: built.count,
         }).then(function (draftId) {
           var run = runs[runId];
-          if (!run || run.drop || currentRun !== runId || !sameChat(chat)) {
+          if (!run || run.drop || currentRun !== runId) {
             return finish(runId, null);
           }
-          paintCard(L("Salvando…", "Saving…"), []);
+          showRun(runId, L("Salvando…", "Saving…"), false);
           return invoke("chat_summary_save", { draftId: draftId }).then(function (entry) {
             finish(runId, entry);
           });
@@ -1475,7 +1488,8 @@
         return;
       }
       inflight = false;
-      paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
+      currentRun = 0;
+      if (sameChat(chat)) paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
     });
   }
 
@@ -1485,7 +1499,14 @@
   }
 
   function begin(range) {
-    if (inflight) return;
+    if (inflight) {
+      var active = runs[currentRun];
+      if (active && sameChat({ id: active.chat })) showRun(currentRun, active.text, active.canCancel);
+      else paintCard(L("Um resumo já está sendo criado em outra conversa.", "A summary is already being created in another chat."), [
+        { label: L("Fechar", "Close"), fn: hideCard },
+      ]);
+      return;
+    }
     var chat = activeChat();
     if (!chat) {
       paintCard(L("Abra uma conversa primeiro.", "Open a chat first."), [
@@ -1580,15 +1601,13 @@
     var chat = activeChat();
     var id = chat ? chat.id : "";
     if (id === openId) return;
-    var previous = openId;
     openId = id;
     if (pending) hideCompanion();
     hideCard();
-    if (inflight) {
-      currentRun = 0;
-      inflight = false;
-    }
+    var run = runs[currentRun];
+    if (run && !run.drop && run.chat === id) showRun(currentRun, run.text, run.canCancel);
     paintAll();
+    ensureEntries();
   }
 
   var entriesChat = "";

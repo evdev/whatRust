@@ -1642,6 +1642,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn default_release_source_is_this_fork() {
+        if option_env!("WHATRUST_REPO").is_none_or(str::is_empty) {
+            assert_eq!(REPO, "evdev/whatRust");
+            assert!(asset_url_ok(
+                "https://github.com/evdev/whatRust/releases/download/v9.9.9/whatRust_9.9.9_x64-setup.exe",
+                false
+            ));
+            assert!(!asset_url_ok(
+                "https://github.com/karem505/whatRust/releases/download/v9.9.9/whatRust_9.9.9_x64-setup.exe",
+                false
+            ));
+        }
+    }
+
     // ---- AppImage ----
 
     struct Fixture {
