@@ -202,9 +202,11 @@ pub fn run() {
                             & !tauri_plugin_window_state::StateFlags::VISIBLE
                             & !tauri_plugin_window_state::StateFlags::DECORATIONS,
                     )
-                    // Reply and call popup labels are transient.
+                    // Popup window labels are transient.
                     .with_filter(|label| {
-                        !label.starts_with("mention-") && !window::is_call_popout_window(label)
+                        !label.starts_with("mention-")
+                            && !window::is_call_popout_window(label)
+                            && !window::is_video_popout_window(label)
                     })
                     .build(),
             )
@@ -291,6 +293,7 @@ pub fn run() {
             commands::reload_account_page,
             sync_status::report_sync_status,
             sync_status::gap_recovery_report,
+            window::close_video_popout,
             commands::zoom_step,
             clipboard::paste_clipboard,
             commands::get_settings,

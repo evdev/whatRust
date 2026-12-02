@@ -192,7 +192,7 @@ test("only message ports attached to the WhatsApp worker count as sync traffic",
   api.watchSocketMessages(target, () => { hits++; });
   const worker = new target.Worker("https://web.whatsapp.com/static_resources/webworker_v1/init_script/");
   const other = new target.Worker("https://web.whatsapp.com/other.js");
-  assert.equal(worker.messageListeners, 1);
+  assert.equal(worker.messageListeners, 2, "one listener watches startup and one observes transferred ports");
   assert.equal(other.messageListeners, 0);
 
   async function receive(port, remote) {

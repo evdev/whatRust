@@ -52,12 +52,13 @@ function harness({ origin = 'https://web.whatsapp.com' } = {}) {
   let n = 0;
   const URL = { createObjectURL: () => 'blob:https://web.whatsapp.com/' + (++n), revokeObjectURL() {} };
   const timers = [];
-  const window = { location: { origin }, __TAURI__: { core: { invoke: (cmd, args) => { logs.push(args.msg); return Promise.resolve(); } } } };
-  runInNewContext(source, { window, document, URL, Event, Element, HTMLMediaElement, HTMLVideoElement, HTMLImageElement, MutationObserver,
-    WeakSet, WeakMap, Map, Object, String, setTimeout: fn => timers.push(fn) });
+  const globals = { document, URL, Event, Element, HTMLMediaElement, HTMLVideoElement, HTMLImageElement, MutationObserver,
+    WeakSet, WeakMap, Map, Object, String, setTimeout: fn => timers.push(fn) };
+  const window = { ...globals, location: { origin }, __TAURI__: { core: { invoke: (cmd, args) => { logs.push(args.msg); return Promise.resolve(); } } } };
+  runInNewContext(source, { window, ...globals });
   const flush = () => { while (timers.length) timers.shift()(); };
   const trusted = type => { const e = new Event(type); e.isTrusted = true; return e; };
-  return { document, body, URL, logs, flush, trusted, Element, HTMLMediaElement };
+  return { window, document, body, URL, logs, flush, trusted, Element, HTMLMediaElement };
 }
 
 test('does nothing outside web.whatsapp.com', () => {
@@ -80,6 +81,22 @@ test('a blob video loads with preload=metadata; other sources are left alone', (
   assert.equal(v.preload, 'metadata');
   v.preload = 'none';
   assert.equal(v.preload, 'none');
+});
+
+test('a video created in the pop-out gets the Linux blob workaround in its own realm', () => {
+  const { window: opener } = harness();
+  const h = harness({ origin: 'null' });
+  h.window.location.protocol = 'about:';
+  h.window.opener = opener;
+  const video = h.document.createElement('video');
+  const src = h.URL.createObjectURL({ type: 'video/mp4' });
+  video.src = src;
+  assert.equal(video.preload, 'auto');
+
+  opener.__wrInstallPopupVideoMedia(h.window);
+  video.src = src;
+  assert.equal(video.preload, 'metadata');
+  assert.equal(h.window.__wrInstallPopupVideoMedia, undefined);
 });
 
 test('setAttribute("src") is covered too, and the page preload comes back afterwards', () => {

@@ -297,6 +297,7 @@ macro_rules! account_webview {
             // was dead, read back from WhatsApp's own store.
             .initialization_script(include_str!("../resources/gap-recovery.js"))
             .initialization_script(MEDIA_JS)
+            .initialization_script(include_str!("../resources/video-viewer.js"))
             .initialization_script(if cfg!(target_os = "macos") {
                 include_str!("../resources/macos-video-playback.js")
             } else {
@@ -347,6 +348,7 @@ macro_rules! account_webview {
             } else {
                 ""
             })
+            .initialization_script(include_str!("../resources/video-popout.js"))
             // Drag-and-drop is done by capturing the OS drop in Rust and streaming the file
             // into the page (see `register_drop_handler` + bridge.js `__whatrustDropFeed`).
             // We deliberately KEEP Tauri's drag-drop handler enabled (except on Windows, see
@@ -361,6 +363,14 @@ macro_rules! account_webview {
             .on_page_load(|view, page| {
                 if page.event() == tauri::webview::PageLoadEvent::Started {
                     crate::scheduled_messages::forget_view(view.app_handle(), view.label());
+                    let popups = video_popouts(view.app_handle(), view.label());
+                    if !popups.is_empty() {
+                        let _ = view.app_handle().run_on_main_thread(move || {
+                            for popup in popups {
+                                let _ = popup.destroy();
+                            }
+                        });
+                    }
                 } else {
                     let _ = view.eval("window.__wrScheduleDeliveryRefresh?.(true)");
                 }
@@ -828,6 +838,8 @@ fn choose_download_destination(
 enum NewWindowRoute {
     /// The active call moves into a native window with the same opener.
     CallPopout,
+    /// The WhatsApp video floater renders into a separate desktop window.
+    VideoPopout(String),
     /// A WhatsApp link: load the mapped WhatsApp Web page in the same window.
     InApp(tauri::Url),
     /// An ordinary link: the system's default browser / mail / phone handler.
@@ -837,7 +849,11 @@ enum NewWindowRoute {
 }
 
 fn new_window_route(url: &tauri::Url) -> NewWindowRoute {
-    if is_whatsapp_origin(url.as_str()) && matches!(url.path(), "/call/popout" | "/call/popout/") {
+    if let Some(id) = video_popout_id(url) {
+        NewWindowRoute::VideoPopout(id.to_owned())
+    } else if is_whatsapp_origin(url.as_str())
+        && matches!(url.path(), "/call/popout" | "/call/popout/")
+    {
         NewWindowRoute::CallPopout
     } else if let Some(target) = crate::links::whatsapp_web_url(url.as_str()) {
         NewWindowRoute::InApp(target)
@@ -855,6 +871,24 @@ fn route_new_window(
     features: NewWindowFeatures,
 ) -> NewWindowResponse<tauri::Wry> {
     match new_window_route(&url) {
+        NewWindowRoute::VideoPopout(id) => {
+            if app.get_webview(label).is_some_and(|view| {
+                crate::integration::remote(&view).is_ok()
+                    && view.url().is_ok_and(|url| is_whatsapp_origin(url.as_str()))
+            }) && crate::lock::is_unlocked(app)
+                && !has_video_popout(app, label)
+            {
+                match build_video_popout(app, label, id, features) {
+                    Ok(window) => {
+                        if crate::lock::is_unlocked(app) && window.show().is_ok() {
+                            return NewWindowResponse::Create { window };
+                        }
+                        let _ = window.destroy();
+                    }
+                    Err(_) => crate::dlog::log("video: could not create popout window"),
+                }
+            }
+        }
         NewWindowRoute::CallPopout => {
             let from_whatsapp = app
                 .get_webview(label)
@@ -895,9 +929,110 @@ fn route_new_window(
 }
 
 const CALL_POPOUT_PREFIX: &str = "call-popout-";
+const VIDEO_POPOUT_PREFIX: &str = "video-popout-";
+const VIDEO_POPOUT_URL_PREFIX: &str = "about:blank#whatrust-video-popout-";
 
 pub(crate) fn is_call_popout_window(label: &str) -> bool {
     label.starts_with(CALL_POPOUT_PREFIX)
+}
+
+pub(crate) fn is_video_popout_window(label: &str) -> bool {
+    label.starts_with(VIDEO_POPOUT_PREFIX)
+}
+
+fn valid_video_popout_id(id: &str) -> bool {
+    id.len() == 32
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn video_popout_id(url: &tauri::Url) -> Option<&str> {
+    let id = url.as_str().strip_prefix(VIDEO_POPOUT_URL_PREFIX)?;
+    valid_video_popout_id(id).then_some(id)
+}
+
+fn video_popout_label(opener_label: &str, id: &str) -> String {
+    format!("{VIDEO_POPOUT_PREFIX}{opener_label}-{id}")
+}
+
+fn video_popout_belongs_to(label: &str, opener_label: &str) -> bool {
+    label
+        .strip_prefix(VIDEO_POPOUT_PREFIX)
+        .and_then(|tail| tail.rsplit_once('-'))
+        .is_some_and(|(opener, id)| opener == opener_label && valid_video_popout_id(id))
+}
+
+fn video_popouts(app: &AppHandle, opener_label: &str) -> Vec<WebviewWindow> {
+    app.webview_windows()
+        .into_iter()
+        .filter_map(|(label, popup)| video_popout_belongs_to(&label, opener_label).then_some(popup))
+        .collect()
+}
+
+pub(crate) fn has_video_popout(app: &AppHandle, opener_label: &str) -> bool {
+    app.webview_windows()
+        .keys()
+        .any(|label| video_popout_belongs_to(label, opener_label))
+}
+
+pub(crate) fn destroy_video_popout(app: &AppHandle, opener_label: &str) {
+    for window in video_popouts(app, opener_label) {
+        let _ = window.destroy();
+    }
+}
+
+#[tauri::command]
+pub fn close_video_popout(
+    window: tauri::Webview,
+    app: AppHandle,
+    id: String,
+) -> Result<(), String> {
+    crate::integration::remote(&window)?;
+    if !valid_video_popout_id(&id) {
+        return Err("invalid video popout id".into());
+    }
+    if let Some(popup) = app.get_webview_window(&video_popout_label(window.label(), &id)) {
+        app.run_on_main_thread(move || {
+            let _ = popup.destroy();
+        })
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+fn build_video_popout(
+    app: &AppHandle,
+    opener_label: &str,
+    id: String,
+    features: NewWindowFeatures,
+) -> tauri::Result<WebviewWindow> {
+    let popup_url = format!("{VIDEO_POPOUT_URL_PREFIX}{id}");
+    let window = WebviewWindowBuilder::new(
+        app,
+        video_popout_label(opener_label, &id),
+        WebviewUrl::External("about:blank".parse().expect("valid URL")),
+    )
+    .title(crate::i18n::tr("Vídeo do WhatsApp"))
+    .inner_size(720.0, 480.0)
+    .visible(false)
+    .window_features(features)
+    .background_throttling(BackgroundThrottlingPolicy::Disabled)
+    .on_navigation(move |url| url.as_str() == "about:blank" || url.as_str() == popup_url)
+    .on_new_window(|_, _| NewWindowResponse::Deny)
+    .build()?;
+
+    let handle = app.clone();
+    let opener_label = opener_label.to_owned();
+    let notify_close = format!("window.__wrVideoPopoutClosed?.('{id}')");
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            if let Some(opener) = handle.get_webview(&opener_label) {
+                let _ = opener.eval(&notify_close);
+            }
+        }
+    });
+    Ok(window)
 }
 
 fn build_call_popout(app: &AppHandle, features: NewWindowFeatures) -> tauri::Result<WebviewWindow> {
@@ -1674,6 +1809,7 @@ fn register_focus_listener(app: &AppHandle, win: &WebviewWindow) {
             }
         }
         tauri::WindowEvent::Destroyed => {
+            destroy_video_popout(&app_handle, &label);
             crate::scheduled_messages::forget_view(&app_handle, &label);
             crate::sync_status::forget(&app_handle, &label);
         }
@@ -2338,6 +2474,7 @@ pub(crate) fn release_account_webview(app: &AppHandle, label: &str) {
         }
         return;
     }
+    destroy_video_popout(app, label);
     crate::scheduled_messages::forget_view(app, label);
     #[cfg(target_os = "macos")]
     crate::menubar::forget_window(label);
@@ -3567,6 +3704,35 @@ mod tests {
         assert_eq!(route("about:blank"), NewWindowRoute::Ignore);
         assert_eq!(route("file:///etc/passwd"), NewWindowRoute::Ignore);
         assert_eq!(route("javascript:alert(1)"), NewWindowRoute::Ignore);
+    }
+
+    #[test]
+    fn only_the_video_popout_marker_routes_to_a_video_window() {
+        use super::{new_window_route, NewWindowRoute, VIDEO_POPOUT_URL_PREFIX};
+        let route = |url: &str| new_window_route(&url.parse().unwrap());
+        let id = "00112233445566778899aabbccddeeff";
+        assert_eq!(
+            route(&format!("{VIDEO_POPOUT_URL_PREFIX}{id}")),
+            NewWindowRoute::VideoPopout(id.into())
+        );
+        for other in [
+            "about:blank",
+            "about:blank#whatrust-video-popout",
+            "about:blank#whatrust-video-popout-other",
+            "https://web.whatsapp.com/#whatrust-video-popout",
+        ] {
+            assert!(!matches!(route(other), NewWindowRoute::VideoPopout(_)));
+        }
+    }
+
+    #[test]
+    fn video_popouts_have_distinct_labels_scoped_to_their_account() {
+        use super::{video_popout_belongs_to, video_popout_label};
+        let old = video_popout_label("wa-account-extra", "00112233445566778899aabbccddeeff");
+        let new = video_popout_label("wa-account-extra", "ff112233445566778899aabbccddeeff");
+        assert_ne!(old, new);
+        assert!(video_popout_belongs_to(&old, "wa-account-extra"));
+        assert!(!video_popout_belongs_to(&old, "wa-account"));
     }
 
     #[test]

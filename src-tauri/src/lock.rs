@@ -187,6 +187,10 @@ fn lock_on_main(app: &AppHandle, prompt: bool) {
     crate::voice::push_prefs(app, &crate::settings::load(app));
     let mut hidden = Vec::new();
     for (label, w) in app.windows() {
+        if crate::window::is_video_popout_window(&label) {
+            let _ = w.destroy();
+            continue;
+        }
         if should_hide(&label) && w.is_visible().unwrap_or(false) {
             let _ = w.hide();
             if crate::sessions::enabled() && !crate::window::is_call_popout_window(&label) {

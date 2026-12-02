@@ -12,6 +12,8 @@
   "use strict";
   if (window.__wrClassicWorker) return;
   var current = window.Worker;
+  var bootstrapReady = false;
+  var watchedWorkers = new WeakSet();
   function workerUrl(url) {
     try {
       if (typeof url === "string") return url;
@@ -47,6 +49,12 @@
         note();
       }
       var worker = new Orig(url, next);
+      if (bootstrap && !watchedWorkers.has(worker) && typeof worker.addEventListener === "function") {
+        watchedWorkers.add(worker);
+        worker.addEventListener("message", function (event) {
+          if (event.data?.type === "worker_setup" && event.data.message === "worker_started") bootstrapReady = true;
+        });
+      }
       if (bootstrap && typeof window.__wrWatchSyncWorker === "function") {
         try { window.__wrWatchSyncWorker(worker); } catch (e) {}
       }
@@ -67,4 +75,27 @@
     if (current) current = install(current);
     window.__wrClassicWorker = true;
   } catch (e) { /* leave the native constructor alone */ }
+
+  // WhatsApp's bootstrap can create its worker without receiving worker_started.
+  // Retry once per tab session while the zero-progress splash is still visible.
+  if (window.location?.origin !== "https://web.whatsapp.com") return;
+  function checkStalledStartup() {
+    try {
+      if (bootstrapReady || document.querySelector("#pane-side") ||
+          window.sessionStorage.getItem("whatrust.startupRetry")) return;
+      var progress = document.querySelector('progress, [role="progressbar"]');
+      var value = progress && (progress.getAttribute("value") ?? progress.getAttribute("aria-valuenow"));
+      if (!document.hidden && !window.__whatrustLocked && navigator.onLine && progress &&
+          progress.getClientRects().length && value === "0" &&
+          typeof window.__whatrustRecoverConnection === "function") {
+        window.sessionStorage.setItem("whatrust.startupRetry", "1");
+        var tauri = window.__TAURI__;
+        if (tauri && tauri.core) tauri.core.invoke("dlog", { msg: "startup: retrying stalled zero-progress page" }).catch(function () {});
+        window.__whatrustRecoverConnection();
+        return;
+      }
+    } catch (e) { /* Leave WhatsApp's own loading state alone. */ }
+    window.setTimeout(checkStalledStartup, 5_000);
+  }
+  window.setTimeout(checkStalledStartup, 60_000);
 })();

@@ -25,11 +25,15 @@
 //
 // Hardware (VA-API) decoded frames also come out black or transparent on a
 // canvas; Rust turns those decoders off for the webview (see gpu.rs).
-(function () {
+(function installMedia(window, popupRealm) {
   "use strict";
-  if (window.location.origin !== "https://web.whatsapp.com") return;
+  if (!popupRealm && window.location.origin !== "https://web.whatsapp.com") return;
   if (window.__whatrustMedia) return;
   window.__whatrustMedia = true;
+  var realm = popupRealm || globalThis;
+  var { document, Element, Event, HTMLMediaElement, HTMLVideoElement, HTMLImageElement,
+    HTMLAudioElement, MutationObserver, URL } = realm;
+  var setTimeout = realm.setTimeout.bind(realm), clearTimeout = realm.clearTimeout?.bind(realm);
   function note(m) {
     try {
       var t = window.__TAURI__;
@@ -200,6 +204,15 @@
   } catch (e) {
     note("not installed: " + e);
   }
+
+  if (popupRealm) return;
+  // React creates the detached player's video using the popup document, whose
+  // media prototypes are separate from the opener's.
+  window.__wrInstallPopupVideoMedia = function (popup) {
+    if (popup.opener === window && popup.location.protocol === "about:" && popup.document) {
+      installMedia(popup, popup);
+    }
+  };
 
   // -- 5. one sound stream: give back the stream of an <audio> not playing --
   // WebKitGTK keeps one PulseAudio/PipeWire stream open for every <audio> that
@@ -485,4 +498,4 @@
   } catch (e) {
     note("shared audio context not installed: " + e);
   }
-})();
+})(window);

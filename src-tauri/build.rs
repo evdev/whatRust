@@ -34,6 +34,7 @@ fn main() {
             "reload_account_page",
             "report_sync_status",
             "gap_recovery_report",
+            "close_video_popout",
             "zoom_step",
             "voice_prefs",
             "voice_lookup",

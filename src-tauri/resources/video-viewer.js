@@ -1,0 +1,113 @@
+// Give the WhatsApp video player all the space in its media stage.
+(() => {
+  "use strict";
+  if (location.origin !== "https://web.whatsapp.com") return;
+
+  const viewerSelector = ':is([data-testid="media-viewer-modal"], [data-animate-media-viewer])';
+  const playerSelector = `${viewerSelector} [data-testid="media-video"]`;
+  const fitAttribute = "data-wr-video-fit";
+  const boxAttribute = "data-wr-video-box";
+  let active;
+  const resize = new ResizeObserver(fitVideo);
+
+  function clearSize(fit) {
+    fit.style.removeProperty("--wr-video-width");
+    fit.style.removeProperty("--wr-video-height");
+    fit.setAttribute(fitAttribute, "");
+  }
+
+  function fitVideo() {
+    if (!active) return;
+    const { player, box, fit } = active;
+    const video = player.querySelector("video");
+    let width = video?.videoWidth;
+    let height = video?.videoHeight;
+    // WhatsApp writes a pixel-sized box with the ratio before metadata arrives.
+    // After a source swap, wait for its new metadata so we don't reuse that ratio.
+    if (!(width && height) && !active.waitingForMetadata) {
+      width = box.style.width.endsWith("px") ? parseFloat(box.style.width) : 0;
+      height = box.style.height.endsWith("px") ? parseFloat(box.style.height) : 0;
+    }
+    const scale = Math.min(fit.clientWidth / width, fit.clientHeight / height);
+    if (!(width > 0 && height > 0 && scale > 0)) {
+      clearSize(fit);
+      return;
+    }
+
+    fit.style.setProperty("--wr-video-width", width * scale + "px");
+    fit.style.setProperty("--wr-video-height", height * scale + "px");
+    fit.setAttribute(fitAttribute, "sized");
+  }
+
+  function clearPlayer() {
+    resize.disconnect();
+    clearSize(active.fit);
+    active.fit.removeAttribute(fitAttribute);
+    active.box.removeAttribute(boxAttribute);
+    active = undefined;
+  }
+
+  function usePlayer(player) {
+    if (!player?.isConnected || player === active?.player) return;
+    // WhatsApp puts the player inside an inline-sized box, then a flex fit
+    // container. When present, the caption paragraph follows that container.
+    const box = player.parentElement;
+    const fit = box?.parentElement;
+    if (box?.localName !== "div" || fit?.localName !== "div") return;
+    const viewer = fit.closest(viewerSelector);
+    if (!viewer || viewer === fit) return;
+
+    if (active) clearPlayer();
+    active = { player, box, fit };
+    fit.setAttribute(fitAttribute, "");
+    box.setAttribute(boxAttribute, "");
+    fitVideo();
+    resize.observe(fit);
+  }
+
+  function videoDimensionsChanged(event) {
+    if (!(event.target instanceof HTMLVideoElement)) return;
+    const player = event.target.closest(playerSelector);
+    if (!player) return;
+    usePlayer(player);
+    if (active?.player !== player) return;
+    if (event.type === "emptied") {
+      active.waitingForMetadata = true;
+      clearSize(active.fit);
+    } else {
+      if (event.target.videoWidth && event.target.videoHeight) active.waitingForMetadata = false;
+      fitVideo();
+    }
+  }
+
+  function install() {
+    const style = document.createElement("style");
+    style.textContent = `
+      [${fitAttribute}] + p { display: none !important; }
+      [${fitAttribute}="sized"] > [${boxAttribute}] {
+        width: var(--wr-video-width) !important;
+        height: var(--wr-video-height) !important;
+      }
+    `;
+    document.head.append(style);
+    usePlayer(document.querySelector(playerSelector));
+
+    // Inspect only added subtrees so chat updates do not trigger a full scan.
+    new MutationObserver((records) => {
+      if (active && (active.player.parentElement !== active.box || active.box.parentElement !== active.fit ||
+          !active.player.isConnected || !active.player.matches(playerSelector))) clearPlayer();
+      for (const { addedNodes } of records) {
+        for (const node of addedNodes) {
+          if (node.nodeType !== Node.ELEMENT_NODE || !node.isConnected) continue;
+          usePlayer(node.matches(playerSelector) ? node : node.querySelector(playerSelector));
+        }
+      }
+    }).observe(document, { childList: true, subtree: true });
+    document.addEventListener("loadedmetadata", videoDimensionsChanged, true);
+    document.addEventListener("resize", videoDimensionsChanged, true);
+    document.addEventListener("emptied", videoDimensionsChanged, true);
+  }
+
+  if (document.head) install();
+  else document.addEventListener("DOMContentLoaded", install, { once: true });
+})();

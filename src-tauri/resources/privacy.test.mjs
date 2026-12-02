@@ -79,3 +79,17 @@ test('native privacy receives saved state and later changes in order', async () 
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.deepEqual(calls, [['set_notification_privacy', true], ['set_notification_privacy', false]]);
 });
+
+test('the video pop-out uses gallery blur and honors the idle blur override', () => {
+  const { window, html } = harness({ stored: { on: true, idle: { on: true, amt: 25 }, g: { gallery: { amt: 18 } } } });
+  const privacy = window.__whatrustPrivacy;
+  assert.match(privacy.videoPopoutCss(), /blur\(18px\)/);
+  assert.match(privacy.videoPopoutCss(), /video:hover/);
+  html.setAttribute('data-wr-idle', 'on');
+  assert.match(privacy.videoPopoutCss(), /blur\(25px\)/);
+  assert.doesNotMatch(privacy.videoPopoutCss(), /:hover/);
+  privacy.onActivity();
+  assert.match(privacy.videoPopoutCss(), /blur\(18px\)/);
+  privacy.toggle();
+  assert.equal(privacy.videoPopoutCss(), '');
+});

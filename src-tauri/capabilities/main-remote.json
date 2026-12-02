@@ -21,6 +21,7 @@
     "allow-reload-account-page",
     "allow-report-sync-status",
     "allow-gap-recovery-report",
+    "allow-close-video-popout",
     "allow-zoom-step",
     "allow-paste-clipboard",
     "notification:allow-is-permission-granted",

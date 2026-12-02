@@ -6,13 +6,15 @@ import { test } from 'node:test';
 
 const source = readFileSync(new URL('./classic-worker.js', import.meta.url), 'utf8');
 
-function boot(win) {
+function boot(win, globals = {}) {
   function NativeWorker(url, opts) {
     this.url = url;
     this.opts = opts;
+    this.listeners = {};
   }
+  NativeWorker.prototype.addEventListener = function (type, listener) { this.listeners[type] = listener; };
   win.Worker = NativeWorker;
-  runInNewContext(source, { window: win });
+  runInNewContext(source, { window: win, ...globals });
 }
 
 test('the WhatsApp worker bootstrap is opened as a classic worker', () => {
@@ -23,6 +25,67 @@ test('the WhatsApp worker bootstrap is opened as a classic worker', () => {
   assert.equal(worker.opts.type, 'classic');
   assert.equal(worker.opts.name, 'WAWebBackendWorker');
   assert.equal(worker.url, url);
+});
+
+test('retries a visible zero-progress splash once when no bootstrap worker started', () => {
+  let check, retries = 0, stored = false, progressValue = '0';
+  const progress = { getClientRects: () => [1], getAttribute: name => name === 'value' ? progressValue : null };
+  const doc = { hidden: false, querySelector: selector => selector === '#pane-side' ? null : progress };
+  const win = {
+    location: { origin: 'https://web.whatsapp.com' },
+    setTimeout(fn, delay) { assert.ok(delay === 60000 || delay === 5000); check = fn; },
+    sessionStorage: { getItem: () => stored, setItem: () => { stored = true; } },
+    __whatrustRecoverConnection: () => retries++,
+  };
+  boot(win, { document: doc, navigator: { onLine: true } });
+  progressValue = '1'; check(); assert.equal(retries, 0);
+  progressValue = '0'; check(); assert.equal(retries, 1);
+  check(); assert.equal(retries, 1);
+});
+
+test('retries when WhatsApp creates a worker but never receives worker_started', () => {
+  let check, retries = 0;
+  const win = {
+    location: { origin: 'https://web.whatsapp.com' },
+    setTimeout(fn) { check = fn; },
+    sessionStorage: { getItem: () => null, setItem() {} },
+    __whatrustRecoverConnection: () => retries++,
+  };
+  const doc = { hidden: false, querySelector: selector => selector === '#pane-side' ? null : ({ getClientRects: () => [1], getAttribute: () => '0' }) };
+  boot(win, { document: doc, navigator: { onLine: true } });
+  const worker = new win.Worker('https://web.whatsapp.com/static_resources/webworker_v1/init_script/', { type: 'classic' });
+  check();
+  assert.equal(retries, 1);
+  worker.listeners.message({ data: { type: 'worker_setup', message: 'worker_started' } });
+  check();
+  assert.equal(retries, 1);
+});
+
+test('does not retry after the backend reports worker_started', () => {
+  let check, retries = 0;
+  const win = { location: { origin: 'https://web.whatsapp.com' }, setTimeout(fn) { check = fn; },
+    sessionStorage: { getItem: () => null, setItem() {} }, __whatrustRecoverConnection: () => retries++ };
+  const doc = { hidden: false, querySelector: selector => selector === '#pane-side' ? null : ({ getClientRects: () => [1], getAttribute: () => '0' }) };
+  boot(win, { document: doc, navigator: { onLine: true } });
+  const worker = new win.Worker('https://web.whatsapp.com/static_resources/webworker_v1/init_script/', { type: 'module' });
+  worker.listeners.message({ data: { type: 'worker_setup', message: 'worker_started' } });
+  check();
+  assert.equal(retries, 0);
+});
+
+test('waits until the stalled account becomes visible and ignores unrelated worker messages', () => {
+  let check, retries = 0;
+  const win = { location: { origin: 'https://web.whatsapp.com' }, setTimeout(fn) { check = fn; },
+    sessionStorage: { getItem: () => null, setItem() {} }, __whatrustRecoverConnection: () => retries++ };
+  const doc = { hidden: true, querySelector: selector => selector === '#pane-side' ? null : ({ getClientRects: () => [1], getAttribute: () => '0' }) };
+  boot(win, { document: doc, navigator: { onLine: true } });
+  const worker = new win.Worker('https://web.whatsapp.com/static_resources/webworker_v1/init_script/', { type: 'module' });
+  worker.listeners.message({ data: { type: 'other', message: 'worker_started' } });
+  check();
+  assert.equal(retries, 0);
+  doc.hidden = false;
+  check();
+  assert.equal(retries, 1);
 });
 
 test('other module workers are left alone', () => {

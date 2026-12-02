@@ -139,6 +139,7 @@ pub fn switch_script() -> String {
 
 /// English text for each Portuguese source string. Placeholders are `{0}`, `{1}`.
 static EN_TABLE: &[(&str, &str)] = &[
+    ("Vídeo do WhatsApp", "WhatsApp Video"),
     // download folder and app icon
     ("A pasta não existe.", "The folder does not exist."),
     ("Não é possível gravar nessa pasta.", "That folder is not writable."),

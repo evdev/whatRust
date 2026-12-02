@@ -93,8 +93,9 @@
       document.documentElement.setAttribute("data-wr-idle", "on");
     }, num(cfg.idle.secs, 5, 3600) * 1000);
   }
+  function onActivity() { if (cfg.on && cfg.idle.on) armIdle(); }
   ["mousemove", "mousedown", "keydown", "wheel", "touchstart"].forEach(function (ev) {
-    window.addEventListener(ev, function () { if (cfg.on && cfg.idle.on) armIdle(); }, true);
+    window.addEventListener(ev, onActivity, true);
   });
   document.addEventListener("visibilitychange", function () {
     if (document.hidden && cfg.on && cfg.idle.on) document.documentElement.setAttribute("data-wr-idle", "on");
@@ -167,6 +168,17 @@
     toggle: function () { cfg.on = !cfg.on; apply(); syncs.forEach(function (f) { f(); }); },
     panel: togglePanel,
     masksNotifications: masksNotifications,
+    onActivity: onActivity,
+    videoPopoutCss: function () {
+      if (!cfg.on) return "";
+      var idle = cfg.idle.on && document.documentElement.getAttribute("data-wr-idle") === "on";
+      if (!idle && !cfg.g.gallery.on) return "";
+      var amount = num(idle ? cfg.idle.amt : cfg.g.gallery.amt, 1, 40);
+      var rule = "#player video{filter:blur(" + amount + "px)!important;" +
+        (cfg.noTransition ? "" : "transition:filter .15s ease;") + "}";
+      if (!idle) rule += (cfg.unblurHover ? "html:hover #player video" : "#player video:hover") + "{filter:none!important}";
+      return rule;
+    },
     // Native notifications (bridge.js) go through here first. While the blur is
     // on they must not leak what the page hides: the sender name, the message
     // and the sender's photo follow the matching groups.
