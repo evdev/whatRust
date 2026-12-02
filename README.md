@@ -68,7 +68,9 @@ Messages from the same chat and account share a popup; other chats get separate 
 
 ### Transcribe voice notes and videos
 
-In **Settings → Transcription**, turn on **Transcribe voice notes** to see the words under each note. New incoming voice notes can start transcribing while whatRust is running, even before you open their chat. Enable **Transcribe videos** to add a **Transcribe** button to supported videos. whatRust transcribes the audio locally and keeps the transcripts on this computer, separately for each account.
+In **Settings → Transcription**, turn on **Transcribe voice notes** to see the words under each note. New incoming and outgoing voice notes can start transcribing while whatRust is running, even before you open their chat. Enable **Transcribe videos** to add a **Transcribe** button to supported videos. whatRust transcribes the audio locally and keeps the transcripts on this computer, separately for each account.
+
+Needs Attention uses available voice transcripts to find items and to check whether later incoming or outgoing messages resolve them. Automatic clearing follows the Needs Attention settings. Transcripts used for these checks are sent to the configured Needs Attention provider.
 
 - **Windows x64:** Open FluidVoice, download a speech model, and enable its local API. Then click **Test connection** in whatRust. whatRust detects the Windows beta on port `47610` and reads its token from FluidVoice's settings, so the older default port setting can stay as it is.
 - **Windows ARM64:** Use **GenieX CLI** and download **Qwen3-ASR 0.6B Q8** from the Transcription settings. This requires a supported Snapdragon NPU and about 1.1 GiB for the model.

@@ -25,11 +25,11 @@
     return type === "ptt" || type === "audio";
   }
 
-  function incomingVoiceId(msg) {
+  function liveVoiceId(msg) {
     if (!isVoiceMessage(msg)) return "";
     var key = msg.id || (msg.attributes && msg.attributes.id);
     var id = typeof key === "string" ? key : key && key._serialized;
-    return isMessageId(id) && id.indexOf("false_") === 0 ? id : "";
+    return isMessageId(id) ? id : "";
   }
 
   function messageType(msg) {
@@ -673,7 +673,7 @@
     root.__whatrustVoiceApi = {
       isMessageId: isMessageId,
       isVoiceMessage: isVoiceMessage,
-      incomingVoiceId: incomingVoiceId,
+      liveVoiceId: liveVoiceId,
       isVideoMessage: isVideoMessage,
       looksLikeVoiceRow: looksLikeVoiceRow,
       chatApiReady: chatApiReady,
@@ -1177,7 +1177,7 @@
     if (incomingArmed || !root.WPP || typeof root.WPP.on !== "function") return;
     incomingArmed = true;
     root.WPP.on("chat.new_message", function (msg) {
-      var id = incomingVoiceId(msg);
+      var id = liveVoiceId(msg);
       if (!id) return;
       if (!prefsReady) {
         pendingIncoming.push({ id: id, msg: msg });

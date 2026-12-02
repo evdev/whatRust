@@ -3575,6 +3575,48 @@ mod tests {
     }
 
     #[test]
+    fn voice_transcripts_create_work_and_resolve_it_in_both_directions() {
+        for from_me in [false, true] {
+            let mut chat = Chat::default();
+            let mut source = message(1, "");
+            source.kind = "voice".into();
+            source.unavailable = true;
+            merge_message(&mut chat, source.clone(), 1_000);
+            source.message.snippet = "Can you send the blue sample invoice?".into();
+            source.unavailable = false;
+            merge_message(&mut chat, source, 1_500);
+            let batch = model::prepare(&chat, 4);
+            model::apply(
+                &mut chat,
+                &batch,
+                &answers(&[("work_p1", "reply", 0.99)]),
+                Provider::Openai,
+                1_500,
+            )
+            .unwrap();
+            assert_eq!(chat.items.len(), 1);
+            chat.checked = chat.revision;
+
+            let mut evidence = message(2, "");
+            evidence.kind = "voice".into();
+            evidence.from_me = from_me;
+            evidence.unavailable = true;
+            merge_message(&mut chat, evidence.clone(), 2_000);
+            evidence.message.snippet =
+                "I have now sent the blue sample invoice. The requested work is complete.".into();
+            evidence.unavailable = false;
+            merge_message(&mut chat, evidence, 2_500);
+            let batch = model::prepare_with_direction(&chat, 4, false);
+            let mut decision = answers(&[("close_o1", "p1", 0.99)]);
+            decision.get_mut("close_o1").unwrap().probabilities =
+                BTreeMap::from([("p1".into(), 0.99), ("open".into(), 0.01)]);
+            model::apply_with_auto(&mut chat, &batch, &decision, Provider::Openai, 3_000, true)
+                .unwrap();
+            assert!(chat.items[0].auto_resolved, "from_me={from_me}");
+        }
+    }
+
+    #[test]
     fn attention_automatic_resolution_handles_trimmed_source_and_source_expiry() {
         let mut chat = Chat::default();
         let source = message(1, "Send the invoice.");

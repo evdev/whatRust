@@ -82,9 +82,9 @@ assert(api.isVoiceMessage({ type: "ptt" }), "ptt is a voice note");
 assert(api.isVoiceMessage({ attributes: { type: "audio" } }), "audio messages count");
 assert(!api.isVoiceMessage({ type: "chat" }), "text messages are skipped");
 assert(!api.isVoiceMessage(null), "missing messages are skipped");
-assert(api.incomingVoiceId({ id: { _serialized: id }, type: "ptt" }) === id, "incoming voice models expose their serialized id");
-assert(!api.incomingVoiceId({ id: "true_123@c.us_SENT", type: "ptt" }), "outgoing notes are not treated as incoming");
-assert(!api.incomingVoiceId({ id, type: "video" }), "incoming videos remain on demand");
+assert(api.liveVoiceId({ id: { _serialized: id }, type: "ptt" }) === id, "incoming voice models expose their serialized id");
+assert(api.liveVoiceId({ id: "true_123@c.us_SENT", type: "ptt" }) === "true_123@c.us_SENT", "outgoing voice notes are included");
+assert(!api.liveVoiceId({ id, type: "video" }), "videos remain on demand");
 assert(api.isVideoMessage({ type: "video" }) && api.isVideoMessage({ attributes: { type: "ptv" } }), "regular and instant videos are eligible");
 assert(!api.isVideoMessage({ type: "image" }) && !api.isVideoMessage({ type: "video", isGif: true }) && !api.isVideoMessage({ type: "video", isViewOnce: true }), "photos, GIFs and view-once videos are excluded");
 const thumbnailRow = {
@@ -267,6 +267,7 @@ const listeners = {};
 const calls = [];
 const savedId = "false_123@c.us_SAVED";
 const newId = "false_456@c.us_NEW";
+const sentId = "true_456@c.us_SENT";
 const live = {
   location: { origin: "https://web.whatsapp.com" },
   WPP: { isReady: true, on: (event, fn) => { listeners[event] = fn; }, chat: {
@@ -288,11 +289,13 @@ await new Promise((resolve) => setImmediate(resolve));
 listeners["chat.new_message"]({ id: { _serialized: savedId }, type: "ptt" });
 listeners["chat.new_message"]({ id: newId, type: "audio" });
 listeners["chat.new_message"]({ id: newId, type: "audio" });
+listeners["chat.new_message"]({ id: sentId, type: "ptt" });
 for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
 assert(calls.some(([cmd, noteId]) => cmd === "voice_lookup" && noteId === savedId), "incoming notes check the saved transcript first");
 assert(!calls.some(([cmd, noteId]) => cmd === "download" && noteId === savedId), "a saved transcript avoids another download");
 assert(calls.filter(([cmd, noteId]) => cmd === "download" && noteId === newId).length === 1, "a new note is downloaded once without opening its chat");
-assert(calls.filter(([cmd]) => cmd === "transcribe_voice").length === 1, "the incoming note is sent for transcription");
+assert(calls.some(([cmd, noteId]) => cmd === "download" && noteId === sentId), "an outgoing note is downloaded without opening its chat");
+assert(calls.filter(([cmd]) => cmd === "transcribe_voice").length === 2, "incoming and outgoing notes are sent for transcription");
 live.__whatrustVoicePrefs({ enabled: false });
 listeners["chat.new_message"]({ id: "false_456@c.us_DISABLED", type: "ptt" });
 await new Promise((resolve) => setImmediate(resolve));
