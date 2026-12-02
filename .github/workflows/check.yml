@@ -165,6 +165,9 @@ jobs:
       - name: media.js sound tests
         run: node --test src-tauri/resources/media-audio.test.mjs
 
+      - name: macOS video playback tests
+        run: node --test src-tauri/resources/macos-video-playback.test.mjs
+
       - name: release-notes renderer tests (HTML in a release body stays text)
         if: matrix.js
         run: node settings-ui/notes.test.mjs

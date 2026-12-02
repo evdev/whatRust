@@ -297,6 +297,11 @@ macro_rules! account_webview {
             // was dead, read back from WhatsApp's own store.
             .initialization_script(include_str!("../resources/gap-recovery.js"))
             .initialization_script(MEDIA_JS)
+            .initialization_script(if cfg!(target_os = "macos") {
+                include_str!("../resources/macos-video-playback.js")
+            } else {
+                ""
+            })
             .initialization_script(include_str!("../resources/privacy.js"))
             // WA-JS (Apache-2.0) reads WhatsApp's own media loader so a voice
             // note can be transcribed without pressing play. voice.js renders
