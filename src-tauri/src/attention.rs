@@ -838,6 +838,38 @@ fn rule_id(id: &str, kind: Kind) -> String {
     )
 }
 
+fn actionable(
+    item: &Item,
+    chat: &Chat,
+    is_group: bool,
+    enabled: bool,
+    awake: bool,
+    at: u64,
+) -> bool {
+    let muted = !item.manual && chat.muted.contains(&item.kind);
+    item.state == Status::Open
+        && !muted
+        && !item.review_close
+        && !item.snooze_until.is_some_and(|until| at < until)
+        && (item.manual
+            || enabled
+                && awake
+                && at >= item.eligible_at
+                && !(item.kind == Kind::Reply
+                    && chat.messages.iter().any(|m| {
+                        m.from_me
+                            && !m.deleted
+                            && m.incoming_revision > chat.checked
+                            && m.at_ms >= item.message.msg_epoch.unwrap_or(0)
+                            && (!is_group
+                                || m.quoted_id.as_ref().is_some_and(|id| {
+                                    id == &item.message.msg_id || id == &item.message.msg_token
+                                }))
+                    })
+                    && item.due_at.is_none_or(|due| due > at + HOUR)))
+        && (item.kind != Kind::Waiting || item.due_at.is_some_and(|when| at >= when))
+}
+
 fn snapshot(
     app: &AppHandle,
     id: &str,
@@ -889,27 +921,14 @@ fn snapshot(
                     continue;
                 }
                 let muted = !item.manual && c.muted.contains(&item.kind);
-                let actionable = item.state == Status::Open
-                    && !muted
-                    && !item.review_close
-                    && !item.snooze_until.is_some_and(|until| at < until)
-                    && (item.manual
-                        || awake
-                            && at >= item.eligible_at
-                            && !(item.kind == Kind::Reply
-                                && c.messages.iter().any(|m| {
-                                    m.from_me
-                                        && !m.deleted
-                                        && m.incoming_revision > c.checked
-                                        && m.at_ms >= item.message.msg_epoch.unwrap_or(0)
-                                        && (!id_chat.ends_with("@g.us")
-                                            || m.quoted_id.as_ref().is_some_and(|id| {
-                                                id == &item.message.msg_id
-                                                    || id == &item.message.msg_token
-                                            }))
-                                })
-                                && item.due_at.is_none_or(|due| due > at + HOUR)))
-                    && (item.kind != Kind::Waiting || item.due_at.is_some_and(|when| at >= when));
+                let actionable = actionable(
+                    item,
+                    &c,
+                    id_chat.ends_with("@g.us"),
+                    a.prefs.enabled,
+                    awake,
+                    at,
+                );
                 let similar = c.items.iter().filter(|other| other.kind == item.kind);
                 let positives = similar
                     .clone()
@@ -2347,6 +2366,28 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn disabled_account_does_not_badge_automatic_reminders() {
+        let source = message(1, "Please send the invoice.");
+        let mut item = new_item(
+            source.message,
+            "source:0".into(),
+            Kind::Reply,
+            "Send the invoice".into(),
+            1_000,
+        )
+        .unwrap();
+        let chat = Chat::default();
+        let at = item.eligible_at + 1;
+        assert!(actionable(&item, &chat, false, true, true, at));
+        assert!(!actionable(&item, &chat, false, false, true, at));
+        assert!(!actionable(&item, &chat, false, true, false, at));
+        item.manual = true;
+        assert!(actionable(&item, &chat, false, false, false, at));
+        item.snooze_until = Some(at + 1);
+        assert!(!actionable(&item, &chat, false, false, false, at));
     }
 
     #[test]

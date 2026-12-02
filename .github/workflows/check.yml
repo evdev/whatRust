@@ -113,6 +113,10 @@ jobs:
         if: matrix.js
         run: node src-tauri/resources/todo.test.mjs
 
+      - name: Needs Attention collection, UI, and settings tests
+        if: matrix.js
+        run: node --test src-tauri/resources/attention.test.mjs src-tauri/resources/attention-ui.test.mjs src-tauri/resources/attention-collection.test.mjs settings-ui/attention-settings.test.mjs
+
       - name: Scheduled messages UI and delivery tests
         if: matrix.js
         run: node --test src-tauri/resources/schedule-ui.test.mjs src-tauri/resources/schedule-delivery.test.mjs src-tauri/resources/schedule-recorder.test.mjs src-tauri/resources/schedule-pdf-preview.test.mjs

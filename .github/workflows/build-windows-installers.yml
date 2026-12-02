@@ -49,22 +49,25 @@ jobs:
           if-no-files-found: error
 
   macos:
-    runs-on: macos-latest
+    # The Intel runner can cross-build Apple Silicon when the native runner is unavailable.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: aarch64-apple-darwin
       - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: "./src-tauri -> target"
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         with:
-          args: --bundles dmg -- --locked
+          args: --target aarch64-apple-darwin --bundles dmg -- --locked
       - name: Verify Apple Silicon disk image
         shell: bash
         run: |
           set -euo pipefail
           shopt -s nullglob
-          images=(src-tauri/target/release/bundle/dmg/*_aarch64.dmg)
+          images=(src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*_aarch64.dmg)
           test "${#images[@]}" -eq 1
           mount="$RUNNER_TEMP/whatrust-dmg"
           mkdir -p "$mount"

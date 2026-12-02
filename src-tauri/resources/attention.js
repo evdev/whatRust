@@ -1127,7 +1127,8 @@
   }
 
   if (root.__WHATRUST_TEST) {
-    root.__whatrustAttentionApi = { groupContext, mapMessage, ingest, badge, mount, setSnapshot: value => { snapshot = value; } };
+    root.__whatrustAttentionApi = { groupContext, mapMessage, ingest, badge, mount, collect, queue, flush,
+      setSnapshot: value => { snapshot = value; } };
     return;
   }
   root.__wrAttention = { mount, badge, mark, refresh };
