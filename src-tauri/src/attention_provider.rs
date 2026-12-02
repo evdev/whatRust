@@ -362,7 +362,10 @@ fn parse_answer(answer: &Value, provider: Provider, allowed: &BTreeSet<String>) 
     Some(Answer {
         choice: choice.to_owned(),
         probability: selected,
-        probabilities: probabilities.into_iter().map(|(name, value)| (name.to_owned(), value)).collect(),
+        probabilities: probabilities
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value))
+            .collect(),
     })
 }
 
@@ -472,7 +475,10 @@ mod tests {
                 Answer {
                     choice: "open".into(),
                     probability: 0.91,
-                    probabilities: BTreeMap::from([("open".into(), 0.91), ("unclear".into(), 0.09)]),
+                    probabilities: BTreeMap::from([
+                        ("open".into(), 0.91),
+                        ("unclear".into(), 0.09)
+                    ]),
                 }
             );
         }
