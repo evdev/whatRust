@@ -27,6 +27,23 @@
   function unavailable() {
     return !enabled || window.__whatrustLocked || document.documentElement.getAttribute("data-wr-privacy") === "on";
   }
+  // House number and a few name words, then a suffix ("Pennsylvania Ave") or,
+  // when that word is left off, a state and ZIP ("1600 Pennsylvania, Washington DC, 20500").
+  // A period is only part of a short abbreviation ("Mt.", "N."), so a sentence
+  // cannot run on to a word like "way".
+  var streetWord = "(?:[a-z]{1,3}\\.|[a-z0-9][a-z0-9\\u2019'-]*)";
+  var streetSuffix = "st(?:reet)?|ave(?:nue)?|rd|road|blvd|boulevard|dr(?:ive)?|ln|lane|way|ct|court|pkwy|parkway";
+  var stateCode = "D\\.C\\.?|AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC";
+  var suffixed = "\\b\\d{1,6}\\s+(?:" + streetWord + "\\s+){1,6}(?:" + streetSuffix + ")\\b(?:,\\s*" + streetWord + "(?:\\s+" + streetWord + "){0,2},\\s*[a-z]{2}(?:\\s+\\d{5}(?:-\\d{4})?)?)?";
+  var unsuffixed = "\\b\\d{1,6}\\s+(?:" + streetWord + "\\s+){0,5}" + streetWord + ",\\s*" + streetWord + "(?:\\s+" + streetWord + "){0,2}(?:,\\s*|\\s+)(?:" + stateCode + ")(?![a-z])(?:,\\s*|\\s+)\\d{5}(?:-\\d{4})?(?!\\d)";
+  var addressSource = unsuffixed + "|" + suffixed;
+  function addressMatches(value) {
+    var found = [];
+    var re = new RegExp(addressSource, "ig");
+    var match;
+    while ((match = re.exec(value))) found.push({ start: match.index, end: match.index + match[0].length, value: match[0] });
+    return found;
+  }
   function classify(text) {
     text = String(text || "").trim();
     if (/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(text)) return { kind: "email", value: text };
@@ -34,10 +51,16 @@
       var digits = text.replace(/\D/g, "");
       if (digits.length === 10 || (digits.length === 11 && digits[0] === "1") || (text[0] === "+" && digits.length >= 10 && digits.length <= 15)) return { kind: "phone", value: text, digits: digits };
     }
-    if (text.length <= 300 && /\b\d+\s+[\w .'-]+\s(?:st(?:reet)?|ave(?:nue)?|rd|road|blvd|boulevard|dr(?:ive)?|ln|lane|way|ct|court|pkwy|parkway)\b/i.test(text)) return { kind: "address", value: text };
+    if (text.length <= 300 && addressMatches(text).length) return { kind: "address", value: text };
     return null;
   }
-  if (window.__WHATRUST_TEST) { window.__wrMessageActionClassify = classify; return; }
+  if (window.__WHATRUST_TEST) {
+    window.__wrMessageActionClassify = classify;
+    window.__wrMessageActionAddresses = function (text) {
+      return addressMatches(text).map(function (match) { return match.value; });
+    };
+    return;
+  }
   // Custom highlights decorate WhatsApp's existing text without replacing its
   // nodes, so its own links, selection, and context menus keep working.
   var highlightName = "whatrust-message-actions";
@@ -67,8 +90,7 @@
         for (var date of dates) matches.push(Object.assign({ node: node }, date));
       }
       if (!canHighlight) continue;
-      var addresses = value.matchAll(/\b\d+\s+[\w .'-]+\s(?:st(?:reet)?|ave(?:nue)?|rd|road|blvd|boulevard|dr(?:ive)?|ln|lane|way|ct|court|pkwy|parkway)\b(?:,\s*[a-z][a-z .'-]{1,40},\s*[a-z]{2}(?:\s+\d{5}(?:-\d{4})?)?)?/ig);
-      for (var address of addresses) matches.push({ node: node, start: address.index, end: address.index + address[0].length, value: address[0] });
+      for (var address of addressMatches(value)) matches.push({ node: node, start: address.start, end: address.end, value: address.value });
       var numbers = value.matchAll(/\+?\d[\d(). -]{8,23}\d/g);
       for (var number of numbers) {
         if (dates.some(function (date) { return date.start < number.index + number[0].length && date.end > number.index; })) continue;
