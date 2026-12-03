@@ -26,7 +26,6 @@ mod geniex;
 mod gpu;
 mod i18n;
 mod integration;
-mod media_cleanup;
 mod jsonfile;
 #[cfg(target_os = "macos")]
 mod keyfix;
@@ -34,6 +33,7 @@ mod keys;
 mod links;
 mod llm;
 mod lock;
+mod media_cleanup;
 mod memory;
 mod mention;
 mod mention_sound;
@@ -53,8 +53,8 @@ mod sessions;
 mod settings;
 #[cfg(all(windows, debug_assertions))]
 mod smoke;
-mod sync_status;
 mod sound;
+mod sync_status;
 mod theme;
 mod todo;
 mod transcript_store;

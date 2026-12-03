@@ -158,6 +158,10 @@ jobs:
         if: matrix.js
         run: node settings-ui/updates.test.mjs
 
+      - name: media storage and navigation tests
+        if: matrix.js
+        run: node --test src-tauri/resources/media-storage.test.mjs src-tauri/resources/media-storage-navigation.test.mjs
+
       - name: settings-ui panel dirty-state tests
         if: matrix.js
         run: node settings-ui/panel.test.mjs

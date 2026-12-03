@@ -1,5 +1,5 @@
 name: Build installers
-run-name: Build installers for ${{ github.sha }}
+run-name: Build Windows and macOS installers for ${{ github.sha }}
 # Build the checked-in installers when this workflow changes, or on manual dispatch.
 
 on:

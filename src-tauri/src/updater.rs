@@ -2773,7 +2773,9 @@ deadbeef  ../not-a-file
     fn missing_checksum_and_server_errors_remain_network_errors() {
         for http_status in ["404 Not Found", "500 Internal Server Error"] {
             let (port, rx) = fake_http_proxy_with_status("", true, http_status);
-            let net = Net { proxy: Some(format!("http://127.0.0.1:{port}")) };
+            let net = Net {
+                proxy: Some(format!("http://127.0.0.1:{port}")),
+            };
             let error = fetch_text(&net, "http://github.invalid/test").unwrap_err();
             rx.recv_timeout(Duration::from_secs(5)).unwrap();
             assert_eq!(error.kind, Kind::Network);
