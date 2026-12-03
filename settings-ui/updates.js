@@ -54,7 +54,10 @@
           if (!m.canInstall) message = m.howTo;
           else if (m.id === "windows-msi") message = t("To reinstall this MSI version, download it from GitHub and run the installer manually.");
           else if (!m.assetAvailable) message = t("This release has no file for your install type.");
-          else reinstall = true;
+          else {
+            reinstall = true;
+            if (m.opensDiskImage) message = t("The disk image is downloaded, checked, and opened. Drag whatRust into Applications to finish.");
+          }
         }
         break;
       case "available":
@@ -64,10 +67,16 @@
           page = true;
           if (!m.canInstall) message = m.howTo;
           else if (!m.assetAvailable) message = t("This release has no file for your install type.");
-          else install = true;
+          else {
+            install = true;
+            if (m.opensDiskImage) message = t("The disk image is downloaded, checked, and opened. Drag whatRust into Applications to finish.");
+          }
         } else if (s.state === "error") {
           title = t("Could not look for updates");
-          if (s.sameVersion && m.canInstall && m.id !== "windows-msi" && m.assetAvailable) reinstall = true;
+          if (s.sameVersion && m.canInstall && m.id !== "windows-msi" && m.assetAvailable) {
+            reinstall = true;
+            if (m.opensDiskImage) message = t("The disk image is downloaded, checked, and opened. Drag whatRust into Applications to finish.");
+          }
         }
         break;
       case "downloading":
@@ -118,7 +127,7 @@
     show("upd_error", !!s.error && s.state !== "checking");
     show("upd_install", install && !busy);
     show("upd_reinstall", reinstall && !busy);
-    $("upd_install").textContent = t("Download and install");
+    $("upd_install").textContent = t(m.opensDiskImage ? "Download and open" : "Download and install");
     show("upd_apply", apply);
     show("upd_restart", restart);
     show("upd_page", page);

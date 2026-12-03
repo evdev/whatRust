@@ -10,8 +10,10 @@
 //! and verified in the background and runs when the user clicks "Restart and
 //! install", because it restarts the app).
 //!
-//! The only hosts contacted are api.github.com (the release feed) and github.com
-//! (the assets), through the proxy chosen in Settings → Network.
+//! The only hosts contacted are api.github.com (the release feed), github.com
+//! (release assets) and raw.githubusercontent.com (installers committed in the
+//! repository when there is no GitHub Release), through the proxy chosen in
+//! Settings → Network.
 
 use crate::i18n::{tr, trf};
 use crate::updater::{self, Kind, Method, Outcome, Relaunch, Release, Staged};
@@ -140,10 +142,10 @@ pub fn status_json(app: &AppHandle) -> Value {
     let p = load_persisted(app);
     let m = method();
     let s = crate::lock::guard(status());
-    let kind_available = s
+    let planned = s
         .latest
         .as_ref()
-        .map(|r| updater::plan(m, r, updater::Arch::current(), std::path::Path::new("")).is_ok());
+        .and_then(|r| updater::plan(m, r, updater::Arch::current(), std::path::Path::new("")).ok());
     json!({
         "current": env!("CARGO_PKG_VERSION"),
         "state": s.state,
@@ -168,7 +170,8 @@ pub fn status_json(app: &AppHandle) -> Value {
             "id": m.id(),
             "label": m.label(),
             "canInstall": m.asset_kind(true).is_some(),
-            "assetAvailable": kind_available.unwrap_or(true),
+            "assetAvailable": s.latest.is_none() || planned.is_some(),
+            "opensDiskImage": planned.as_ref().is_some_and(|p| p.kind == updater::AssetKind::MacDmg),
             "needsPassword": m.needs_password(),
             "autoInstall": m.auto_install_default(),
             "howTo": m.how_to(),
@@ -564,7 +567,15 @@ pub fn start(app: &AppHandle) {
                     {
                         announce(&app, &rel);
                         if s.auto_update_install && method().auto_install_default() {
-                            run_install(&app, InstallIntent::AutomaticUpdate);
+                            let downloads = downloads_dir(&app);
+                            // A disk image has to be opened for the user. Leave that
+                            // to the Install button instead of doing it unattended.
+                            let quiet =
+                                updater::plan(method(), &rel, updater::Arch::current(), &downloads)
+                                    .is_ok_and(|p| p.unattended());
+                            if quiet {
+                                run_install(&app, InstallIntent::AutomaticUpdate);
+                            }
                         }
                     }
                 }
