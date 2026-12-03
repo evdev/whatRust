@@ -158,6 +158,10 @@ jobs:
         if: matrix.js
         run: node settings-ui/updates.test.mjs
 
+      - name: installer publish includes the macOS update archive
+        if: matrix.js
+        run: node --test scripts/update-built-installers.test.mjs
+
       - name: notification tests
         if: matrix.js
         run: node src-tauri/resources/notifications.test.mjs

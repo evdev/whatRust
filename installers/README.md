@@ -5,6 +5,12 @@ The macOS file is an unsigned Apple Silicon disk image,
 clear the quarantine flag once with
 `xattr -dr com.apple.quarantine /Applications/whatRust.app`.
 
+The in-app updater does not install that disk image. It installs
+`whatRust_<version>_aarch64.app.tar.gz`, packed from the same `whatRust.app`.
+The installer workflow builds that archive every time it builds the disk image,
+and `scripts/update-built-installers.mjs` copies it here and lists it in
+`SHA256SUMS` with the other files. A rebuild that omits the archive fails.
+
 ## Windows installers
 
 The checked-in setup files install version 0.7.1 of this fork for the current Windows user.
