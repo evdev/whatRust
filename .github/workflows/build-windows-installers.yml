@@ -76,21 +76,16 @@ jobs:
           executable="$mount/whatRust.app/Contents/MacOS/whatrust"
           test -x "$executable"
           lipo -archs "$executable" | grep -qw arm64
-      - name: Package the macOS update archive
-        shell: bash
-        run: |
-          set -euo pipefail
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' src-tauri/Cargo.toml | head -n1)
+          # Pack the app from the disk image. The bundler does not leave a .app beside the dmg.
+          version=$(awk -F'"' '/^version = / { print $2; exit }' src-tauri/Cargo.toml)
           case "$version" in
             *.*.*) ;;
             *) echo "::error::could not read the package version" >&2; exit 1 ;;
           esac
-          bundle="src-tauri/target/aarch64-apple-darwin/release/bundle/macos"
-          app="$bundle/whatRust.app"
-          test -d "$app/Contents/MacOS"
-          # Same bytes the disk image installs. The in-app updater swaps this archive in place.
-          COPYFILE_DISABLE=1 tar -czf "$bundle/whatRust_${version}_aarch64.app.tar.gz" -C "$bundle" whatRust.app
-          test -s "$bundle/whatRust_${version}_aarch64.app.tar.gz"
+          out="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/whatRust_${version}_aarch64.app.tar.gz"
+          mkdir -p "$(dirname "$out")"
+          COPYFILE_DISABLE=1 tar -czf "$out" -C "$mount" whatRust.app
+          test -s "$out"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: whatRust-macos-arm64

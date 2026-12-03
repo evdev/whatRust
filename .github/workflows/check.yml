@@ -18,7 +18,7 @@ jobs:
             js: true
           - platform: windows-latest
           - platform: windows-11-arm
-          - platform: macos-latest
+          - platform: macos-15-intel
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4

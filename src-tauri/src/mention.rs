@@ -2099,11 +2099,11 @@ fn foreground_monitor(app: &AppHandle) -> Option<Monitor> {
         };
         // Window-info keys and values are CFStrings and other CF types.
         let info = unsafe { info.cast_unchecked::<CFString, CFType>() };
-        let layer = dict_number(&info, &layer_key).unwrap_or(0.0);
+        let layer = dict_number(info, &layer_key).unwrap_or(0.0);
         if layer.abs() > 0.5 {
             continue;
         }
-        if dict_number(&info, &alpha_key).is_some_and(|alpha| alpha < 0.01) {
+        if dict_number(info, &alpha_key).is_some_and(|alpha| alpha < 0.01) {
             continue;
         }
         let Some(bounds) = info.get(&*bounds_key) else {
@@ -2114,10 +2114,10 @@ fn foreground_monitor(app: &AppHandle) -> Option<Monitor> {
         };
         let bounds = unsafe { bounds.cast_unchecked::<CFString, CFType>() };
         let (Some(x), Some(y), Some(width), Some(height)) = (
-            dict_number(&bounds, &CFString::from_str("X")),
-            dict_number(&bounds, &CFString::from_str("Y")),
-            dict_number(&bounds, &CFString::from_str("Width")),
-            dict_number(&bounds, &CFString::from_str("Height")),
+            dict_number(bounds, &CFString::from_str("X")),
+            dict_number(bounds, &CFString::from_str("Y")),
+            dict_number(bounds, &CFString::from_str("Width")),
+            dict_number(bounds, &CFString::from_str("Height")),
         ) else {
             continue;
         };
