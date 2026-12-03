@@ -443,11 +443,11 @@ fn base64_decode(input: &[u8]) -> Option<Vec<u8>> {
         }
     }
 
-    if input.is_empty() || input.len() % 4 != 0 {
+    if input.is_empty() || !input.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(input.len() / 4 * 3);
-    for chunk in input.chunks_exact(4) {
+    for chunk in input.as_chunks::<4>().0 {
         let (a, b, c, d) = (chunk[0], chunk[1], chunk[2], chunk[3]);
         if c == b'=' && d != b'=' {
             return None;

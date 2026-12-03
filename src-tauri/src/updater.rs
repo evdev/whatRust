@@ -20,6 +20,13 @@
 //! leaves the installed copy as it was. `WHATRUST_UPDATE_FEED` points the checker
 //! at another release JSON (a URL or a local file whose asset URLs may be local
 //! paths); the tests and the local end-to-end run use it.
+//!
+//! This fork publishes its Windows and macOS installers in `installers/` on the
+//! default branch and may have no GitHub Release. A 404 from `releases/latest`
+//! falls back to `installers/SHA256SUMS` on `master`, then `main`. Those files
+//! may only be downloaded from `raw.githubusercontent.com` for this repository.
+//! A macOS app uses the `.app.tar.gz` when the release has one; otherwise it
+//! downloads the disk image and opens it, and that step is never automatic.
 
 use crate::i18n::{tr, trf};
 use semver::Version;
@@ -449,10 +456,39 @@ fn local_path(url: &str) -> Option<PathBuf> {
     }
 }
 
-/// Real downloads only come from this repository's releases; a feed override
-/// (explicitly set by whoever runs the app) may point anywhere.
+/// Branches whose `installers/` directory may supply an update when GitHub has
+/// no published release.
+const INSTALLER_BRANCHES: &[&str] = &["master", "main"];
+
+fn installer_name_ok(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains("..")
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+fn installer_asset_base(branch: &str) -> String {
+    format!("https://raw.githubusercontent.com/{REPO}/{branch}/installers/")
+}
+
+/// A file published in this repository's `installers/` directory.
+fn published_installer_url(url: &str) -> bool {
+    let prefix = format!("https://raw.githubusercontent.com/{REPO}/");
+    let Some(rest) = url.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some((branch, name)) = rest.split_once("/installers/") else {
+        return false;
+    };
+    INSTALLER_BRANCHES.contains(&branch) && installer_name_ok(name)
+}
+
+/// Real downloads only come from this repository's releases, or from the
+/// installers it commits on `master` or `main`. A feed override (explicitly set
+/// by whoever runs the app) may point anywhere.
 pub fn asset_url_ok(url: &str, overridden: bool) -> bool {
-    overridden || url.starts_with(&asset_prefix())
+    overridden || url.starts_with(&asset_prefix()) || published_installer_url(url)
 }
 
 /// How HTTP requests leave this machine.
@@ -496,38 +532,137 @@ fn net_err(e: impl std::fmt::Display) -> UErr {
     err(Kind::Network, trf("Falha de rede: {0}", &[&e]))
 }
 
-fn fetch_text(net: &Net, url: &str, release_feed: bool) -> Res<String> {
+enum FetchFail {
+    Setup(UErr),
+    Http(ureq3::Error),
+}
+
+fn fail_as_uerr(e: FetchFail) -> UErr {
+    match e {
+        FetchFail::Setup(e) => e,
+        FetchFail::Http(e) => net_err(e),
+    }
+}
+
+fn fetch_raw(net: &Net, url: &str) -> Result<String, FetchFail> {
     if let Some(p) = local_path(url) {
         return std::fs::read_to_string(&p)
-            .map_err(|e| err(Kind::Io, format!("{}: {e}", p.display())));
+            .map_err(|e| FetchFail::Setup(err(Kind::Io, format!("{}: {e}", p.display()))));
     }
     let mut resp = net
-        .agent(Duration::from_secs(60))?
+        .agent(Duration::from_secs(60))
+        .map_err(FetchFail::Setup)?
         .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .call()
-        .map_err(|e| match e {
-            ureq3::Error::StatusCode(404) if release_feed => err(
-                Kind::NoAsset,
-                trf("Nenhuma versão publicada encontrada em {0}, ou o repositório não está acessível. Publique uma versão no GitHub para habilitar as atualizações.", &[&REPO]),
-            ),
-            e => net_err(e),
-        })?;
-    resp.body_mut().read_to_string().map_err(net_err)
+        .map_err(FetchFail::Http)?;
+    resp.body_mut().read_to_string().map_err(FetchFail::Http)
 }
 
-/// The newest published release.
-pub fn fetch_latest(net: &Net) -> Res<Release> {
-    let (url, _) = feed();
-    let text = fetch_text(net, &url, true)?;
-    let v: Value = serde_json::from_str(&text).map_err(|e| {
+fn fetch_text(net: &Net, url: &str) -> Res<String> {
+    fetch_raw(net, url).map_err(fail_as_uerr)
+}
+
+fn parse_feed_json(text: &str) -> Res<Release> {
+    let v: Value = serde_json::from_str(text).map_err(|e| {
         err(
             Kind::Network,
             trf("Resposta inesperada do GitHub: {0}", &[&e]),
         )
     })?;
     parse_release(&v).ok_or_else(|| err(Kind::NoAsset, tr("Nenhuma versão publicada encontrada.")))
+}
+
+/// `whatRust_0.7.1_aarch64.dmg` → `0.7.1`. Names without that version, and
+/// prerelease tags, are not installers this listing can publish.
+fn version_in_installer_name(name: &str) -> Option<Version> {
+    let rest = name.strip_prefix("whatRust_")?;
+    let (ver, _) = rest.split_once('_')?;
+    let version = Version::parse(ver).ok()?;
+    (version.pre.is_empty() && version.build.is_empty()).then_some(version)
+}
+
+/// The newest version described by a `sha256sum` listing of `installers/`.
+fn release_from_installer_listing(sums: &str, asset_base: &str) -> Option<Release> {
+    let rows: Vec<String> = sums
+        .lines()
+        .filter_map(|line| {
+            let (hash, file) = line.trim().split_once(char::is_whitespace)?;
+            let name = file.trim().trim_start_matches('*').trim();
+            let hash_ok = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit());
+            (hash_ok && installer_name_ok(name) && name != "SHA256SUMS").then(|| name.to_string())
+        })
+        .collect();
+    let version = rows
+        .iter()
+        .filter_map(|name| version_in_installer_name(name))
+        .max()?;
+    let mut assets: Vec<Asset> = rows
+        .into_iter()
+        .filter(|name| version_in_installer_name(name).as_ref() == Some(&version))
+        .map(|name| Asset {
+            url: format!("{asset_base}{name}"),
+            name,
+            size: 0,
+        })
+        .collect();
+    if assets.is_empty() {
+        return None;
+    }
+    assets.push(Asset {
+        name: "SHA256SUMS".into(),
+        url: format!("{asset_base}SHA256SUMS"),
+        size: 0,
+    });
+    Some(Release {
+        name: format!("whatRust {version}"),
+        version,
+        notes: String::new(),
+        url: String::new(),
+        published: String::new(),
+        assets,
+    })
+}
+
+fn fetch_branch_installers(net: &Net) -> Res<Release> {
+    for branch in INSTALLER_BRANCHES {
+        let sums_url = format!("{}/SHA256SUMS", installer_asset_base(branch));
+        match fetch_raw(net, &sums_url) {
+            Ok(text) => {
+                let Some(mut rel) =
+                    release_from_installer_listing(&text, &installer_asset_base(branch))
+                else {
+                    return Err(err(
+                        Kind::NoAsset,
+                        tr("Nenhuma versão publicada encontrada."),
+                    ));
+                };
+                rel.url = format!("https://github.com/{REPO}/tree/{branch}/installers");
+                return Ok(rel);
+            }
+            Err(FetchFail::Http(ureq3::Error::StatusCode(404))) => {}
+            Err(other) => return Err(fail_as_uerr(other)),
+        }
+    }
+    Err(err(
+        Kind::NoAsset,
+        tr("Nenhuma versão publicada encontrada."),
+    ))
+}
+
+/// The newest published release. A missing GitHub Release falls back to the
+/// installers committed on the default branch.
+pub fn fetch_latest(net: &Net) -> Res<Release> {
+    let (url, overridden) = feed();
+    if overridden {
+        return parse_feed_json(&fetch_text(net, &url)?);
+    }
+    match fetch_raw(net, &url) {
+        Ok(text) => parse_feed_json(&text),
+        Err(FetchFail::Http(ureq3::Error::StatusCode(404))) => fetch_branch_installers(net),
+        Err(other) => Err(fail_as_uerr(other)),
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -609,7 +744,7 @@ fn expected_checksum(net: &Net, release: &Release, name: &str) -> Res<String> {
             tr("Esta versão não tem o arquivo SHA256SUMS; nada foi alterado."),
         )
     })?;
-    let text = fetch_text(net, &sums.url, false)?;
+    let text = fetch_text(net, &sums.url)?;
     checksum_for(&text, name).ok_or_else(|| {
         err(
             Kind::Checksum,
@@ -637,6 +772,13 @@ pub struct Plan {
     pub dest: Dest,
 }
 
+impl Plan {
+    /// Applying this plan does not open a disk image for the user to finish.
+    pub fn unattended(&self) -> bool {
+        self.kind != AssetKind::MacDmg
+    }
+}
+
 /// Is `dir` somewhere we can create files?
 pub fn dir_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".whatrust-write-test-{}", std::process::id()));
@@ -651,10 +793,10 @@ pub fn plan(method: &Method, release: &Release, arch: Arch, downloads: &Path) ->
         Method::MacApp(b) => b.parent().is_some_and(dir_writable),
         _ => true,
     };
-    let kind = method
+    let preferred = method
         .asset_kind(writable)
         .ok_or_else(|| err(Kind::Unsupported, method.how_to()))?;
-    let asset = find_asset(release, kind, arch).ok_or_else(|| {
+    let missing = || {
         err(
             Kind::NoAsset,
             trf(
@@ -662,7 +804,19 @@ pub fn plan(method: &Method, release: &Release, arch: Arch, downloads: &Path) ->
                 &[&method.id()],
             ),
         )
-    })?;
+    };
+    // A writable macOS bundle is swapped from `.app.tar.gz` when that archive
+    // exists. This fork publishes a disk image instead, so use that and open it.
+    let (kind, asset) = match find_asset(release, preferred, arch) {
+        Some(asset) => (preferred, asset.clone()),
+        None if preferred == AssetKind::MacTar => {
+            match find_asset(release, AssetKind::MacDmg, arch) {
+                Some(asset) => (AssetKind::MacDmg, asset.clone()),
+                None => return Err(missing()),
+            }
+        }
+        None => return Err(missing()),
+    };
     let dest = match (method, kind) {
         (Method::AppImage(t), _) => Dest::Beside(
             t.parent()
@@ -677,11 +831,7 @@ pub fn plan(method: &Method, release: &Release, arch: Arch, downloads: &Path) ->
         (_, AssetKind::Flatpak | AssetKind::MacDmg) => Dest::Downloads(downloads.to_path_buf()),
         _ => Dest::Private,
     };
-    Ok(Plan {
-        kind,
-        asset: asset.clone(),
-        dest,
-    })
+    Ok(Plan { kind, asset, dest })
 }
 
 /// A downloaded, verified file.
@@ -1420,6 +1570,104 @@ mod tests {
         assert!(asset_url_ok("/tmp/local", true));
     }
 
+    #[test]
+    fn a_writable_mac_app_uses_the_disk_image_when_the_release_has_no_tarball() {
+        let r = parse_release(&release_json(
+            "v0.7.1",
+            &[(
+                "whatRust_0.7.1_aarch64.dmg",
+                "https://raw.githubusercontent.com/evdev/whatRust/master/installers/whatRust_0.7.1_aarch64.dmg",
+            )],
+        ))
+        .unwrap();
+        let bundle = tempdir("macdmg").join("whatRust.app");
+        let dl = PathBuf::from("/dl");
+        let p = plan(&Method::MacApp(bundle), &r, Arch::Arm64, &dl).unwrap();
+        assert!(!p.unattended());
+        assert!(asset_url_ok(&p.asset.url, false));
+        assert_eq!((p.kind, p.dest), (AssetKind::MacDmg, Dest::Downloads(dl)));
+    }
+
+    #[test]
+    fn the_installer_listing_is_the_release_when_github_has_none() {
+        let sums = "\
+5dda8d176dcc0bd004d722f42e73011fa401aedd594a3571d74e90f70b61d61b  whatRust_0.7.1_arm64-setup.exe
+eea77e5bd8c9136fadaa5dcc94ae0536029a75cd37444b0060ac8c1fddbb5367  whatRust_0.7.1_x64-setup.exe
+2507ca5d0629543f34b292ffb89dc30062b683624e2a332dd601127b50876a74  whatRust_0.7.1_aarch64.dmg
+deadbeef  ../not-a-file
+";
+        let base = installer_asset_base("master");
+        let rel = release_from_installer_listing(sums, &base).unwrap();
+        assert_eq!(rel.version, Version::new(0, 7, 1));
+        assert_eq!(
+            rel.asset("whatRust_0.7.1_aarch64.dmg").unwrap().url,
+            format!("{base}whatRust_0.7.1_aarch64.dmg")
+        );
+        assert!(rel.asset("SHA256SUMS").is_some());
+        assert!(asset_url_ok(
+            &rel.asset("whatRust_0.7.1_x64-setup.exe").unwrap().url,
+            false
+        ));
+        assert!(!asset_url_ok(
+            "https://raw.githubusercontent.com/evdev/whatRust/master/installers/../SHA256SUMS",
+            false
+        ));
+        assert!(!asset_url_ok(
+            "https://raw.githubusercontent.com/someone/whatRust/master/installers/whatRust_0.7.1_aarch64.dmg",
+            false
+        ));
+        assert!(!asset_url_ok(
+            "https://raw.githubusercontent.com/evdev/whatRust/feature/installers/whatRust_0.7.1_aarch64.dmg",
+            false
+        ));
+        let mixed = format!(
+            "{sums}{}  whatRust_0.8.0_aarch64.dmg\n{}  whatRust_0.8.0-rc.1_aarch64.dmg\n",
+            "b".repeat(64),
+            "c".repeat(64)
+        );
+        let rel = release_from_installer_listing(&mixed, &base).unwrap();
+        assert_eq!(rel.version, Version::new(0, 8, 0));
+        assert!(rel.asset("whatRust_0.7.1_aarch64.dmg").is_none());
+        assert!(rel.asset("whatRust_0.8.0-rc.1_aarch64.dmg").is_none());
+        assert!(rel.asset("whatRust_0.8.0_aarch64.dmg").is_some());
+        assert!(release_from_installer_listing("nope\n", &base).is_none());
+    }
+
+    #[test]
+    fn the_published_macos_archive_is_installed_in_place() {
+        let name = "whatRust_0.7.1_aarch64.app.tar.gz";
+        let rel = release_from_installer_listing(
+            &format!("{}  {name}\n", "ab".repeat(32)),
+            &installer_asset_base("master"),
+        )
+        .unwrap();
+        assert_eq!(
+            find_asset(&rel, AssetKind::MacTar, Arch::Arm64)
+                .unwrap()
+                .name,
+            name
+        );
+        let bundle = tempdir("mactar").join("whatRust.app");
+        let p = plan(&Method::MacApp(bundle), &rel, Arch::Arm64, Path::new("/dl")).unwrap();
+        assert!(p.unattended());
+        assert_eq!(p.kind, AssetKind::MacTar);
+        assert!(asset_url_ok(&p.asset.url, false));
+    }
+
+    /// Hits GitHub. Run with:
+    /// `cargo test --lib updater::tests::live_check_reads_the_published_installers -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_check_reads_the_published_installers() {
+        let rel = fetch_latest(&Net::default()).unwrap();
+        assert!(rel.version >= Version::new(0, 7, 1), "{}", rel.version);
+        assert!(rel.asset("SHA256SUMS").is_some());
+        assert!(rel.assets.iter().any(|a| {
+            let n = a.name.to_ascii_lowercase();
+            (n.ends_with(".dmg") || n.ends_with("-setup.exe")) && asset_url_ok(&a.url, false)
+        }));
+    }
+
     // ---- install type ----
 
     fn env(os: Os, exe: &str) -> Env {
@@ -1587,6 +1835,7 @@ mod tests {
             &dl,
         )
         .unwrap();
+        assert!(!p.unattended());
         assert_eq!((p.kind, p.dest), (AssetKind::MacDmg, Dest::Downloads(dl)));
         assert_eq!(
             plan(&Method::Source, &r, Arch::X64, Path::new("/dl"))
@@ -2521,22 +2770,13 @@ mod tests {
     }
 
     #[test]
-    fn missing_release_feed_explains_the_404_without_masking_other_errors() {
-        for (http_status, release_feed, expected) in [
-            ("404 Not Found", true, Kind::NoAsset),
-            ("404 Not Found", false, Kind::Network),
-            ("500 Internal Server Error", true, Kind::Network),
-        ] {
+    fn missing_checksum_and_server_errors_remain_network_errors() {
+        for http_status in ["404 Not Found", "500 Internal Server Error"] {
             let (port, rx) = fake_http_proxy_with_status("", true, http_status);
-            let net = Net {
-                proxy: Some(format!("http://127.0.0.1:{port}")),
-            };
-            let error = fetch_text(&net, "http://github.invalid/test", release_feed).unwrap_err();
+            let net = Net { proxy: Some(format!("http://127.0.0.1:{port}")) };
+            let error = fetch_text(&net, "http://github.invalid/test").unwrap_err();
             rx.recv_timeout(Duration::from_secs(5)).unwrap();
-            assert_eq!(error.kind, expected);
-            if expected == Kind::NoAsset {
-                assert!(error.msg.contains(REPO), "{}", error.msg);
-            }
+            assert_eq!(error.kind, Kind::Network);
         }
     }
 

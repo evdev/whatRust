@@ -18,7 +18,7 @@ jobs:
             js: true
           - platform: windows-latest
           - platform: windows-11-arm
-          - platform: macos-latest
+          - platform: macos-15-intel
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -161,6 +161,10 @@ jobs:
       - name: settings-ui panel dirty-state tests
         if: matrix.js
         run: node settings-ui/panel.test.mjs
+
+      - name: installer publish includes the macOS update archive
+        if: matrix.js
+        run: node --test scripts/update-built-installers.test.mjs
 
       - name: notification tests
         if: matrix.js
