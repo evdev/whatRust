@@ -31,6 +31,7 @@
     "allow-open-app-panel",
     "allow-voice-prefs",
     "allow-voice-lookup",
+    "allow-preview-voice-wav",
     "allow-transcribe-voice",
     "allow-transcribe-video",
     "allow-summarize-voice",

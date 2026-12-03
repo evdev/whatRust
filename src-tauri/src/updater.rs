@@ -496,7 +496,7 @@ fn net_err(e: impl std::fmt::Display) -> UErr {
     err(Kind::Network, trf("Falha de rede: {0}", &[&e]))
 }
 
-fn fetch_text(net: &Net, url: &str) -> Res<String> {
+fn fetch_text(net: &Net, url: &str, release_feed: bool) -> Res<String> {
     if let Some(p) = local_path(url) {
         return std::fs::read_to_string(&p)
             .map_err(|e| err(Kind::Io, format!("{}: {e}", p.display())));
@@ -507,14 +507,20 @@ fn fetch_text(net: &Net, url: &str) -> Res<String> {
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .call()
-        .map_err(net_err)?;
+        .map_err(|e| match e {
+            ureq3::Error::StatusCode(404) if release_feed => err(
+                Kind::NoAsset,
+                trf("Nenhuma versão publicada encontrada em {0}, ou o repositório não está acessível. Publique uma versão no GitHub para habilitar as atualizações.", &[&REPO]),
+            ),
+            e => net_err(e),
+        })?;
     resp.body_mut().read_to_string().map_err(net_err)
 }
 
 /// The newest published release.
 pub fn fetch_latest(net: &Net) -> Res<Release> {
     let (url, _) = feed();
-    let text = fetch_text(net, &url)?;
+    let text = fetch_text(net, &url, true)?;
     let v: Value = serde_json::from_str(&text).map_err(|e| {
         err(
             Kind::Network,
@@ -603,7 +609,7 @@ fn expected_checksum(net: &Net, release: &Release, name: &str) -> Res<String> {
             tr("Esta versão não tem o arquivo SHA256SUMS; nada foi alterado."),
         )
     })?;
-    let text = fetch_text(net, &sums.url)?;
+    let text = fetch_text(net, &sums.url, false)?;
     checksum_for(&text, name).ok_or_else(|| {
         err(
             Kind::Checksum,
@@ -2483,6 +2489,14 @@ mod tests {
         body: &'static str,
         tunnel: bool,
     ) -> (u16, std::sync::mpsc::Receiver<Vec<String>>) {
+        fake_http_proxy_with_status(body, tunnel, "200 OK")
+    }
+
+    fn fake_http_proxy_with_status(
+        body: &'static str,
+        tunnel: bool,
+        status: &'static str,
+    ) -> (u16, std::sync::mpsc::Receiver<Vec<String>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -2497,13 +2511,33 @@ mod tests {
             let _ = s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n");
             heads.push(read_head(&mut s));
             let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             let _ = s.write_all(resp.as_bytes());
             tx.send(heads).unwrap();
         });
         (port, rx)
+    }
+
+    #[test]
+    fn missing_release_feed_explains_the_404_without_masking_other_errors() {
+        for (http_status, release_feed, expected) in [
+            ("404 Not Found", true, Kind::NoAsset),
+            ("404 Not Found", false, Kind::Network),
+            ("500 Internal Server Error", true, Kind::Network),
+        ] {
+            let (port, rx) = fake_http_proxy_with_status("", true, http_status);
+            let net = Net {
+                proxy: Some(format!("http://127.0.0.1:{port}")),
+            };
+            let error = fetch_text(&net, "http://github.invalid/test", release_feed).unwrap_err();
+            rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert_eq!(error.kind, expected);
+            if expected == Kind::NoAsset {
+                assert!(error.msg.contains(REPO), "{}", error.msg);
+            }
+        }
     }
 
     #[test]

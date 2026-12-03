@@ -77,6 +77,11 @@ button:hover:not(:disabled) { filter: brightness(.95); }
 .key-status.bad { color: var(--danger); }
 .boxed-list > * + * { border-top: 1px solid var(--border); }
 .boxed-list:empty { display: none; }
+.cleanup-controls { min-width: 0; margin: 12px 0 0; padding: 12px; border: 1px solid var(--border); border-radius: 10px; }
+.cleanup-controls > .group-note { margin: 4px 0; }
+.cleanup-types { border: 0; margin: 8px 0 14px; padding: 0; display: flex; flex-wrap: wrap; gap: 6px 16px; }
+.cleanup-types legend { padding: 0 0 6px; }
+.cleanup-types label { white-space: nowrap; }
 .row { display: flex; align-items: center; gap: 20px; min-height: 76px; padding: 16px 0; }
 label.row { cursor: pointer; }
 .row-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 5px; }

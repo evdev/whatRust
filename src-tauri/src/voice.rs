@@ -23,6 +23,8 @@ use tauri::{AppHandle, Manager, Webview};
 
 pub const MAX_AUDIO: usize = 20 * 1024 * 1024;
 pub const MAX_VIDEO: usize = 64 * 1024 * 1024;
+const MAX_VOICE_PREVIEW: usize = 4 * 1024 * 1024;
+static VOICE_PREVIEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 /// The Windows beta button on fluidvoice.com. It redirects to the current
 /// official `FluidVoice_*_x64-setup.exe`. The page cannot supply another address.
@@ -35,6 +37,31 @@ const TRANSCRIBE_CLAIM_SECS: u64 = if cfg!(all(windows, target_arch = "aarch64")
 };
 /// Two length bytes, a 180-byte id, and an 8-byte message time.
 const FRAME_SLACK: usize = 190;
+
+/// Convert an already-cached Ogg Opus note when the page cannot play it directly.
+#[tauri::command]
+pub async fn preview_voice_wav(
+    window: Webview,
+    app: AppHandle,
+    request: Request<'_>,
+) -> Result<String, String> {
+    crate::integration::remote(&window)?;
+    crate::lock::require_unlocked(&app)?;
+    let permit = VOICE_PREVIEW.try_acquire().map_err(|_| "busy")?;
+    let bytes = payload_limited(request.body(), MAX_VOICE_PREVIEW)?;
+    if bytes.len() > MAX_VOICE_PREVIEW || !bytes.starts_with(b"OggS") {
+        return Err("invalid_audio".into());
+    }
+    let wav = tauri::async_runtime::spawn_blocking(move || {
+        crate::voice_ogg::wav_from_ogg(&bytes).map(|wav| crate::window::base64_encode(&wav))
+    })
+    .await
+    .map_err(|_| "decode_failed")?
+    .map_err(|_| "invalid_audio")?;
+    drop(permit);
+    crate::lock::require_unlocked(&app)?;
+    Ok(wav)
+}
 
 #[derive(Clone, Serialize)]
 pub struct VoicePrefs {

@@ -176,6 +176,37 @@ function showDownloadDir() {
   document.getElementById("reset_download_dir").disabled = !downloadDir;
 }
 
+// The chosen notification sound file (null = Windows' own sound). Windows only.
+let notificationSoundFile = null;
+
+function showNotificationSound() {
+  const sub = document.getElementById("notification_sound_file_subtitle");
+  // The file's name: the whole path is in the tooltip.
+  sub.textContent = notificationSoundFile ? notificationSoundFile.split(/[\\/]/).pop() : "Windows default sound";
+  sub.title = notificationSoundFile || "";
+  document.getElementById("reset_notification_sound").disabled = !notificationSoundFile;
+}
+
+async function chooseNotificationSound() {
+  try {
+    const file = await invoke("pick_notification_sound");
+    if (!file) return;
+    const previous = notificationSoundFile;
+    notificationSoundFile = file;
+    showNotificationSound();
+    if (!(await save())) {
+      notificationSoundFile = previous;
+      showNotificationSound();
+    }
+  } catch (e) { flash(String(e)); }
+}
+
+async function resetNotificationSound() {
+  notificationSoundFile = null;
+  showNotificationSound();
+  await save();
+}
+
 function showIcon(custom) {
   document.getElementById("icon_subtitle").textContent = custom ? "Custom" : "Default";
   document.getElementById("reset_icon").disabled = !custom;
@@ -420,6 +451,9 @@ async function load() {
   downloadDir = s.download_dir || null;
   showDownloadDir();
   loadMentionAccounts(s);
+  document.getElementById("notification_sound_file_row").hidden = s.platform !== "windows";
+  notificationSoundFile = s.notification_sound_file || null;
+  showNotificationSound();
   showIcon(!!s.custom_icon);
   loadProxy(s);
 }
@@ -573,6 +607,7 @@ async function save() {
     }
     s.mention_accounts = mentionAccounts;
   }
+  s.notification_sound_file = notificationSoundFile;
   s.sleep_idle_hours = parseInt(document.getElementById("sleep_idle_hours").value, 10) || 0;
   s.quiet_start = document.getElementById("quiet_start").value || "22:00";
   s.quiet_end = document.getElementById("quiet_end").value || "08:00";
@@ -606,6 +641,7 @@ async function save() {
       note.textContent = "Changes saved ✓";
       setTimeout(() => (note.textContent = ""), 1500);
     }
+    window.dispatchEvent(new Event("whatrust:settings-saved"));
     return true;
   } catch (e) {
     note.textContent = String(e);
@@ -743,8 +779,163 @@ async function loadAccounts() {
     mentionAccountList = await invoke("list_accounts");
     renderAccounts(mentionAccountList);
     renderMentionAccountSelect(true);
+    renderStorageAccounts(mentionAccountList);
   } catch (e) {
     document.getElementById('accounts-note').textContent = t('Could not load the accounts: {0}', [String(e)]);
+  }
+}
+
+function renderStorageAccounts(accounts) {
+  const select = document.getElementById("storage-account");
+  const previous = select.value;
+  select.replaceChildren(...accounts.map(a => new Option(a.name, a.id, false, a.id === previous)));
+  if (!accounts.some(a => a.id === previous)) {
+    select.value = (accounts.find(a => a.is_default) || accounts[0])?.id || "";
+  }
+  document.getElementById("open-media-storage").disabled = !select.value || select.disabled;
+  if (select.value !== cleanupAccount) loadMediaCleanup();
+}
+
+const cleanupForm = document.getElementById("media-cleanup-form");
+const cleanupControls = document.getElementById("media-cleanup-controls");
+const cleanupNote = document.getElementById("media-cleanup-note");
+const cleanupStatus = document.getElementById("media-cleanup-status");
+const cleanupEnabled = document.getElementById("media-cleanup-enabled");
+const cleanupAge = document.getElementById("media-cleanup-age");
+const cleanupKinds = [...cleanupForm.querySelectorAll('[name="media-cleanup-kind"]')];
+const cleanupSave = document.getElementById("save-media-cleanup");
+let cleanupAccount, cleanupSaved, cleanupLoad = 0, cleanupNeedsRebind = false, cleanupRefreshing = false;
+
+function cleanupOptions() {
+  return { enabled: cleanupEnabled.checked, retention_days: Number(cleanupAge.value),
+    kinds: cleanupKinds.filter(input => input.checked).map(input => input.value) };
+}
+
+function cleanupChanged() {
+  return cleanupSaved && JSON.stringify(cleanupOptions()) !== JSON.stringify(cleanupSaved);
+}
+
+function updateCleanupSave() {
+  const options = cleanupOptions();
+  cleanupSave.disabled = cleanupControls.disabled || (!cleanupChanged() && !cleanupNeedsRebind) ||
+    (options.enabled && !options.kinds.length);
+}
+
+function showCleanupStatus(schedule) {
+  cleanupNeedsRebind = !!schedule.needs_rebind;
+  const format = value => new Date(value).toLocaleString(I18n.locale(), { dateStyle: "medium", timeStyle: "short" });
+  const notes = [];
+  if (cleanupNeedsRebind) {
+    notes.push(t("A different WhatsApp login is active. Review and save this schedule to use it for this login."));
+  } else if (schedule.next_run_ms) {
+    if (schedule.next_run_ms <= Date.now() && schedule.account_available === false) {
+      notes.push(t("Cleanup is due and will start when this WhatsApp account is available."));
+    } else {
+      notes.push(t("Next cleanup on or after {0}.", [format(schedule.next_run_ms)]));
+    }
+  }
+  if (schedule.last_run) {
+    notes.push(t("Last cleanup on {0}. Local copies removed: {1}.", [format(schedule.last_run.at_ms), schedule.last_run.removed]));
+    if (schedule.enabled && !cleanupNeedsRebind && schedule.last_run.failed) notes.push(t("Cleanup will retry after an error."));
+  }
+  const text = notes.join(" ");
+  if (cleanupStatus.textContent !== text) cleanupStatus.textContent = text;
+  updateCleanupSave();
+}
+
+function showCleanupSchedule(schedule) {
+  cleanupEnabled.checked = schedule.enabled;
+  cleanupAge.value = String(schedule.retention_days);
+  for (const input of cleanupKinds) input.checked = schedule.kinds.includes(input.value);
+  cleanupSaved = cleanupOptions();
+  showCleanupStatus(schedule);
+  window.dispatchEvent(new Event("whatrust-media-cleanup-saved"));
+}
+
+async function loadMediaCleanup() {
+  const id = document.getElementById("storage-account").value;
+  cleanupAccount = id;
+  cleanupSaved = undefined;
+  cleanupNeedsRebind = false;
+  const generation = ++cleanupLoad;
+  cleanupControls.disabled = cleanupSave.disabled = true;
+  cleanupNote.textContent = cleanupStatus.textContent = "";
+  if (!id) return;
+  try {
+    const schedule = await invoke("get_media_cleanup", { id });
+    if (generation !== cleanupLoad) return;
+    cleanupControls.disabled = false;
+    showCleanupSchedule(schedule);
+  } catch (error) {
+    if (generation === cleanupLoad) cleanupNote.textContent = String(error);
+  }
+}
+
+async function refreshMediaCleanupStatus() {
+  if (!cleanupSaved?.enabled || cleanupRefreshing || cleanupControls.disabled || document.hidden ||
+      document.getElementById("sec-storage").hidden) return;
+  cleanupRefreshing = true;
+  const generation = cleanupLoad;
+  try {
+    const schedule = await invoke("get_media_cleanup", { id: cleanupAccount });
+    if (generation === cleanupLoad) showCleanupStatus(schedule);
+  } catch {
+    // Keep the last known result during a temporary disconnection.
+  } finally { cleanupRefreshing = false; }
+}
+
+async function changeStorageAccount(event) {
+  const select = event.currentTarget;
+  if (cleanupChanged() && !await Dlg.confirm("Your changes have not been saved.", { title: "Go back without saving?", okLabel: "Continue" })) {
+    select.value = cleanupAccount;
+    return;
+  }
+  loadMediaCleanup();
+}
+
+async function saveMediaCleanup(event) {
+  event.preventDefault();
+  if (cleanupSave.disabled) return;
+  const select = document.getElementById("storage-account");
+  const options = cleanupOptions();
+  const id = select.value;
+  if (!id || id !== cleanupAccount || select.disabled || (options.enabled && !options.kinds.length)) return;
+  const generation = ++cleanupLoad;
+  select.disabled = cleanupControls.disabled = true;
+  updateCleanupSave();
+  cleanupNote.textContent = t("Please wait…");
+  try {
+    const schedule = await invoke("set_media_cleanup", { id, options });
+    if (generation === cleanupLoad) {
+      showCleanupSchedule(schedule);
+      cleanupNote.textContent = t("Cleanup schedule saved.");
+    }
+  } catch (error) {
+    if (generation === cleanupLoad) cleanupNote.textContent = String(error);
+  } finally {
+    select.disabled = false;
+    if (generation === cleanupLoad) {
+      cleanupControls.disabled = false;
+      updateCleanupSave();
+    }
+  }
+}
+
+async function openMediaStorage() {
+  const select = document.getElementById("storage-account");
+  const button = document.getElementById("open-media-storage");
+  const note = document.getElementById("storage-note");
+  if (!select.value || select.disabled) return;
+  select.disabled = button.disabled = true;
+  note.textContent = t("Please wait…");
+  try {
+    await invoke("open_media_storage", { id: select.value });
+    note.textContent = "";
+  } catch (error) {
+    note.textContent = String(error);
+  } finally {
+    select.disabled = false;
+    button.disabled = !select.value;
   }
 }
 
@@ -818,6 +1009,15 @@ window.addEventListener("DOMContentLoaded", () => {
     }
   });
   document.getElementById("add_account").addEventListener("click", addAccount);
+  document.getElementById("open-media-storage").addEventListener("click", openMediaStorage);
+  document.getElementById("storage-account").addEventListener("change", changeStorageAccount);
+  cleanupForm.addEventListener("submit", saveMediaCleanup);
+  cleanupForm.addEventListener("input", () => {
+    const options = cleanupOptions();
+    const needsKind = options.enabled && !options.kinds.length;
+    updateCleanupSave();
+    cleanupNote.textContent = needsKind ? t("Choose at least one media type.") : "";
+  });
   renderContributors();
   document.getElementById('startup_account').addEventListener('change', event => {
     const id = event.target.value;
@@ -830,6 +1030,8 @@ window.addEventListener("DOMContentLoaded", () => {
   document.getElementById("record_blur_hotkey").addEventListener("click", () => toggleRecording("blur_hotkey", "record_blur_hotkey"));
   document.getElementById("choose_download_dir").addEventListener("click", chooseDownloadDir);
   document.getElementById("reset_download_dir").addEventListener("click", resetDownloadDir);
+  document.getElementById("choose_notification_sound").addEventListener("click", chooseNotificationSound);
+  document.getElementById("reset_notification_sound").addEventListener("click", resetNotificationSound);
   document.getElementById("choose_icon").addEventListener("click", chooseIcon);
   document.getElementById("reset_icon").addEventListener("click", resetIcon);
   document.getElementById("choose_mention_sound").addEventListener("click", chooseMentionSound);

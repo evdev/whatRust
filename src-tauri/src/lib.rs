@@ -26,6 +26,7 @@ mod geniex;
 mod gpu;
 mod i18n;
 mod integration;
+mod media_cleanup;
 mod jsonfile;
 #[cfg(target_os = "macos")]
 mod keyfix;
@@ -53,6 +54,7 @@ mod settings;
 #[cfg(all(windows, debug_assertions))]
 mod smoke;
 mod sync_status;
+mod sound;
 mod theme;
 mod todo;
 mod transcript_store;
@@ -300,6 +302,7 @@ pub fn run() {
             commands::set_settings,
             commands::open_settings,
             commands::pick_download_dir,
+            commands::pick_notification_sound,
             commands::choose_app_icon,
             commands::choose_mention_sound,
             commands::reset_mention_sound,
@@ -314,6 +317,9 @@ pub fn run() {
             commands::rename_account,
             commands::set_account_notifications,
             commands::open_account,
+            integration::open_media_storage,
+            media_cleanup::get_media_cleanup,
+            media_cleanup::set_media_cleanup,
             commands::set_default_account,
             commands::get_lock_status,
             commands::set_app_lock_password,
@@ -336,6 +342,7 @@ pub fn run() {
             commands::reset_app_lock,
             voice::voice_prefs,
             voice::voice_lookup,
+            voice::preview_voice_wav,
             voice::transcribe_voice,
             voice::transcribe_video,
             voice::summarize_voice,
@@ -543,6 +550,7 @@ pub fn run() {
             }
             dlog::log("startup: startup account built");
             scheduled_messages::start(handle.clone());
+            media_cleanup::start(handle.clone());
             // Idle sleep (Settings → sleep_idle_hours) for single-window mode.
             if cfg!(windows) || sessions::enabled() {
                 let sleeper = handle.clone();

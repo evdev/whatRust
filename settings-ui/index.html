@@ -10,7 +10,7 @@
   </head>
   <body>
     <header class="app-header"><div><strong>Settings</strong><span>whatRust</span></div><button id="back-to-chat" type="button" class="secondary back-button" aria-label="Back to WhatsApp" title="Back to WhatsApp" hidden><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M19 12H5 M12 5l-7 7 7 7"/></svg><span>Back to WhatsApp</span></button></header>
-    <div class="settings-layout"><nav class="settings-nav" aria-label="Settings"><a href="#sec-contas">Accounts</a><a href="#sec-notificacoes">Notifications</a><a href="#sec-voz">Transcription</a><a href="#sec-attention">Needs Attention</a><a href="#sec-standin">Stand-in</a><a href="#sec-aparencia">Appearance</a><a href="#sec-seguranca">Security</a><a href="#sec-sistema">Startup</a><a href="#sec-rede">Network</a><a href="#sec-atualizacoes">Updates</a><a href="#sec-atalhos">Shortcuts</a><a href="#sec-diagnostico">Diagnostics</a></nav>
+    <div class="settings-layout"><nav class="settings-nav" aria-label="Settings"><a href="#sec-contas">Accounts</a><a href="#sec-storage">Storage</a><a href="#sec-notificacoes">Notifications</a><a href="#sec-voz">Transcription</a><a href="#sec-attention">Needs Attention</a><a href="#sec-standin">Stand-in</a><a href="#sec-aparencia">Appearance</a><a href="#sec-seguranca">Security</a><a href="#sec-sistema">Startup</a><a href="#sec-rede">Network</a><a href="#sec-atualizacoes">Updates</a><a href="#sec-atalhos">Shortcuts</a><a href="#sec-diagnostico">Diagnostics</a></nav>
     <!-- Local preferences use familiar WhatsApp rows: titled
          groups of boxed-list rows, a title + subtitle on the left and the control
          on the right. Element ids are what main.js uses; keep them stable. -->
@@ -36,9 +36,51 @@
         <p id="macos-note" class="macos-note" hidden>Multiple accounts require macOS 14 or later.</p>
         <p id="accounts-note" class="group-note" role="status" aria-live="polite"></p>
       </section>
+      <section class="group" id="sec-storage">
+        <h2 class="group-title">Storage</h2>
+        <div class="boxed-list">
+          <label class="row"><span class="row-text"><span class="row-title">Account</span></span>
+            <select id="storage-account" aria-label="Account"></select>
+          </label>
+          <div class="row"><span class="row-text"><span class="row-title">Cached WhatsApp media</span>
+            <span class="row-subtitle">Review photos, videos, and voice messages. Remove cached copies from this computer while keeping the chat messages.</span></span>
+            <button id="open-media-storage" type="button" class="secondary" disabled>Review local media</button>
+          </div>
+        </div>
+        <p id="storage-note" class="group-note" role="status" aria-live="polite"></p>
+        <form id="media-cleanup-form">
+          <fieldset id="media-cleanup-controls" class="cleanup-controls" disabled>
+            <legend class="row-title">Weekly cleanup</legend>
+            <p class="group-note">Every week, remove old local copies for this account when it is open in WhatRust. Chat messages stay in WhatsApp.</p>
+            <label class="row"><span class="row-title">Enable weekly cleanup</span><input id="media-cleanup-enabled" type="checkbox" class="switch"></label>
+            <label class="row"><span class="row-title">Remove copies older than</span>
+              <select id="media-cleanup-age">
+                <option value="30">30 days</option>
+                <option value="60">60 days</option>
+                <option value="90">90 days</option>
+                <option value="180">180 days</option>
+                <option value="365">365 days</option>
+              </select>
+            </label>
+            <fieldset class="cleanup-types">
+              <legend>Media types</legend>
+              <label><input type="checkbox" name="media-cleanup-kind" value="photo"> Photos</label>
+              <label><input type="checkbox" name="media-cleanup-kind" value="video"> Videos</label>
+              <label><input type="checkbox" name="media-cleanup-kind" value="voice"> Voice messages</label>
+            </fieldset>
+            <button id="save-media-cleanup" type="submit" class="secondary" disabled>Save cleanup schedule</button>
+          </fieldset>
+          <p id="media-cleanup-note" class="group-note" role="status" aria-live="polite"></p>
+          <p id="media-cleanup-status" class="group-note"></p>
+        </form>
+      </section>
       <section class="group" id="sec-notificacoes"><h2 class="group-title">Notifications</h2><div class="boxed-list">
 <label class="row"><span class="row-text"><span class="row-title">Receive notifications</span><span class="row-subtitle">Turns on whatRust message alerts.</span></span><input type="checkbox" class="switch" id="notifications"></label><label class="row"><span class="row-text"><span class="row-title">Notify while the app is open</span><span class="row-subtitle">Get alerts even when the window is in the foreground.</span></span><input type="checkbox" class="switch" id="notify_when_focused"></label><label class="row"><span class="row-text"><span class="row-title">Notify in the chat I am reading</span><span class="row-subtitle">Also alert for new messages in the open chat.</span></span><input type="checkbox" class="switch" id="notify_active_chat"></label><label class="row"><span class="row-text"><span class="row-title">Respect muted chats</span><span class="row-subtitle">When muting cannot be confirmed, the additional detector stays silent.</span></span><input type="checkbox" class="switch" id="respect_muted"></label>
 <label class="row"><span class="row-text"><span class="row-title">Notification sound</span><span class="row-subtitle">Silences WhatsApp's message alert sounds. Calls still ring.</span></span><input type="checkbox" class="switch" id="notification_sound"></label>
+<div class="row" id="notification_sound_file_row" hidden>
+  <span class="row-text"><span class="row-title">Alert sound</span><span class="row-subtitle" id="notification_sound_file_subtitle">Windows default sound</span></span>
+  <div class="hotkey-row"><button type="button" id="choose_notification_sound" class="secondary">Choose sound…</button><button type="button" id="reset_notification_sound" class="secondary">Reset to default</button></div>
+</div>
 <label class="row"><span class="row-text"><span class="row-title">Silence WhatsApp Web notification sounds</span><span class="row-subtitle">Requires a restart; system notification sounds are unchanged.</span></span><input type="checkbox" class="switch" id="suppress_web_notification_sounds"></label>
 <label class="row"><span class="row-text"><span class="row-title">Do not disturb</span><span class="row-subtitle">No whatRust notifications during these hours. Messages still arrive.</span></span><input type="checkbox" class="switch" id="quiet_hours"></label><div class="row" id="quiet_times_row"><span class="row-text"><span class="row-title">Do not disturb hours</span><span class="row-subtitle">May cross midnight, for example 22:00 to 08:00.</span></span><div class="hotkey-row"><input type="time" id="quiet_start" aria-label="Do not disturb start"><input type="time" id="quiet_end" aria-label="Do not disturb end"></div></div>
 <label class="row"><span class="row-text"><span class="row-title">Account</span><span class="row-subtitle">These choices apply only to the selected account.</span></span><select id="mention_account" aria-label="Account"></select></label>

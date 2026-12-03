@@ -228,6 +228,58 @@ pub fn close_app_panel(window: Webview, app: AppHandle) -> Result<(), String> {
     crate::sessions::close_panel(&app);
     Ok(())
 }
+
+#[tauri::command]
+pub async fn open_media_storage(window: Webview, app: AppHandle, id: String) -> Result<(), String> {
+    if window.label() != "settings" {
+        return Err("forbidden".into());
+    }
+    local(&window, &app)?;
+    let (label, name) = {
+        let _guard = accounts::lock_mutations();
+        let account = accounts::load(&app)
+            .accounts
+            .into_iter()
+            .find(|account| account.id == id)
+            .ok_or_else(|| tr("Conta não encontrada").to_string())?;
+        let label = accounts::window_label(&account.id);
+        if app.get_webview(&label).is_none() {
+            crate::window::open_account_window(&app, &account, true).map_err(|e| e.to_string())?;
+        }
+        (
+            label,
+            serde_json::to_string(&account.name).map_err(|e| e.to_string())?,
+        )
+    };
+    let account_id = serde_json::to_string(&id).map_err(|e| e.to_string())?;
+    let script = format!("window.__whatrustOpenMediaStorage?.({name}, {account_id}) === true");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(12);
+    while tokio::time::Instant::now() < deadline {
+        crate::lock::require_unlocked(&app)?;
+        if let Some(view) = app.get_webview(&label).filter(|view| remote(view).is_ok()) {
+            let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+            let dispatched = view.eval_with_callback(script.clone(), move |value| {
+                let _ = tx.try_send(value);
+            });
+            if dispatched.is_ok()
+                && tokio::time::timeout(Duration::from_millis(900), rx.recv())
+                    .await
+                    .is_ok_and(|value| value.as_deref() == Some("true"))
+            {
+                if crate::sessions::enabled() {
+                    crate::sessions::close_panel(&app);
+                }
+                crate::window::show_account(&app, &label);
+                return Ok(());
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+    Err(
+        tr("Não foi possível abrir a mídia local. Abra a conta do WhatsApp e tente novamente.")
+            .to_string(),
+    )
+}
 #[tauri::command]
 pub async fn detach_account(window: Webview, app: AppHandle, id: String) -> Result<(), String> {
     local(&window, &app)?;

@@ -122,9 +122,11 @@ pub fn verify_password(password: &str, phc: &str) -> bool {
 fn reset_targets(config_dir: &Path, data_dir: &Path) -> Vec<PathBuf> {
     let accounts = config_dir.join("accounts.json");
     let lock = config_dir.join("app-lock.json");
+    let media_cleanup = config_dir.join(crate::media_cleanup::FILE);
     // The backups must go too, or a later read could bring the old lock back.
     let mut v = crate::jsonfile::sidecar_paths(&accounts);
     v.extend(crate::jsonfile::sidecar_paths(&lock));
+    v.extend(crate::jsonfile::sidecar_paths(&media_cleanup));
     // The old shared transcript file lives in config, which a data-dir wipe
     // does not touch. Leaving it would import the notes again after a reset.
     let voice = config_dir.join(crate::transcript_store::LEGACY_JSON);
@@ -132,6 +134,7 @@ fn reset_targets(config_dir: &Path, data_dir: &Path) -> Vec<PathBuf> {
     v.extend([
         accounts,
         lock,
+        media_cleanup,
         voice,
         config_dir.join(crate::transcript_store::LEGACY_MARKER),
         data_dir.to_path_buf(),

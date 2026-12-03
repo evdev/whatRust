@@ -158,6 +158,10 @@ jobs:
         if: matrix.js
         run: node settings-ui/updates.test.mjs
 
+      - name: settings-ui panel dirty-state tests
+        if: matrix.js
+        run: node settings-ui/panel.test.mjs
+
       - name: notification tests
         if: matrix.js
         run: node src-tauri/resources/notifications.test.mjs

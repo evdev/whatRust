@@ -77,6 +77,8 @@ windows = { version = "0.62", features = [
   "Win32_Media_Audio",
   "Win32_Graphics_Dwm",
   "Win32_UI_Input_KeyboardAndMouse",
+  "Media_Core",
+  "Media_Playback",
 ] }
 windows-core = "0.62"
 # Since windows-rs 0.61 IAsyncOperation lives in the windows-future crate
