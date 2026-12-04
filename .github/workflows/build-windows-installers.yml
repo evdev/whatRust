@@ -146,18 +146,19 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: whatRust-*
-          path: built-installers
-          merge-multiple: true
-      - name: Replace installers and update checksums
+      - name: Synchronize installers from the published release
         shell: bash
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           TEMP: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          node scripts/update-built-installers.mjs built-installers
+          tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'No stable versioned GitHub release found'; exit 1; }
+          mkdir release-assets
+          gh release download "$tag" --dir release-assets --pattern SHA256SUMS --pattern '*_arm64-setup.exe' --pattern '*_x64-setup.exe' --pattern '*_aarch64.dmg' --pattern '*_aarch64.app.tar.gz'
+          node scripts/sync-github-release.mjs release-assets "$tag"
           pwsh -File scripts/test-windows-bootstrap.ps1
       - name: Commit the installers
         shell: bash
