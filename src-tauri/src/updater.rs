@@ -1668,6 +1668,27 @@ deadbeef  ../not-a-file
         }));
     }
 
+    /// Downloads and verifies actual release assets without installing them.
+    #[test]
+    #[ignore]
+    fn live_release_downloads_match_published_checksums() {
+        let _guard = env_lock();
+        let net = Net::default();
+        let release = fetch_latest(&net).expect("latest release");
+        let dir = tempdir("live-release-downloads");
+        for (method, arch) in [
+            (Method::WindowsNsis, Arch::Arm64),
+            (Method::WindowsNsis, Arch::X64),
+            (Method::MacApp(dir.join("whatRust.app")), Arch::Arm64),
+        ] {
+            let planned = plan(&method, &release, arch, &dir).expect("asset for platform");
+            let staged =
+                fetch(&planned, &release, &net, &mut |_, _| {}).expect("verified download");
+            assert!(staged.path.is_file());
+            staged.discard();
+        }
+    }
+
     // ---- install type ----
 
     fn env(os: Os, exe: &str) -> Env {
