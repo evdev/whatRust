@@ -304,9 +304,14 @@ macro_rules! account_webview {
                 ""
             })
             .initialization_script(include_str!("../resources/privacy.js"))
-            // WA-JS (Apache-2.0) reads WhatsApp's own media loader so a voice
+            // WA-JS v4.8.6 (Apache-2.0) reads WhatsApp's own media loader so a voice
             // note can be transcribed without pressing play. voice.js renders
             // the transcript under the bubble. See resources/wppconnect-wa.LICENSE.
+            // Compatibility patch (scripts/patch-wppconnect-wa.mjs): the upstream
+            // bundle's prepareLinkPreview module replaces WhatsApp's compose
+            // genMinimalLinkPreview with a remote fetch whose result shape makes
+            // the card throw and unmounts #main. We neuter just that onFullReady
+            // hook, leaving every chat/conn/media helper we use intact.
             .initialization_script(include_str!("../resources/schedule-delivery.js"))
             .initialization_script(wajs_when_ready())
             .initialization_script(include_str!("../resources/media-storage-core.js"))

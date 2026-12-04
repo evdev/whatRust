@@ -53,6 +53,32 @@
     }
     return action;
   }
+  // Keep the clock on document.body. The link-preview card rebuilds the
+  // composer footer, and a node inserted beside Send makes that reconcile
+  // throw and unmount the conversation.
+  function placeBeside(node, anchor) {
+    var doc = node.ownerDocument || root.document;
+    var body = doc && doc.body;
+    if (body && node.parentNode !== body) body.appendChild(node);
+    if (!anchor || typeof anchor.getBoundingClientRect !== "function") return;
+    var rect = anchor.getBoundingClientRect();
+    if (!rect || (rect.width === 0 && rect.height === 0)) {
+      node.style.visibility = "hidden";
+      return;
+    }
+    var width = node.offsetWidth || 44;
+    var height = node.offsetHeight || 36;
+    var style = typeof root.getComputedStyle === "function" ? root.getComputedStyle(anchor) : null;
+    var rtl = doc.documentElement && doc.documentElement.getAttribute("dir") === "rtl" || style && style.direction === "rtl";
+    var left = Math.round(Math.max(0, rtl ? rect.right + 4 : rect.left - width - 4)) + "px";
+    var top = Math.round(rect.top + (rect.height - height) / 2) + "px";
+    node.style.visibility = "";
+    node.style.position = "fixed";
+    node.style.zIndex = "100";
+    node.style.margin = "0";
+    if (node.style.left !== left) node.style.left = left;
+    if (node.style.top !== top) node.style.top = top;
+  }
   function draftText(input) {
     if (!input) return "";
     // WhatsApp renders some emoji as img nodes; innerText omits their alt text.
@@ -186,7 +212,7 @@
     } catch (error) { await invoke("schedule_stage_discard", { stage_id: stage }).catch(function () {}); throw error; }
   }
   if (root.__WHATRUST_TEST) {
-    root.__whatrustScheduleUiApi = { chatId: chatId, scheduleChat: scheduleChat, draftText: draftText, latestReview: latestReview, reviewActions: reviewActions, messagePreview: messagePreview, validTime: validTime, splitLocal: splitLocal, joinLocal: joinLocal, originalFiles: originalFiles, clearSavedDraft: clearSavedDraft, stageFiles: stageFiles, attachmentMime: attachmentMime, captureObjectURLs: captureObjectURLs, verifyNativePreview: verifyNativePreview, otherAccountPending: otherAccountPending, errorText: errorText, composerContext: composerContext, actionSlot: actionSlot };
+    root.__whatrustScheduleUiApi = { chatId: chatId, scheduleChat: scheduleChat, draftText: draftText, latestReview: latestReview, reviewActions: reviewActions, messagePreview: messagePreview, validTime: validTime, splitLocal: splitLocal, joinLocal: joinLocal, originalFiles: originalFiles, clearSavedDraft: clearSavedDraft, stageFiles: stageFiles, attachmentMime: attachmentMime, captureObjectURLs: captureObjectURLs, verifyNativePreview: verifyNativePreview, otherAccountPending: otherAccountPending, errorText: errorText, composerContext: composerContext, actionSlot: actionSlot, placeBeside: placeBeside };
     root.__whatrustScheduleUiApi.reviewActionAvailable = reviewActionAvailable;
     return;
   }
@@ -787,8 +813,7 @@
         }));
       }
       var slot = context.action && actionSlot(context.action, context.scope, controls);
-      if (slot && (controls.parentNode !== slot.parentNode || controls.nextSibling !== slot)) slot.parentNode.insertBefore(controls, slot);
-      else if (!slot && controls.parentNode !== context.scope) context.scope.appendChild(controls);
+      placeBeside(controls, slot || context.scope);
     } else if (controls) controls.remove();
     if (chat && nativePreview) {
       if (!previewButton) previewButton = clockButton(L("Agendar arquivos", "Schedule files"), function () { var source = verifiedPreview(preview()); openEditor(null, source || { chat: activeChat(), text: "", files: [], captions: [], fromPreview: true, previewFallback: true }); });
@@ -884,6 +909,8 @@
   function ready() {
     if (!doc.body) return;
     new MutationObserver(scheduleMount).observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "contenteditable", "data-icon", "hidden"] });
+    root.addEventListener("resize", scheduleMount);
+    doc.addEventListener("scroll", scheduleMount, true);
     mount(); root.__wrScheduleChanged();
   }
   if (doc.body) ready(); else doc.addEventListener("DOMContentLoaded", ready, { once: true });

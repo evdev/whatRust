@@ -168,6 +168,26 @@ assert.equal(context.input, inputBox);
 assert.equal(context.action, send, "the visible Send action wins");
 assert.equal(api.actionSlot(send, composeFooter), wrap, "the clock sits outside a clipped native wrapper");
 
+// The clock stays on document.body. Inserting it beside Send lets the link
+// preview's footer reconcile throw and blank the conversation.
+const composerBody = { children: [], appendChild(child) { child.parentNode = composerBody; this.children.push(child); } };
+const placed = {
+  ownerDocument: { body: composerBody, documentElement: { getAttribute: () => "ltr" } },
+  parentNode: null, style: {}, offsetWidth: 44, offsetHeight: 36,
+};
+const anchor = { getBoundingClientRect: () => ({ left: 200, right: 240, top: 100, width: 40, height: 40 }) };
+api.placeBeside(placed, anchor);
+assert.equal(placed.parentNode, composerBody, "the clock is not a child of the composer");
+assert.equal(placed.style.position, "fixed");
+assert.equal(placed.style.left, "152px");
+assert.equal(placed.style.top, "102px");
+placed.ownerDocument.documentElement.getAttribute = () => "rtl";
+api.placeBeside(placed, anchor);
+assert.equal(placed.style.left, "244px");
+anchor.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, width: 0, height: 0 });
+api.placeBeside(placed, anchor);
+assert.equal(placed.style.visibility, "hidden");
+
 // Schedule page regression: readiness changes update existing controls, not rows.
 let focused;
 class ListNode {
