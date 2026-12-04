@@ -1,7 +1,7 @@
 # Installers
 
 The macOS file is an unsigned Apple Silicon disk image,
-`whatRust_0.7.1_aarch64.dmg`. Open it, drag whatRust into Applications, and
+`whatRust_0.7.2_aarch64.dmg`. Open it, drag whatRust into Applications, and
 clear the quarantine flag once with
 `xattr -dr com.apple.quarantine /Applications/whatRust.app`.
 
@@ -13,7 +13,7 @@ and `scripts/update-built-installers.mjs` copies it here and lists it in
 
 ## Windows installers
 
-The checked-in setup files install version 0.7.1 of this fork for the current Windows user.
+The checked-in setup files install version 0.7.2 of this fork for the current Windows user.
 Choose `arm64` for a Windows-on-ARM PC or `x64` for an Intel/AMD PC. The
 setup executable is unsigned; Windows may ask you to confirm that you trust it.
 The wizard offers to install the local transcription tools. ARM64 installs
