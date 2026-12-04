@@ -169,7 +169,7 @@ jobs:
           test "$remote" = "$SOURCE_SHA" || { echo 'master changed while installers were building; refusing to overwrite it' >&2; exit 1; }
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -A installers install.ps1
+          git add -A installers install.ps1 README.md
           if git diff --cached --quiet; then echo 'Installers are unchanged'; exit 0; fi
           git commit -m "Rebuild installers for ${SOURCE_SHA:0:7}"
           git push origin HEAD:refs/heads/master

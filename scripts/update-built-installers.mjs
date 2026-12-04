@@ -44,15 +44,15 @@ export function publishBuiltInstallers(rootDir, sourceDir) {
   }
   const script = join(rootDir, 'install.ps1');
   let bootstrap = readFileSync(script, 'utf8');
-  for (const name of windows) {
-    const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const pattern = new RegExp(`(name = '${escaped}'\\s+sha256 = ')[0-9a-fA-F]{64}(')`, 'g');
+  for (const [index, arch] of ['arm64', 'x64'].entries()) {
+    const name = windows[index];
+    const pattern = new RegExp(`(name = ')whatRust_\\d+\\.\\d+\\.\\d+_${arch}-setup\\.exe('\\s+sha256 = ')[0-9a-fA-F]{64}(')`, 'g');
     let count = 0;
-    bootstrap = bootstrap.replace(pattern, (_, before, after) => {
+    bootstrap = bootstrap.replace(pattern, (_, before, middle, after) => {
       count++;
-      return before + hashes.get(name) + after;
+      return before + name + middle + hashes.get(name) + after;
     });
-    if (count !== 1) throw new Error(`Expected one bootstrap entry for ${name}, found ${count}`);
+    if (count !== 1) throw new Error(`Expected one bootstrap entry for ${arch}, found ${count}`);
   }
   const installers = join(rootDir, 'installers');
   for (const name of names) copyFileSync(files.get(name), join(installers, name));
@@ -63,6 +63,16 @@ export function publishBuiltInstallers(rootDir, sourceDir) {
   }
   writeFileSync(join(installers, 'SHA256SUMS'), names.map(name => `${hashes.get(name)}  ${name}\n`).join(''));
   writeFileSync(script, bootstrap);
+  const readme = join(rootDir, 'README.md');
+  let docs = readFileSync(readme, 'utf8');
+  docs = docs.replace(/whatRust_\d+\.\d+\.\d+_(x64-setup\.exe|arm64-setup\.exe|aarch64\.dmg)/g, (_, suffix) => `whatRust_${version}_${suffix}`);
+  docs = docs.replace(/(These \*\*)\d+\.\d+\.\d+(\*\* installers)/, `$1${version}$2`);
+  writeFileSync(readme, docs);
+  const installerReadme = join(installers, 'README.md');
+  let installerDocs = readFileSync(installerReadme, 'utf8');
+  installerDocs = installerDocs.replace(/whatRust_\d+\.\d+\.\d+_aarch64\.dmg/g, `whatRust_${version}_aarch64.dmg`);
+  installerDocs = installerDocs.replace(/(install version )\d+\.\d+\.\d+( of this fork)/, `$1${version}$2`);
+  writeFileSync(installerReadme, installerDocs);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
