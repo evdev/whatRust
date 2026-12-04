@@ -25,6 +25,7 @@ jobs:
         id: tag
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
             tag="$GITHUB_REF_NAME"
@@ -42,6 +43,16 @@ jobs:
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
               echo "::error::tag $tag already exists"; exit 1
             fi
+          fi
+          # Never let a tag push rebuild and overwrite an existing release.
+          # A failed build could leave previously published assets and sums mismatched.
+          if [ -n "$tag" ]; then
+            status=$(curl -sS -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $GH_TOKEN" -H 'Accept: application/vnd.github+json' "https://api.github.com/repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+            case "$status" in
+              404) ;;
+              200) echo "::error::release $tag already exists; refusing to overwrite its assets"; exit 1 ;;
+              *) echo "::error::could not check release $tag (HTTP $status)"; exit 1 ;;
+            esac
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "release tag: ${tag:-<none, build only>}"
