@@ -278,3 +278,12 @@ jobs:
 
           # Publishing also creates the tag when a manual run cut the release.
           gh release edit "$RELEASE_TAG" --draft=false --latest
+
+  sync-release-installers:
+    needs: [prepare, publish-flatpak]
+    if: needs.prepare.outputs.tag != ''
+    uses: ./.github/workflows/sync-release-installers.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}

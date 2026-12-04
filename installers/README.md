@@ -28,3 +28,8 @@ architecture with `cargo tauri build --bundles nsis` (or provide the matching
 the filenames and hashes in `install.ps1` and the links in the main README in
 the same commit. The Windows installer check runs the checked-in installers on
 both architectures in GitHub Actions.
+
+Published GitHub Releases are the source for in-app updates. The release must include
+both Windows installers, the Apple Silicon disk image and update archive, and a
+matching SHA256SUMS. Publishing a stable release synchronizes these files, the
+download links and the Windows bootstrap hashes to this directory.

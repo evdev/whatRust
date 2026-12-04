@@ -1,0 +1,51 @@
+name: Sync published release installers
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag
+        required: true
+        type: string
+permissions:
+  contents: write
+concurrency:
+  group: sync-release-installers
+  cancel-in-progress: false
+jobs:
+  sync:
+    if: github.event_name != 'release' || (!github.event.release.prerelease && !github.event.release.draft)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: master
+      - name: Download and verify the latest release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ inputs.tag || github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'Invalid release tag'; exit 1; }
+          latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
+          if [ "$latest" != "$RELEASE_TAG" ]; then echo "Not the latest release; leaving downloads unchanged"; exit 0; fi
+          mkdir release-assets
+          gh release download "$RELEASE_TAG" --dir release-assets --pattern SHA256SUMS --pattern '*_arm64-setup.exe' --pattern '*_x64-setup.exe' --pattern '*_aarch64.dmg' --pattern '*_aarch64.app.tar.gz'
+          node scripts/sync-github-release.mjs release-assets "$RELEASE_TAG"
+          pwsh -File scripts/test-windows-bootstrap.ps1
+      - name: Commit matching release assets
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add -A installers install.ps1 README.md
+          if git diff --cached --quiet; then echo 'Downloads already match'; exit 0; fi
+          git commit -m "Synchronize downloads with published release"
+          git push origin HEAD:master

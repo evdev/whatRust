@@ -168,7 +168,7 @@ jobs:
 
       - name: installer publish includes the macOS update archive
         if: matrix.js
-        run: node --test scripts/update-built-installers.test.mjs
+        run: node --test scripts/update-built-installers.test.mjs scripts/sync-github-release.test.mjs
 
       - name: notification tests
         if: matrix.js
