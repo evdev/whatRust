@@ -12,7 +12,12 @@
  * "message" event. A reading that merely stayed connected, or a network
  * "online" event after wake, is not proof that sync resumed. We watch the
  * ports attached to WhatsApp's bootstrap worker so unrelated browser traffic
- * doesn't clear the warning. A healthy connection can sit quiet indefinitely.
+ * doesn't clear the warning. One message is not a recovery. A run of traffic
+ * across the settle window keeps the button hidden for a few minutes, even if
+ * a socket reading, the browser flag, or a banner still says otherwise. The
+ * red offline label is only for WhatsApp's own banner, or a socket that is
+ * down while that traffic has gone quiet. A healthy connection can sit quiet
+ * indefinitely.
  */
 (function () {
   "use strict";
@@ -30,6 +35,8 @@
     pendingHoldMs: 30 * 1000,
     browserHoldMs: 4 * 1000,
     trafficSettleMs: 2 * 1000,
+    // How long a proved burst of sync traffic keeps a doubtful reading quiet.
+    recoveryMs: 3 * 60 * 1000,
   };
   var PENDING = { OPENING: 1, PAIRING: 1, SYNCING: 1, RESUMING: 1, CONNECTING: 1 };
   var DEAD_CONNECTION = { DISCONNECTED: 1, DISCONNECTING: 1, OFFLINE: 1, TIMEOUT: 1 };
@@ -48,6 +55,7 @@
       stallGap: state.stallGap,
       hiddenAt: state.hiddenAt,
       trafficAt: state.trafficAt,
+      trafficSince: state.trafficSince,
       sawLiveEvent: state.sawLiveEvent,
       reading: state.reading,
       offlineSince: state.offlineSince,
@@ -66,6 +74,7 @@
       stallGap: 0,
       hiddenAt: null,
       trafficAt: null,
+      trafficSince: null,
       sawLiveEvent: false,
       reading: null,
       offlineSince: null,
@@ -89,7 +98,8 @@
   }
 
   // null: WA-JS is not on the page yet. pending: WhatsApp is mid-handshake.
-  // live: socket and network both say the session can receive messages.
+  // live: the socket says the session can receive messages. networkDown is only
+  // isOnline() — presence, not proof the socket died.
   function connectionReading(wpp) {
     if (!wpp || !wpp.conn) return null;
     var online;
@@ -113,8 +123,16 @@
     var stateName = enumName(wpp, sock && sock.state, "SOCKET_STATE");
     var transportName = enumName(wpp, sock && sock.stream, "SOCKET_STREAM");
     var hasSocket = !!(sock && sock.state != null);
-    if (online === false || DEAD_CONNECTION[stateName] === 1 || DEAD_CONNECTION[transportName] === 1) {
-      return { live: false, pending: false };
+    var mode = stream.mode || "";
+    var info = stream.info || "";
+    var socketDead = DEAD_CONNECTION[stateName] === 1 || DEAD_CONNECTION[transportName] === 1;
+    var streamDead = !hasSocket && (mode === "OFFLINE" || info === "OFFLINE");
+    if (socketDead || streamDead) return { live: false, pending: false };
+    if (online === false) {
+      if (hasSocket && stateName === "CONNECTED" && PENDING[transportName] !== 1) {
+        return { live: true, pending: false, networkDown: true };
+      }
+      return { live: false, pending: false, networkDown: true };
     }
     if (hasSocket) {
       if (stateName === "CONNECTED") {
@@ -123,9 +141,6 @@
       }
       return { live: false, pending: true };
     }
-    var mode = stream.mode || "";
-    var info = stream.info || "";
-    if (mode === "OFFLINE" || info === "OFFLINE") return { live: false, pending: false };
     if (mode === "MAIN" && info === "NORMAL") return { live: true, pending: false };
     return { live: false, pending: true };
   }
@@ -163,6 +178,7 @@
     next.wakeAt = now;
     next.stallGap = gap > 0 ? gap : 0;
     next.trafficAt = null;
+    next.trafficSince = null;
     next.sawLiveEvent = false;
     return next;
   }
@@ -191,6 +207,10 @@
 
   function noteTraffic(state, now) {
     var next = clone(state);
+    var gap = state.trafficAt == null ? Infinity : now - state.trafficAt;
+    // A pause longer than the settle time is a new attempt, not proof the
+    // previous one kept going.
+    next.trafficSince = state.trafficSince == null || gap > LIMITS.trafficSettleMs ? now : state.trafficSince;
     next.trafficAt = now;
     return next;
   }
@@ -204,7 +224,10 @@
     } else {
       next.pendingSince = null;
     }
-    if (reading && reading.live === false && !reading.pending) {
+    // A dead socket and a mere presence failure both need a clock. Only the
+    // dead socket, once traffic is quiet, is allowed to say "offline".
+    var untrusted = reading && (reading.networkDown || (reading.live === false && !reading.pending));
+    if (untrusted) {
       if (state.offlineSince == null) next.offlineSince = now;
     } else {
       next.offlineSince = null;
@@ -242,11 +265,17 @@
 
   function judge(s) {
     if (!s.loggedIn) return "hidden";
+    // A proved run of sync traffic is remembered for a few minutes. A banner,
+    // a browser flag, or a socket reading does not override that.
+    if (s.recoveryHolds) return "hidden";
     var reason = "hidden";
     var reading = s.reading;
+    var socketDown = !!(reading && reading.live === false && !reading.pending && !reading.networkDown);
+    var presenceDoubt = !!(reading && reading.networkDown && (s.offlineForMs || 0) >= s.holdMs);
+    var browserDoubt = (s.browserOfflineForMs || 0) >= s.browserHoldMs;
     if (s.domOffline) reason = "offline";
-    else if ((s.browserOfflineForMs || 0) >= s.browserHoldMs) reason = "offline";
-    else if (reading && reading.live === false && !reading.pending && (s.offlineForMs || 0) >= s.holdMs) reason = "offline";
+    else if (socketDown && (s.offlineForMs || 0) >= s.holdMs) reason = "offline";
+    else if (presenceDoubt || browserDoubt) reason = "stale";
     else if (reading && reading.pending && (s.pendingForMs || 0) >= s.pendingHoldMs) reason = "stale";
     else if (s.stalled && !(reading && reading.pending) && (s.sinceWakeMs || 0) >= s.graceMs && !s.confirmedSinceWake) reason = "stale";
     if (reason !== "hidden" && s.dismissedReason === reason) return "hidden";
@@ -267,6 +296,9 @@
       (state.sawLiveEvent && live) ||
       (state.trafficAt != null && state.trafficAt >= state.wakeAt + lim.trafficSettleMs && live)
     );
+    var proved = state.trafficAt != null && state.trafficSince != null &&
+      state.trafficAt - state.trafficSince >= lim.trafficSettleMs;
+    var recoveryHolds = proved && elapsed(state.trafficAt, now) <= lim.recoveryMs;
     return judge({
       loggedIn: state.loggedIn,
       domOffline: state.domOffline,
@@ -277,6 +309,7 @@
       stalled: stalled,
       sinceWakeMs: stalled ? elapsed(state.wakeAt, now) : 0,
       confirmedSinceWake: confirmed,
+      recoveryHolds: recoveryHolds,
       dismissedReason: state.dismissedReason || "",
       graceMs: graceFor(state.stallGap, lim),
       holdMs: lim.holdMs,
@@ -306,7 +339,7 @@
   // Workers can receive either a port made in the page or one transferred
   // back to it. Follow those ports without replacing WhatsApp's handlers or
   // starting a port before WhatsApp does.
-  function watchSocketMessages(target, onTraffic) {
+  function watchSocketMessages(target, onTraffic, diagnostics) {
     var peers = new WeakMap();
     var watched = new WeakSet();
     if (typeof target.MessageChannel === "function") {
@@ -345,6 +378,7 @@
     function watchPort(port) {
       if (!port || watched.has(port)) return;
       watched.add(port);
+      if (diagnostics) diagnostics.ports++;
       port.addEventListener("message", onTraffic);
       watchTransfers(port);
     }
@@ -353,6 +387,7 @@
     target.__wrWatchSyncWorker = function (worker) {
       if (watched.has(worker)) return;
       watched.add(worker);
+      if (diagnostics) diagnostics.workers++;
       watchTransfers(worker);
     };
   }
@@ -369,6 +404,9 @@
     var graceTimer = null;
     var shown = "hidden";
     var trafficQueued = false;
+    var diagnostics = { workers: 0, ports: 0 };
+    // Correlates events from one page load without logging an account ID.
+    var diagnosticView = Math.random().toString(36).slice(2, 10);
     var RECONNECT_SVG = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>';
     // A small rail button, not a banner: it joins the whatRust shortcut stack
     // so it sits above the Media icon and clear of Meta AI, never covering
@@ -473,8 +511,22 @@
       state = settleDismiss(state, now, LIMITS);
       var raw = assess(withDismiss(state, ""), now, LIMITS);
       var next = assess(state, now, LIMITS);
+      if (shown !== "hidden" && next === "hidden" && !target.__whatrustLocked) {
+        invoke("dlog", { msg: "sync: reconnect button cleared" });
+      }
       if (next !== "hidden" && next !== shown && !target.__whatrustLocked) {
         invoke("dlog", { msg: "sync: reconnect button shown (" + next + ")" });
+        // These are coarse state indicators only: no message content, account
+        // identifiers, URLs, or raw WhatsApp-provided values enter the log.
+        var reading = state.reading;
+        var socket = !reading ? "unknown" : reading.live ? "live" : reading.pending ? "pending" : "down";
+        var trafficAge = state.trafficAt == null ? "none" : String(Math.floor(elapsed(state.trafficAt, now) / 1000));
+        invoke("dlog", { msg: "sync: evidence view=" + diagnosticView + " status=" + raw + " socket=" + socket +
+          " browser=" + (state.browserOfflineSince == null ? "online" : "offline") +
+          " banner=" + (state.domOffline ? "yes" : "no") +
+          " visibility=" + (doc.visibilityState === "hidden" ? "hidden" : "visible") +
+          " stall_s=" + Math.floor(state.stallGap / 1000) +
+          " traffic_age_s=" + trafficAge + " workers=" + diagnostics.workers + " ports=" + diagnostics.ports });
       }
       shown = next;
       paint(shown);
@@ -558,7 +610,9 @@
       var now = Date.now();
       state = noteTraffic(noteTick(state, now, LIMITS.stallMs), now);
       scheduleGrace();
-      if (shown !== "stale" || trafficQueued) return;
+      // An offline warning has to be rechecked too. Traffic is the only
+      // evidence that will clear it while the socket reading is still wrong.
+      if (shown === "hidden" || trafficQueued) return;
       trafficQueued = true;
       var fire = function () {
         trafficQueued = false;
@@ -567,7 +621,7 @@
       // Refresh a visible warning once per burst.
       if (typeof target.setTimeout === "function") target.setTimeout(fire, 200);
       else setTimeout(fire, 200);
-    });
+    }, diagnostics);
     target.__wrSyncRefresh = check;
     var previousRelang = target.__wrRelang;
     target.__wrRelang = function () {

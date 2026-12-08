@@ -56,7 +56,9 @@ test("a connected socket is live and a dead one is not", () => {
     assert.equal(value.pending, pending);
   }
   reading(api.connectionReading(liveSocket()), true, false);
-  reading(api.connectionReading(liveSocket({ online: false })), false, false);
+  const presence = api.connectionReading(liveSocket({ online: false }));
+  reading(presence, true, false);
+  assert.equal(presence.networkDown, true, "isOnline() is presence, not a dead socket");
   reading(api.connectionReading(liveSocket({ state: 2 })), false, false);
   reading(api.connectionReading(liveSocket({ transport: 2 })), false, false);
   reading(api.connectionReading(liveSocket({ transport: 3 })), false, true);
@@ -247,6 +249,31 @@ test("a slow handshake is normal, and a stuck one is only suspected stale", () =
   assert.equal(api.assess(state, wake + limits.pendingHoldMs, limits), "stale");
 });
 
+test("sustained sync traffic clears an offline warning, and one message does not", () => {
+  const api = load();
+  const limits = api.LIMITS;
+  let state = api.noteLoggedIn(api.initialState(), true);
+  state = api.noteReading(state, { live: false, pending: false }, 0);
+  state = api.noteDom(state, true);
+  const down = limits.holdMs;
+  assert.equal(api.assess(state, down, limits), "offline");
+  state = api.noteTraffic(state, down);
+  assert.equal(api.assess(state, down, limits), "offline", "a single message is not a recovery");
+  state = api.noteTraffic(state, down + limits.trafficSettleMs);
+  assert.equal(api.assess(state, down + limits.trafficSettleMs, limits), "hidden");
+  assert.equal(api.assess(state, down + limits.trafficSettleMs + 60_000, limits), "hidden", "a proved recovery is remembered while the session is quiet");
+  assert.equal(
+    api.assess(state, down + limits.trafficSettleMs + limits.recoveryMs + 1, limits),
+    "offline",
+    "the warning returns when the recovery expires and the socket is still down"
+  );
+  state = api.noteReading(state, { live: true, pending: false }, down + limits.trafficSettleMs * 3);
+  state = api.noteDom(state, false);
+  state = api.noteTraffic(state, down + limits.trafficSettleMs * 3);
+  state = api.noteTraffic(state, down + limits.trafficSettleMs * 4);
+  assert.equal(api.assess(state, down + limits.trafficSettleMs * 6, limits), "hidden", "a socket that really came back can sit quiet");
+});
+
 test("the browser being offline and whatsapp's banner show immediately enough to act", () => {
   const api = load();
   const limits = api.LIMITS;
@@ -254,10 +281,16 @@ test("the browser being offline and whatsapp's banner show immediately enough to
   state = api.noteReading(state, { live: true, pending: false }, 0, false);
   state = api.noteBrowser(state, false, 0);
   assert.equal(api.assess(state, limits.browserHoldMs - 1, limits), "hidden");
-  assert.equal(api.assess(state, limits.browserHoldMs, limits), "offline");
+  assert.equal(api.assess(state, limits.browserHoldMs, limits), "stale", "the browser flag alone is a suspicion");
   state = api.noteBrowser(state, true, limits.browserHoldMs);
+  state = api.noteReading(state, { live: true, pending: false, networkDown: true }, limits.browserHoldMs);
+  assert.equal(api.assess(state, limits.browserHoldMs + limits.holdMs - 1, limits), "hidden");
+  assert.equal(api.assess(state, limits.browserHoldMs + limits.holdMs, limits), "stale", "isOnline() alone is a suspicion");
+  state = api.noteReading(state, { live: false, pending: false }, limits.browserHoldMs + limits.holdMs);
+  assert.equal(api.assess(state, limits.browserHoldMs + limits.holdMs * 2, limits), "offline", "a dead socket with quiet traffic is offline");
+  state = api.noteReading(state, { live: true, pending: false }, limits.browserHoldMs + limits.holdMs * 2);
   state = api.noteDom(state, true);
-  assert.equal(api.assess(state, limits.browserHoldMs, limits), "offline");
+  assert.equal(api.assess(state, limits.browserHoldMs + limits.holdMs * 2, limits), "offline");
   state = api.noteLoggedIn(state, false);
   assert.equal(api.assess(state, limits.browserHoldMs, limits), "hidden");
 });
@@ -359,6 +392,9 @@ test("the rail reconnects and sends tray updates in order even if IPC is slow", 
   assert.equal(tab.getAttribute("aria-label"), "WhatsApp may have stopped syncing. — Reconnect");
   assert.equal(tab.getAttribute("role"), null, "the native button keeps its accessible role");
   assert.equal(tab.style.background, "#f0bd68");
+  const evidence = calls.find((call) => call.cmd === "dlog" && call.args.msg.startsWith("sync: evidence"));
+  assert.match(evidence.args.msg, /status=stale socket=live browser=online banner=no visibility=visible/);
+  assert.match(evidence.args.msg, /stall_s=180 traffic_age_s=none workers=0 ports=0/);
   tab.listeners.click.forEach((fn) => fn({ stopPropagation() {} }));
   assert.ok(calls.includes("recover"));
 
@@ -377,11 +413,12 @@ test("the rail reconnects and sends tray updates in order even if IPC is slow", 
   pendingReports.shift().resolve();
   await setImmediate();
 
-  target.navigator.onLine = false;
+  target.WPP = liveSocket({ state: 2 });
   target.__wrSyncRefresh();
-  clock += api.LIMITS.browserHoldMs;
+  clock += api.LIMITS.holdMs;
   target.__wrSyncRefresh();
   assert.equal(tab.getAttribute("aria-label"), "WhatsApp is offline. — Reconnect");
+  assert.equal(tab.style.background, "#d34545");
   assert.equal(statusCalls().at(-1), "offline");
   tab.listeners.contextmenu.forEach((fn) => fn({ preventDefault() {}, stopPropagation() {} }));
   assert.equal(tab.hidden, true);
