@@ -82,6 +82,48 @@ function Test-GenieXNpu($exe) {
   }
 }
 
+function Has-NvidiaGpu {
+  try { return [bool](Get-CimInstance Win32_VideoController -ErrorAction Stop | Where-Object { $_.PNPDeviceID -match '^PCI\\VEN_10DE' }) }
+  catch { Write-Host "Could not detect an NVIDIA GPU: $($_.Exception.Message)"; return $false }
+}
+
+function Install-CudaRuntime($Bundle, $Manifest, $HelperDirectory, $Kind) {
+  $cudaRoot = Join-Path $Bundle 'cuda-python'
+  $site = Join-Path $cudaRoot 'Lib\site-packages'
+  $downloads = Join-Path $Bundle 'setup-downloads'
+  Copy-Item -LiteralPath (Join-Path $Bundle 'python') -Destination $cudaRoot -Recurse
+  foreach ($wheel in $Manifest.cuda_wheels) {
+    $archive = Join-Path $downloads $wheel.name
+    Get-VerifiedInstaller $wheel.url $wheel.sha256 $archive
+    $zipFile = [IO.Compression.ZipFile]::OpenRead($archive)
+    try {
+      $sitePrefix = [IO.Path]::GetFullPath($site).TrimEnd('\') + '\'
+      foreach ($entry in $zipFile.Entries) {
+        $target = [IO.Path]::GetFullPath((Join-Path $site $entry.FullName))
+        if (-not $target.StartsWith($sitePrefix, [StringComparison]::OrdinalIgnoreCase)) { throw 'Unsafe CUDA wheel path.' }
+        if ($entry.FullName.EndsWith('/')) { New-Item -ItemType Directory -Force -Path $target | Out-Null; continue }
+        New-Item -ItemType Directory -Force -Path (Split-Path $target) | Out-Null
+        [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+      }
+    } finally { $zipFile.Dispose() }
+    Remove-Item -LiteralPath $archive -Force
+  }
+  & (Join-Path $cudaRoot 'python.exe') -I (Join-Path $HelperDirectory 'cohere-setup.py') --root $Bundle --helper-dir $HelperDirectory --verify-cuda $Kind
+  if ($LASTEXITCODE -ne 0) { throw 'CUDA did not pass its model inference test.' }
+}
+
+function Select-CudaRuntime($Bundle, $Manifest, $HelperDirectory, $Kind) {
+  if (-not (Has-NvidiaGpu)) { return $false }
+  try {
+    Write-Host 'NVIDIA GPU detected; downloading and testing optional CUDA acceleration...'
+    Install-CudaRuntime $Bundle $Manifest $HelperDirectory $Kind | Out-Host
+    return $true
+  } catch {
+    Write-Host "CUDA setup failed; keeping the existing transcription backend: $($_.Exception.Message)"
+    return $false
+  }
+}
+
 function Install-Cohere {
   $config = Join-Path $env:APPDATA 'com.karem.whatrust\cohere-asr.json'
   if (Test-Path -LiteralPath $config -PathType Leaf) {
@@ -124,7 +166,8 @@ function Install-Cohere {
     if (-not [int]::TryParse((Get-Content -LiteralPath (Join-Path $bundle 'gpu-device.txt') -Raw).Trim(), [ref]$gpuDevice) -or $gpuDevice -lt 0 -or $gpuDevice -gt 7) { throw 'Cohere setup returned an invalid GPU selection.' }
   }
   New-Item -ItemType Directory -Force -Path (Split-Path $config) | Out-Null
-  $json = @{ bundle_dir = $bundle; model = $kind; gpu_device_id = $gpuDevice } | ConvertTo-Json -Compress
+  $cudaEnabled = Select-CudaRuntime $bundle $manifest $HelperDir $kind
+  $json = @{ bundle_dir = $bundle; model = $kind; gpu_device_id = $gpuDevice; cuda = $cudaEnabled } | ConvertTo-Json -Compress
   # Do not replace a configuration created concurrently or a user's existing setup.
   $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
   $createdConfig = $true

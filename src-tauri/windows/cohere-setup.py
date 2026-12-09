@@ -127,22 +127,23 @@ def gpu_device(root):
     return None
 
 
-def verify_model(root, helper_dir, kind, device_id=0):
+def verify_model(root, helper_dir, kind, device_id=0, backend=None):
     worker = load_module(helper_dir / "cohere-asr-pilot.py", "cohere_worker")
     model = root / "model"
     encoder = model / "encoder" / "directml.onnx"
-    if kind == "full":
+    backend = backend or ("directml" if kind == "full" else "cpu")
+    if backend == "directml":
         prepare = load_module(helper_dir / "prepare-cohere-directml-encoder.py", "cohere_prepare")
         prepare.prepare(model / "encoder" / "model.onnx", encoder)
     from types import SimpleNamespace
-    args = SimpleNamespace(threads=8, model=model, encoder_graph=encoder if kind == "full" else None,
-                           encoder="directml" if kind == "full" else "cpu", frames=None,
+    args = SimpleNamespace(threads=8, model=model, encoder_graph=encoder if backend == "directml" else None,
+                           encoder=backend, frames=None,
                            qnn_cache=None, no_qnn_profile=True, strict_encoder=False, profile_dir=root,
                            language="auto", device_id=device_id)
     config = json.loads((model / "config.json").read_text(encoding="utf8"))["onnx_bundle"]
     original = ort.InferenceSession
     def profiled(path, options, **kwargs):
-        if kind == "full" and Path(path) == encoder:
+        if backend in ("directml", "cuda") and Path(path) == (encoder if backend == "directml" else model / "encoder/model.onnx"):
             options.enable_profiling = True
             options.profile_file_prefix = str(root / "encoder-test")
         return original(path, options, **kwargs)
@@ -151,15 +152,19 @@ def verify_model(root, helper_dir, kind, device_id=0):
         sessions, _ = worker.make_sessions(args)
     finally:
         ort.InferenceSession = original
+    outputs = {output.name for output in sessions[0].get_outputs()}
+    if outputs != {"last_hidden_state", "output.attention_mask"}:
+        raise RuntimeError("The transcription encoder has unexpected outputs")
     tables = np.fromfile(model / "frontend.f32", dtype="<f4")
     tokenizer = worker.Tokenizer.from_file(str(model / "tokenizer.json"))
     audio = (0.1 * np.sin(np.arange(16000, dtype=np.float32) * (2 * math.pi * 440 / 16000))).astype(np.float32)
     result = worker.transcribe(audio, config, tables, sessions, tokenizer, args)
     if result["chunks"] != 1:
         raise RuntimeError("The model did not process the test audio")
-    if kind == "full":
+    if backend in ("directml", "cuda"):
         profile = json.loads(Path(sessions[0].end_profiling()).read_text(encoding="utf8"))
-        if not any(e.get("args", {}).get("provider") == "DmlExecutionProvider" for e in profile):
+        provider = "CUDAExecutionProvider" if backend == "cuda" else "DmlExecutionProvider"
+        if not any(e.get("args", {}).get("provider") == provider for e in profile):
             raise RuntimeError("The encoder did not run on the GPU")
 
 
@@ -168,7 +173,12 @@ def main():
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--helper-dir", type=Path, required=True)
     parser.add_argument("--model-preference", choices=("nano", "full"), default="nano")
+    parser.add_argument("--verify-cuda", choices=("nano", "full"))
     args = parser.parse_args()
+    if args.verify_cuda:
+        verify_model(args.root, args.helper_dir, args.verify_cuda, backend="cuda")
+        print("CUDA model inference verified.", flush=True)
+        return
     ram_kib = installed_ram_kib()
     eligible = ram_kib is not None and ram_kib >= FULL_MODEL_MIN_RAM_KIB
     if args.model_preference == "full" and not eligible:
