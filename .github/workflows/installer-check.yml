@@ -6,7 +6,12 @@ on:
       - 'install.ps1'
       - 'scripts/test-windows-bootstrap.ps1'
       - 'scripts/test-transcription-setup.ps1'
+      - 'scripts/test-cohere-setup.py'
+      - 'scripts/cohere-asr-pilot.py'
+      - 'scripts/prepare-cohere-directml-encoder.py'
       - 'src-tauri/windows/transcription-setup.ps1'
+      - 'src-tauri/windows/cohere-setup.py'
+      - 'src-tauri/windows/cohere-packages.json'
       - 'src-tauri/windows/transcription-hooks.nsh'
       - 'src-tauri/windows/installer.nsi'
       - '.github/workflows/installer-check.yml'
@@ -36,6 +41,25 @@ jobs:
       - name: Test transcription setup decisions
         shell: pwsh
         run: ./scripts/test-transcription-setup.ps1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        if: matrix.arch == 'x64'
+        with:
+          python-version: '3.12'
+      - name: Test Cohere model selection
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $manifest = Get-Content src-tauri/windows/cohere-packages.json -Raw | ConvertFrom-Json
+          foreach ($wheel in $manifest.wheels) {
+            $path = Join-Path $env:RUNNER_TEMP $wheel.name
+            Invoke-WebRequest -Uri $wheel.url -OutFile $path -UseBasicParsing
+            if ((Get-FileHash -Algorithm SHA256 -LiteralPath $path).Hash -ne $wheel.sha256) { throw 'Wheel checksum mismatch' }
+            python -m pip install --no-deps $path
+            if ($LASTEXITCODE -ne 0) { throw 'Wheel installation failed' }
+          }
+          python scripts/test-cohere-setup.py
+          if ($LASTEXITCODE -ne 0) { throw 'Cohere selection tests failed' }
       - name: Check, install and start the packaged app
         shell: pwsh
         env:
