@@ -522,14 +522,14 @@ FunctionEnd
 LangString wrTranscriptionTitle ${LANG_ENGLISH} "Transcription tools"
 LangString wrTranscriptionSubtitle ${LANG_ENGLISH} "Optional local voice and video transcription"
 LangString wrTranscriptionCheckbox ${LANG_ENGLISH} "Install transcription tools"
-LangString wrTranscriptionFailed ${LANG_ENGLISH} "whatRust was installed, but transcription setup did not finish. Check the installation details and retry from Settings > Transcription."
+LangString wrTranscriptionFailed ${LANG_ENGLISH} "whatRust was installed, but transcription setup did not finish. Check the installation details and run this installer again to retry."
   LangString wrNpuTestFailed ${LANG_ENGLISH} "whatRust was installed, but the transcription test failed. Windows may have blocked GenieX, or the NPU or model may be unavailable. If Smart App Control blocked GenieX, use a fully signed GenieX release when available. Turning Smart App Control off reduces protection for the whole PC, and on some Windows versions re-enabling it may require a reset. After addressing the problem, retry Test NPU in whatRust Settings > Transcription.$\r$\n$\r$\nOpen Smart App Control settings?"
   LangString wrOpenSecurityFailed ${LANG_ENGLISH} "Windows could not open that page. Open Windows Security > App & browser control > Smart App Control settings."
 LangString wrFluidVoiceNext ${LANG_ENGLISH} "Open FluidVoice, complete its model setup, and enable its local API before using transcription in whatRust."
 LangString wrTranscriptionTitle ${LANG_PORTUGUESEBR} "Ferramentas de transcrição"
 LangString wrTranscriptionSubtitle ${LANG_PORTUGUESEBR} "Transcrição local opcional de áudio e vídeo"
 LangString wrTranscriptionCheckbox ${LANG_PORTUGUESEBR} "Instalar ferramentas de transcrição"
-LangString wrTranscriptionFailed ${LANG_PORTUGUESEBR} "O whatRust foi instalado, mas a configuração da transcrição não terminou. Consulte os detalhes e tente novamente em Configurações > Transcrição."
+LangString wrTranscriptionFailed ${LANG_PORTUGUESEBR} "O whatRust foi instalado, mas a configuração da transcrição não terminou. Consulte os detalhes e execute este instalador novamente para tentar outra vez."
   LangString wrNpuTestFailed ${LANG_PORTUGUESEBR} "O whatRust foi instalado, mas o teste de transcrição falhou. O Windows pode ter bloqueado o GenieX, ou a NPU ou o modelo podem estar indisponíveis. Se o Controle Inteligente de Aplicativos bloqueou o GenieX, use uma versão totalmente assinada quando estiver disponível. Desativar essa proteção reduz a segurança de todo o PC e, em algumas versões do Windows, reativá-la pode exigir uma redefinição. Depois tente Testar NPU em Configurações > Transcrição.$\r$\n$\r$\nAbrir as configurações do Controle Inteligente de Aplicativos?"
   LangString wrOpenSecurityFailed ${LANG_PORTUGUESEBR} "O Windows não conseguiu abrir essa página. Abra Segurança do Windows > Controle de aplicativos e navegador > Configurações do Controle Inteligente de Aplicativos."
 LangString wrFluidVoiceNext ${LANG_PORTUGUESEBR} "Abra o FluidVoice, configure seu modelo e ative a API local antes de usar a transcrição no whatRust."
@@ -537,8 +537,8 @@ LangString wrFluidVoiceNext ${LANG_PORTUGUESEBR} "Abra o FluidVoice, configure s
   LangString wrTranscriptionDescription ${LANG_ENGLISH} "Installs Qualcomm GenieX CLI and Qwen3-ASR 0.6B Q8. Requires a supported Snapdragon NPU, an internet connection, and about 1.2 GiB of downloads. Existing installations and models are kept. You can also set this up later in Settings."
   LangString wrTranscriptionDescription ${LANG_PORTUGUESEBR} "Instala o Qualcomm GenieX CLI e o Qwen3-ASR 0.6B Q8. Requer uma NPU Snapdragon compatível, internet e cerca de 1,2 GiB de downloads. Instalações e modelos existentes são mantidos. Também pode configurar depois."
 !else
-  LangString wrTranscriptionDescription ${LANG_ENGLISH} "Installs FluidVoice for Windows (about 12 MB). After setup, open FluidVoice, choose and download a speech model, and enable its local API. An existing installation is kept. You can also set this up later in Settings."
-  LangString wrTranscriptionDescription ${LANG_PORTUGUESEBR} "Instala o FluidVoice para Windows (cerca de 12 MB). Depois, abra o FluidVoice, escolha e baixe um modelo de fala e ative sua API local. Uma instalação existente é mantida. Também pode configurar depois."
+  LangString wrTranscriptionDescription ${LANG_ENGLISH} "Downloads and configures Cohere Transcribe 2 for local transcription. A supported GPU uses the full model (about 2.4 GB download); otherwise Nano runs on the CPU (about 0.4 GB download). Requires internet and several GB of free space. Existing configurations are kept."
+  LangString wrTranscriptionDescription ${LANG_PORTUGUESEBR} "Baixa e configura o Cohere Transcribe 2 para transcrição local. Uma GPU compatível usa o modelo completo (cerca de 2,4 GB); caso contrário, Nano usa a CPU (cerca de 0,4 GB). Requer internet e vários GB livres. Configurações existentes são mantidas."
 !endif
 !insertmacro MUI_RESERVEFILE_LANGDLL
 {{#each language_files}}
@@ -864,7 +864,13 @@ Section Install
     SetDetailsView show
     InitPluginsDir
     File "/oname=$PLUGINSDIR\whatrust-transcription-setup.ps1" "${TRANSCRIPTION_SETUP_SOURCE}"
-    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\whatrust-transcription-setup.ps1" -Architecture "${ARCH}"'
+    !if "${ARCH}" == "x64"
+      File "/oname=$PLUGINSDIR\cohere-setup.py" "${COHERE_SETUP_SOURCE}"
+      File "/oname=$PLUGINSDIR\cohere-packages.json" "${COHERE_PACKAGES_SOURCE}"
+      File "/oname=$PLUGINSDIR\cohere-asr-pilot.py" "${COHERE_WORKER_SOURCE}"
+      File "/oname=$PLUGINSDIR\prepare-cohere-directml-encoder.py" "${COHERE_PREPARE_SOURCE}"
+    !endif
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\whatrust-transcription-setup.ps1" -Architecture "${ARCH}" -HelperDir "$PLUGINSDIR"'
     Pop $0
     ${If} $0 != 0
       ${If} $0 == 2
@@ -887,13 +893,6 @@ Section Install
           MessageBox MB_OK|MB_ICONEXCLAMATION "$(wrTranscriptionFailed)"
         ${EndIf}
       ${EndIf}
-    ${Else}
-      !if "${ARCH}" == "x64"
-        ${IfNot} ${Silent}
-        ${AndIf} $PassiveMode != 1
-          MessageBox MB_OK|MB_ICONINFORMATION "$(wrFluidVoiceNext)"
-        ${EndIf}
-      !endif
     ${EndIf}
   ${EndIf}
 

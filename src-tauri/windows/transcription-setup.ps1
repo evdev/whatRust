@@ -1,4 +1,4 @@
-param([ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64')
+param([ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64', [string]$HelperDir = $PSScriptRoot)
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -82,6 +82,67 @@ function Test-GenieXNpu($exe) {
   }
 }
 
+function Install-Cohere {
+  $config = Join-Path $env:APPDATA 'com.karem.whatrust\cohere-asr.json'
+  if (Test-Path -LiteralPath $config -PathType Leaf) {
+    Write-Output 'Keeping the existing Cohere configuration.'
+    return
+  }
+  $manifest = Get-Content -LiteralPath (Join-Path $HelperDir 'cohere-packages.json') -Raw | ConvertFrom-Json
+  $base = Join-Path $env:LOCALAPPDATA 'whatRust\cohere'
+  $bundle = Join-Path $base ('bundle-' + [guid]::NewGuid().ToString('N'))
+  $runtime = Join-Path $bundle 'python'
+  $cache = Join-Path $bundle 'setup-downloads'
+  New-Item -ItemType Directory -Force -Path $runtime, $cache | Out-Null
+  $createdConfig = $false
+  try {
+  Add-Type -AssemblyName System.IO.Compression.FileSystem
+  $ProgressPreference = 'SilentlyContinue'
+  $zip = Join-Path $cache $manifest.python.name
+  Get-VerifiedInstaller $manifest.python.url $manifest.python.sha256 $zip
+  [IO.Compression.ZipFile]::ExtractToDirectory($zip, $runtime)
+  Remove-Item -LiteralPath $zip -Force
+  $site = Join-Path $runtime 'Lib\site-packages'
+  New-Item -ItemType Directory -Force -Path $site | Out-Null
+  # Embedded Python's isolated path file makes the downloaded wheel directory
+  # available even when the app launches the worker with -I.
+  Add-Content -LiteralPath (Join-Path $runtime 'python312._pth') -Value 'Lib\site-packages' -Encoding ASCII
+  foreach ($wheel in $manifest.wheels) {
+    $archive = Join-Path $cache $wheel.name
+    Get-VerifiedInstaller $wheel.url $wheel.sha256 $archive
+    [IO.Compression.ZipFile]::ExtractToDirectory($archive, $site)
+    Remove-Item -LiteralPath $archive -Force
+  }
+  $python = Join-Path $runtime 'python.exe'
+  Write-Output 'Checking the Cohere runtime and downloading the model...'
+  & $python -I (Join-Path $HelperDir 'cohere-setup.py') --root $bundle --helper-dir $HelperDir
+  if ($LASTEXITCODE -ne 0) { throw 'Cohere download or inference test failed; see the installation details.' }
+  $kind = (Get-Content -LiteralPath (Join-Path $bundle 'model-kind.txt') -Raw).Trim()
+  if ($kind -notin @('full', 'nano')) { throw 'Cohere setup returned an invalid model selection.' }
+  $gpuDevice = 0
+  if ($kind -eq 'full') {
+    if (-not [int]::TryParse((Get-Content -LiteralPath (Join-Path $bundle 'gpu-device.txt') -Raw).Trim(), [ref]$gpuDevice) -or $gpuDevice -lt 0 -or $gpuDevice -gt 7) { throw 'Cohere setup returned an invalid GPU selection.' }
+  }
+  New-Item -ItemType Directory -Force -Path (Split-Path $config) | Out-Null
+  $json = @{ bundle_dir = $bundle; model = $kind; gpu_device_id = $gpuDevice } | ConvertTo-Json -Compress
+  # Do not replace a configuration created concurrently or a user's existing setup.
+  $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  $createdConfig = $true
+  try { $bytes = [Text.Encoding]::UTF8.GetBytes($json); $stream.Write($bytes, 0, $bytes.Length) }
+  finally { $stream.Dispose() }
+  Write-Output "Cohere $kind is configured."
+  } catch {
+    if ($createdConfig) { Remove-Item -LiteralPath $config -Force -ErrorAction SilentlyContinue }
+    # Only discard the unique bundle created by this invocation, never a prior install.
+    $resolved = [IO.Path]::GetFullPath($bundle)
+    $parent = [IO.Path]::GetFullPath($base).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    if ([IO.Path]::GetDirectoryName($resolved) -eq $parent -and [IO.Path]::GetFileName($resolved) -match '^bundle-[0-9a-f]{32}$') {
+      Remove-Item -LiteralPath $resolved -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    throw
+  }
+}
+
 function Install-Transcription([string]$Architecture) {
   if ($Architecture -eq 'arm64') {
     $exe = Find-GenieX
@@ -106,18 +167,7 @@ function Install-Transcription([string]$Architecture) {
     }
     Write-Output 'GenieX and the Q8 model responded on the NPU.'
   } else {
-    $fluid = Join-Path $env:LOCALAPPDATA 'FluidVoice\fluidvoice.exe'
-    if ((Test-Path -LiteralPath $fluid -PathType Leaf) -or (Find-InstalledProgram 'FluidVoice')) {
-      Write-Output 'Using the existing FluidVoice installation.'
-    } else {
-      $setup = Join-Path $env:TEMP 'whatrust-fluidvoice-0.0.13-setup.exe'
-      Get-VerifiedInstaller 'https://github.com/altic-dev/FluidVoice/releases/download/windows-v0.0.13/FluidVoice_0.0.13_x64-setup.exe' 'c6c9253c689bf6e6376ad133e1a09251ce146a1060b601ded46d2837efad391f' $setup
-      Write-Output 'Installing FluidVoice for Windows...'
-      $process = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
-      if ($process.ExitCode -ne 0) { throw "FluidVoice setup exited with code $($process.ExitCode)." }
-      if (-not (Test-Path -LiteralPath $fluid -PathType Leaf) -and -not (Find-InstalledProgram 'FluidVoice')) { throw 'FluidVoice setup completed but the app was not found.' }
-    }
-    Write-Output 'Open FluidVoice, complete its model setup, and enable its local API before using transcription in whatRust.'
+    Install-Cohere
   }
 }
 
