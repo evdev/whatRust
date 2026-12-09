@@ -82,6 +82,8 @@ Var TranscriptionCheckbox
 Var TranscriptionPageVisited
 Var WantFullModel
 Var FullModelCheckbox
+Var ReplaceCohere
+Var ReplaceCohereCheckbox
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -441,6 +443,11 @@ Function TranscriptionPage
   ${NSD_OnClick} $TranscriptionCheckbox TranscriptionCheckboxChanged
 !if "${ARCH}" == "x64"
   StrCpy $FullModelCheckbox ""
+  ${NSD_CreateCheckbox} 0 125u 100% 30u "$(wrTranscriptionReplace)"
+  Pop $ReplaceCohereCheckbox
+  ${If} $ReplaceCohere = 1
+    ${NSD_Check} $ReplaceCohereCheckbox
+  ${EndIf}
   ; GetPhysicallyInstalledSystemMemory returns installed KiB, including memory
   ; reserved by the GPU. Recheck this limit inside the setup helper as well.
   System::Call 'kernel32::GetPhysicallyInstalledSystemMemory(*l .r1) i .r2'
@@ -472,6 +479,7 @@ Function TranscriptionPageLeave
   ${If} $FullModelCheckbox != ""
     ${NSD_GetState} $FullModelCheckbox $WantFullModel
   ${EndIf}
+  ${NSD_GetState} $ReplaceCohereCheckbox $ReplaceCohere
 !endif
   StrCpy $TranscriptionPageVisited 1
 FunctionEnd
@@ -569,6 +577,8 @@ LangString wrFluidVoiceNext ${LANG_PORTUGUESEBR} "Abra o FluidVoice, configure s
   LangString wrTranscriptionDescription ${LANG_PORTUGUESEBR} "Baixa e configura o Cohere Transcribe 2 Nano para transcrição local na CPU (cerca de 0,4 GB). Requer internet e espaço livre. Configurações existentes são mantidas."
   LangString wrTranscriptionFullModel ${LANG_ENGLISH} "Use the larger 2B model instead (requires a supported GPU; about 2.4 GB download)"
   LangString wrTranscriptionFullModel ${LANG_PORTUGUESEBR} "Usar o modelo maior 2B (requer GPU compatível; download de cerca de 2,4 GB)"
+  LangString wrTranscriptionReplace ${LANG_ENGLISH} "Repair or replace existing transcription setup (downloads a new model and tests CUDA)"
+  LangString wrTranscriptionReplace ${LANG_PORTUGUESEBR} "Reparar ou substituir a configuração existente (baixa um novo modelo e testa CUDA)"
 !endif
 !insertmacro MUI_RESERVEFILE_LANGDLL
 {{#each language_files}}
@@ -578,6 +588,7 @@ LangString wrFluidVoiceNext ${LANG_PORTUGUESEBR} "Abra o FluidVoice, configure s
 Function .onInit
   StrCpy $WantTranscription 0
   StrCpy $WantFullModel 0
+  StrCpy $ReplaceCohere 0
   StrCpy $FullModelCheckbox ""
   ${GetOptions} $CMDLINE "/TRANSCRIBE" $R0
   ${IfNot} ${Errors}
@@ -906,7 +917,11 @@ Section Install
     ${If} $WantFullModel = 1
       StrCpy $1 "full"
     ${EndIf}
-    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\whatrust-transcription-setup.ps1" -Architecture "${ARCH}" -HelperDir "$PLUGINSDIR" -ModelPreference "$1"'
+    StrCpy $2 ""
+    ${If} $ReplaceCohere = 1
+      StrCpy $2 "-ReplaceCohere"
+    ${EndIf}
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\whatrust-transcription-setup.ps1" -Architecture "${ARCH}" -HelperDir "$PLUGINSDIR" -ModelPreference "$1" $2'
     Pop $0
     ${If} $0 != 0
       ${If} $0 == 2

@@ -1,4 +1,4 @@
-param([ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64', [string]$HelperDir = $PSScriptRoot, [ValidateSet('nano', 'full')][string]$ModelPreference = 'nano')
+param([ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64', [string]$HelperDir = $PSScriptRoot, [ValidateSet('nano', 'full')][string]$ModelPreference = 'nano', [switch]$ReplaceCohere)
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -124,11 +124,31 @@ function Select-CudaRuntime($Bundle, $Manifest, $HelperDirectory, $Kind) {
   }
 }
 
+function Publish-CohereConfig($config, $json, $existingHash) {
+  $stagedConfig = $config + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+  $backupConfig = $stagedConfig + '.bak'
+  try {
+    [IO.File]::WriteAllText($stagedConfig, $json, (New-Object Text.UTF8Encoding($false)))
+    if ($existingHash) {
+      if (-not (Test-Path -LiteralPath $config -PathType Leaf) -or (Get-FileHash -Algorithm SHA256 -LiteralPath $config).Hash -ne $existingHash) { throw 'Cohere configuration changed during setup; retry.' }
+      [IO.File]::Replace($stagedConfig, $config, $backupConfig)
+    } else {
+      [IO.File]::Move($stagedConfig, $config)
+    }
+  } finally { Remove-Item -LiteralPath $stagedConfig, $backupConfig -Force -ErrorAction SilentlyContinue }
+}
+
 function Install-Cohere {
   $config = Join-Path $env:APPDATA 'com.karem.whatrust\cohere-asr.json'
+  $existingHash = $null
   if (Test-Path -LiteralPath $config -PathType Leaf) {
-    Write-Output 'Keeping the existing Cohere configuration.'
-    return
+    if ($ReplaceCohere) {
+      $existingHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $config).Hash
+      Write-Output 'Preparing a replacement Cohere configuration; the existing setup is kept until the new one succeeds.'
+    } else {
+      Write-Output 'Keeping the existing Cohere configuration.'
+      return
+    }
   }
   $manifest = Get-Content -LiteralPath (Join-Path $HelperDir 'cohere-packages.json') -Raw | ConvertFrom-Json
   $base = Join-Path $env:LOCALAPPDATA 'whatRust\cohere'
@@ -136,7 +156,6 @@ function Install-Cohere {
   $runtime = Join-Path $bundle 'python'
   $cache = Join-Path $bundle 'setup-downloads'
   New-Item -ItemType Directory -Force -Path $runtime, $cache | Out-Null
-  $createdConfig = $false
   try {
   Add-Type -AssemblyName System.IO.Compression.FileSystem
   $ProgressPreference = 'SilentlyContinue'
@@ -168,14 +187,10 @@ function Install-Cohere {
   New-Item -ItemType Directory -Force -Path (Split-Path $config) | Out-Null
   $cudaEnabled = Select-CudaRuntime $bundle $manifest $HelperDir $kind
   $json = @{ bundle_dir = $bundle; model = $kind; gpu_device_id = $gpuDevice; cuda = $cudaEnabled } | ConvertTo-Json -Compress
-  # Do not replace a configuration created concurrently or a user's existing setup.
-  $stream = [IO.File]::Open($config, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-  $createdConfig = $true
-  try { $bytes = [Text.Encoding]::UTF8.GetBytes($json); $stream.Write($bytes, 0, $bytes.Length) }
-  finally { $stream.Dispose() }
+  # Stage beside the config, then atomically replace only the version we saw.
+  Publish-CohereConfig $config $json $existingHash
   Write-Output "Cohere $kind is configured."
   } catch {
-    if ($createdConfig) { Remove-Item -LiteralPath $config -Force -ErrorAction SilentlyContinue }
     # Only discard the unique bundle created by this invocation, never a prior install.
     $resolved = [IO.Path]::GetFullPath($bundle)
     $parent = [IO.Path]::GetFullPath($base).TrimEnd([IO.Path]::DirectorySeparatorChar)

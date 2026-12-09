@@ -76,6 +76,8 @@ Needs Attention uses available voice transcripts to find items and to check whet
 - **Windows ARM64:** Use the configured local Cohere Transcribe 2 bundle, or use **GenieX CLI** with **Qwen3-ASR 0.6B Q8** from Transcription settings. The GenieX setup requires a supported Snapdragon NPU and about 1.1 GiB for the model.
 - **Other builds that use FluidVoice:** Run FluidVoice with its local API enabled. The default port is `47733`.
 
+To repair an existing Windows x64 transcription setup, change its model, or try CUDA after upgrading, rerun the installer and select both transcription tools and **Repair or replace existing transcription setup**. The prior configuration remains in place until the new setup succeeds.
+
 For a local Windows ARM64 build, `%APPDATA%\com.karem.whatrust\cohere-asr.json` selects the prepared full 2B Cohere bundle. Set `bundle_dir` to the absolute directory containing the prepared `python/` runtime and `model/` from the [Cohere benchmark](scripts/cohere-asr-pilot.py). Set `qnn_encoder` to the stabilized encoder's filename within `model/encoder/`. The app tries QNN first and retries the same clip on CPU if the NPU worker or encoder fails. Transcription settings show which device the app is using.
 
 The x64 setup downloads the pinned [Whisperian ONNX exports](https://huggingface.co/whisperian/cohere-transcribe-2.0-onnx) and an isolated Python runtime. DirectML can place unsupported operations on the CPU. Transcription settings show which model and device are configured.

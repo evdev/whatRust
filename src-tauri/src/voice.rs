@@ -31,7 +31,8 @@ static VOICE_PREVIEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new
 const FLUIDVOICE_WINDOWS_SETUP: &str = "https://fluidvoice.com/fluid/download/windows";
 const FLUID_TRANSCRIBE_SECS: u64 = 180;
 const TRANSCRIBE_CLAIM_SECS: u64 = if cfg!(windows) {
-    3600
+    // Cohere may retry on several backends, each with a length-based timeout.
+    3 * 3600
 } else {
     FLUID_TRANSCRIBE_SECS
 };

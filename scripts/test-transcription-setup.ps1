@@ -83,6 +83,17 @@ New-Item -ItemType Directory -Force -Path (Split-Path $existingConfig) | Out-Nul
 [IO.File]::WriteAllText($existingConfig, '{"existing":true}')
 Install-Cohere
 Assert ([IO.File]::ReadAllText($existingConfig) -eq '{"existing":true}') 'existing Cohere configuration is preserved'
+$hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $existingConfig).Hash
+Publish-CohereConfig $existingConfig '{"model":"nano"}' $hash
+Assert ([IO.File]::ReadAllText($existingConfig) -eq '{"model":"nano"}') 'explicit replacement publishes a completed configuration'
+$rejected = $false
+try { Publish-CohereConfig $existingConfig '{"model":"full"}' $hash } catch { $rejected = $true }
+Assert ($rejected -and [IO.File]::ReadAllText($existingConfig) -eq '{"model":"nano"}') 'a changed configuration is not overwritten'
+$newConfig = Join-Path (Split-Path $existingConfig) 'new.json'
+Publish-CohereConfig $newConfig '{"model":"nano"}' $null
+$rejected = $false
+try { Publish-CohereConfig $newConfig '{"model":"full"}' $null } catch { $rejected = $true }
+Assert ($rejected -and [IO.File]::ReadAllText($newConfig) -eq '{"model":"nano"}') 'a concurrent new configuration is not overwritten'
 $env:APPDATA = $previousAppData
 $script:cudaCalls = 0
 function Has-NvidiaGpu { return $script:hasNvidia }

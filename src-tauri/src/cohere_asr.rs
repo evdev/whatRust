@@ -63,7 +63,8 @@ fn fallback_device(device: Device, model: Model) -> Device {
 
 #[cfg(test)]
 mod fallback_tests {
-    use super::{fallback_device, Device, Model};
+    use super::{fallback_device, transcription_timeout, Device, Model};
+    use std::time::Duration;
 
     #[test]
     fn cuda_falls_back_to_the_existing_backend_then_cpu() {
@@ -72,6 +73,28 @@ mod fallback_tests {
         assert_eq!(fallback_device(Device::Cuda, Model::Nano), Device::Cpu);
         assert_eq!(fallback_device(Device::Npu, Model::Full), Device::Cpu);
     }
+
+    #[test]
+    fn timeout_scales_with_wav_length_and_is_bounded() {
+        assert_eq!(transcription_timeout(44), Duration::from_secs(180));
+        assert_eq!(
+            transcription_timeout(44 + 32000 * 120),
+            Duration::from_secs(1380)
+        );
+        assert_eq!(transcription_timeout(usize::MAX), Duration::from_secs(3300));
+    }
+}
+
+fn transcription_timeout(wav_bytes: usize) -> Duration {
+    // Input is mono 16 kHz, 16-bit PCM. Allow ten seconds of processing
+    // per second of audio plus startup slack, within the transcript claim.
+    let seconds = wav_bytes.saturating_sub(44) / 32_000;
+    Duration::from_secs(
+        (seconds as u64)
+            .saturating_mul(10)
+            .saturating_add(180)
+            .min(3300),
+    )
 }
 
 struct Engine {
@@ -110,7 +133,7 @@ pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
     let Ok(config) = load_config(app) else {
         return (
             false,
-            "Cohere Transcribe 2 is not configured. Run the Windows installer again and select transcription tools.",
+            "Cohere Transcribe 2 is not configured. Rerun the installer and select transcription tools; select repair or replace if a setup already exists.",
         );
     };
     if python_executable(&config.bundle_dir).is_none()
@@ -119,7 +142,7 @@ pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
     {
         return (
             false,
-            "The Cohere Transcribe 2 model or runtime is missing.",
+            "The Cohere model or runtime is missing. Rerun the installer and select repair or replace transcription setup.",
         );
     }
     let detail = match ENGINE.try_lock() {
@@ -443,11 +466,12 @@ impl Worker {
 
     pub(crate) fn transcribe(&self, audio: Arc<Vec<u8>>) -> Transcription {
         let (reply, response) = mpsc::channel();
+        let timeout = transcription_timeout(audio.len());
         self.requests
             .send(Request { audio, reply })
             .map_err(|_| "cohere_worker")?;
         response
-            .recv_timeout(Duration::from_secs(180))
+            .recv_timeout(timeout)
             .map_err(|_| "cohere_worker")?
     }
 }
