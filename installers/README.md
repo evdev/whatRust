@@ -11,7 +11,7 @@ v0.7.4 does not include a macOS update.
 
 ## Windows installers
 
-The checked-in setup files install version 0.7.3 of this fork for the current Windows user.
+The checked-in setup files install version 0.7.4 of this fork for the current Windows user.
 Choose `arm64` for a Windows-on-ARM PC or `x64` for an Intel/AMD PC. The
 setup executable is unsigned; Windows may ask you to confirm that you trust it.
 The wizard offers to install the local transcription tools. ARM64 installs
