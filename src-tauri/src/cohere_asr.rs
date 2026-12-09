@@ -378,7 +378,7 @@ impl Worker {
         })
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg(all(debug_assertions, target_arch = "aarch64"))]
     pub(crate) fn finish(self) -> Result<Option<Value>, String> {
         let Worker {
             requests,

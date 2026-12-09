@@ -342,7 +342,7 @@ pub fn open_fluidvoice_windows(window: Webview, app: AppHandle) -> Result<(), St
     settings_window(&window, &app)?;
     #[cfg(all(windows, target_arch = "x86_64"))]
     {
-        return Err("cohere_configured".into());
+        Err("cohere_configured".into())
     }
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
@@ -436,11 +436,11 @@ pub async fn fluidvoice_status(
     {
         let _ = port;
         let (ok, detail) = crate::cohere_asr::status(&app);
-        return Ok(FluidStatus {
+        Ok(FluidStatus {
             ok,
             version: String::new(),
             detail: detail.into(),
-        });
+        })
     }
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
@@ -761,7 +761,7 @@ async fn transcribe_locked(
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
                     let _ = (port, filename);
-                    return crate::cohere_asr::transcribe(&backend_app, audio);
+                    crate::cohere_asr::transcribe(&backend_app, audio)
                 }
                 #[cfg(all(windows, target_arch = "aarch64"))]
                 {
