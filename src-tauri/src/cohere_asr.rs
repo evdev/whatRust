@@ -34,20 +34,40 @@ struct Config {
     model: Model,
     #[serde(default)]
     gpu_device_id: u32,
+    #[serde(default)]
+    cuda: bool,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum Model {
     #[default]
     Full,
     Nano,
 }
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Device {
     Npu,
     Gpu,
+    Cuda,
     Cpu,
+}
+
+fn fallback_device(device: Device, model: Model) -> Device {
+    if device == Device::Cuda && model == Model::Full { Device::Gpu } else { Device::Cpu }
+}
+
+#[cfg(test)]
+mod fallback_tests {
+    use super::{fallback_device, Device, Model};
+
+    #[test]
+    fn cuda_falls_back_to_the_existing_backend_then_cpu() {
+        assert_eq!(fallback_device(Device::Cuda, Model::Full), Device::Gpu);
+        assert_eq!(fallback_device(Device::Gpu, Model::Full), Device::Cpu);
+        assert_eq!(fallback_device(Device::Cuda, Model::Nano), Device::Cpu);
+        assert_eq!(fallback_device(Device::Npu, Model::Full), Device::Cpu);
+    }
 }
 
 struct Engine {
@@ -100,6 +120,9 @@ pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
     }
     let detail = match ENGINE.try_lock() {
         Ok(engine) => match engine.as_ref().filter(|engine| engine.config == config) {
+            Some(engine) if engine.worker.is_some() && engine.device == Device::Cuda => {
+                "Cohere Transcribe 2 is using NVIDIA CUDA for the encoder."
+            }
             Some(engine) if engine.worker.is_some() && engine.config.model == Model::Nano => {
                 "Cohere Transcribe 2 Nano is using the CPU."
             }
@@ -110,6 +133,7 @@ pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
                 "Cohere Transcribe 2 (2B) has DirectML enabled; unsupported operations use the CPU."
             }
             Some(engine) if engine.worker.is_some() => "Cohere Transcribe 2 (2B) is using the NPU.",
+            _ if config.cuda => "Cohere Transcribe 2 is configured to try NVIDIA CUDA with fallback.",
             _ if config.model == Model::Nano => {
                 "Cohere Transcribe 2 Nano is configured to use the CPU."
             }
@@ -141,11 +165,17 @@ impl Engine {
         let stderr = std::fs::File::create(logs.join(match self.device {
             Device::Npu => "qnn.stderr.log",
             Device::Gpu => "directml.stderr.log",
+            Device::Cuda => "cuda.stderr.log",
             Device::Cpu => "cpu.stderr.log",
         }))
         .map_err(|err| err.to_string())?;
-        let mut command =
-            Command::new(python_executable(root).ok_or("The Python runtime is missing")?);
+        let python = if self.device == Device::Cuda {
+            root.join("cuda-python/python.exe")
+        } else {
+            python_executable(root).ok_or("The Python runtime is missing")?
+        };
+        if !python.is_file() { return Err("The Python runtime is missing".into()); }
+        let mut command = Command::new(python);
         // The worker program is embedded in the app. Pass it over the private
         // pipe so neither a writable script nor a long command line is needed.
         command.args(["-I", "-B", "-u", "-c",
@@ -165,6 +195,8 @@ impl Engine {
                 .arg(encoder)
                 .arg("--qnn-cache")
                 .arg(root.join("qnn-compiled-cache"));
+        } else if self.device == Device::Cuda {
+            command.args(["--encoder", "cuda", "--device-id", "0"]);
         } else if self.device == Device::Gpu {
             let encoder = model.join("encoder/directml.onnx");
             if !encoder.is_file() {
@@ -180,6 +212,7 @@ impl Engine {
         let expected = match self.device {
             Device::Npu => "QNNExecutionProvider",
             Device::Gpu => "DmlExecutionProvider",
+            Device::Cuda => "CUDAExecutionProvider",
             Device::Cpu => "CPUExecutionProvider",
         };
         if !worker.ready["encoder_providers"]
@@ -191,27 +224,27 @@ impl Engine {
         Ok(worker)
     }
 
-    fn select_cpu(&mut self, reason: &str) {
-        crate::dlog::log(&format!("cohere: switching to CPU fallback ({reason})"));
+    fn select_fallback(&mut self, reason: &str) {
+        crate::dlog::log(&format!("cohere: switching transcription backend ({reason})"));
         self.worker = None;
-        self.device = Device::Cpu;
+        self.device = fallback_device(self.device, self.config.model);
     }
 
     fn ensure_started(&mut self) -> Result<(), &'static str> {
         if self.worker.is_none() {
-            for device in [self.device, Device::Cpu] {
-                self.device = device;
+            loop {
                 match self.spawn() {
                     Ok(worker) => {
                         crate::dlog::log(match self.device {
                             Device::Npu => "cohere: NPU worker ready",
                             Device::Gpu => "cohere: DirectML worker ready",
+                            Device::Cuda => "cohere: CUDA worker ready",
                             Device::Cpu => "cohere: CPU worker ready",
                         });
                         self.worker = Some(worker);
                         return Ok(());
                     }
-                    Err(reason) if device != Device::Cpu => self.select_cpu(&reason),
+                    Err(reason) if self.device != Device::Cpu => self.select_fallback(&reason),
                     Err(reason) => {
                         crate::dlog::log(&format!("cohere: CPU startup failed ({reason})"));
                         return Err("cohere_start");
@@ -224,14 +257,14 @@ impl Engine {
 
     fn transcribe(&mut self, audio: Vec<u8>) -> Transcription {
         let audio = Arc::new(audio);
-        self.ensure_started()?;
-        match self.request(audio.clone()) {
-            Err(reason @ ("cohere_encoder" | "cohere_worker")) if self.device != Device::Cpu => {
-                self.select_cpu(reason);
-                self.ensure_started()?;
-                self.request(audio)
+        loop {
+            self.ensure_started()?;
+            match self.request(audio.clone()) {
+                Err(reason @ ("cohere_encoder" | "cohere_worker")) if self.device != Device::Cpu => {
+                    self.select_fallback(reason);
+                }
+                result => return result,
             }
-            result => result,
         }
     }
 
@@ -258,7 +291,9 @@ fn with_engine<T>(
         return run(engine);
     }
     crate::geniex::shutdown();
-    let device = if config.model == Model::Nano {
+    let device = if config.cuda && cfg!(target_arch = "x86_64") {
+        Device::Cuda
+    } else if config.model == Model::Nano {
         Device::Cpu
     } else if cfg!(target_arch = "aarch64") {
         Device::Npu
