@@ -30,7 +30,7 @@ static VOICE_PREVIEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new
 /// official `FluidVoice_*_x64-setup.exe`. The page cannot supply another address.
 const FLUIDVOICE_WINDOWS_SETUP: &str = "https://fluidvoice.com/fluid/download/windows";
 const FLUID_TRANSCRIBE_SECS: u64 = 180;
-const TRANSCRIBE_CLAIM_SECS: u64 = if cfg!(all(windows, target_arch = "aarch64")) {
+const TRANSCRIBE_CLAIM_SECS: u64 = if cfg!(windows) {
     3600
 } else {
     FLUID_TRANSCRIBE_SECS
@@ -115,7 +115,7 @@ pub fn push_prefs(app: &AppHandle, settings: &Settings) {
 fn prefs_for(app: &AppHandle, settings: &Settings) -> VoicePrefs {
     VoicePrefs {
         enabled: settings.voice_transcribe && crate::lock::is_unlocked(app),
-        geniex: cfg!(all(windows, target_arch = "aarch64")),
+        geniex: cfg!(windows),
         video: settings.video_transcribe && crate::lock::is_unlocked(app),
         translate: settings.translate_enabled,
         target: settings.translate_target_lang.clone(),
@@ -293,9 +293,9 @@ pub async fn transcribe_video(
     if !crate::lock::is_unlocked(&app) || !settings.video_transcribe {
         return Ok(disabled(framed.id));
     }
-    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    #[cfg(not(windows))]
     let audio = crate::mp4audio::aac_m4a(&framed.audio).map_err(|err| err.code().to_string())?;
-    #[cfg(all(windows, target_arch = "aarch64"))]
+    #[cfg(windows)]
     let audio = framed.audio;
     // The await below keeps every live local. Drop the picture before waiting
     // on FluidVoice, which can take minutes.
@@ -340,6 +340,10 @@ pub async fn summarize_voice(
 #[tauri::command]
 pub fn open_fluidvoice_windows(window: Webview, app: AppHandle) -> Result<(), String> {
     settings_window(&window, &app)?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        return Err("cohere_configured".into());
+    }
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
         if crate::cohere_asr::configured(&app) {
@@ -353,7 +357,7 @@ pub fn open_fluidvoice_windows(window: Webview, app: AppHandle) -> Result<(), St
         );
         Ok(())
     }
-    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    #[cfg(not(windows))]
     {
         let url = fluidvoice_windows_setup_url().map_err(|_| "fluidvoice".to_string())?;
         #[cfg(windows)]
@@ -391,6 +395,13 @@ pub async fn geniex_download(window: Webview, app: AppHandle) -> Result<(), Stri
 #[tauri::command]
 pub async fn geniex_test(window: Webview, app: AppHandle) -> Result<(), String> {
     settings_window(&window, &app)?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        return tauri::async_runtime::spawn_blocking(move || crate::cohere_asr::load(&app))
+            .await
+            .map_err(|_| "cohere_start".to_string())?
+            .map_err(str::to_string);
+    }
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
         if crate::cohere_asr::configured(&app) {
@@ -404,7 +415,7 @@ pub async fn geniex_test(window: Webview, app: AppHandle) -> Result<(), String> 
             .map_err(|_| "geniex_inference".to_string())?
             .map_err(str::to_string);
     }
-    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    #[cfg(not(windows))]
     {
         Err("geniex_unavailable".into())
     }
@@ -421,6 +432,16 @@ pub async fn fluidvoice_status(
     port: Option<u16>,
 ) -> Result<FluidStatus, String> {
     settings_window(&window, &app)?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        let _ = port;
+        let (ok, detail) = crate::cohere_asr::status(&app);
+        return Ok(FluidStatus {
+            ok,
+            version: String::new(),
+            detail: detail.into(),
+        });
+    }
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
         let _ = port;
@@ -455,7 +476,7 @@ pub async fn fluidvoice_status(
             },
         })
     }
-    #[cfg(not(all(windows, target_arch = "aarch64")))]
+    #[cfg(not(windows))]
     {
         let port =
             settings::sanitize_port(port.unwrap_or_else(|| settings::load(&app).fluidvoice_port));
@@ -734,9 +755,14 @@ async fn transcribe_locked(
             let port = settings.fluidvoice_port;
             let filename = audio_filename(&audio).to_string();
             let bytes = audio.len();
-            #[cfg(all(windows, target_arch = "aarch64"))]
+            #[cfg(windows)]
             let backend_app = app.clone();
             let transcribed = tauri::async_runtime::spawn_blocking(move || {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                {
+                    let _ = (port, filename);
+                    return crate::cohere_asr::transcribe(&backend_app, audio);
+                }
                 #[cfg(all(windows, target_arch = "aarch64"))]
                 {
                     let _ = (port, filename);
@@ -750,11 +776,11 @@ async fn transcribe_locked(
                     crate::cohere_asr::deactivate();
                     crate::geniex::transcribe(&audio)
                 }
-                #[cfg(not(all(windows, target_arch = "aarch64")))]
+                #[cfg(not(windows))]
                 fluid_transcribe(port, &audio, &filename)
             })
             .await
-            .map_err(|_| "fluidvoice".to_string())?;
+            .map_err(|_| "transcription".to_string())?;
             let text = match transcribed {
                 Ok(text) => text,
                 Err(code) => {

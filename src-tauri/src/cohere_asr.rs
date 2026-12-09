@@ -1,4 +1,4 @@
-//! Local full Cohere Transcribe 2 inference on Windows ARM64.
+//! Local full Cohere Transcribe 2 inference on Windows.
 use serde::Deserialize;
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Write};
@@ -28,12 +28,25 @@ pub(crate) struct Worker {
 #[serde(deny_unknown_fields)]
 struct Config {
     bundle_dir: PathBuf,
+    #[serde(default)]
     qnn_encoder: String,
+    #[serde(default)]
+    model: Model,
+    #[serde(default)]
+    gpu_device_id: u32,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Model {
+    #[default]
+    Full,
+    Nano,
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Device {
     Npu,
+    Gpu,
     Cpu,
 }
 
@@ -59,9 +72,10 @@ fn load_config(app: &AppHandle) -> Result<Config, &'static str> {
         .map_err(|_| "cohere_config")?;
     let mut components = Path::new(&config.qnn_encoder).components();
     if !config.bundle_dir.is_absolute()
-        || !matches!(components.next(), Some(Component::Normal(_)))
-        || components.next().is_some()
-        || !config.qnn_encoder.ends_with(".onnx")
+        || (cfg!(target_arch = "aarch64")
+            && (!matches!(components.next(), Some(Component::Normal(_)))
+                || components.next().is_some()
+                || !config.qnn_encoder.ends_with(".onnx")))
     {
         return Err("cohere_config");
     }
@@ -72,29 +86,50 @@ pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
     let Ok(config) = load_config(app) else {
         return (
             false,
-            "The Cohere Transcribe 2 configuration could not be read.",
+            "Cohere Transcribe 2 is not configured. Run the Windows installer again and select transcription tools.",
         );
     };
-    if !config.bundle_dir.join("python/python.exe").is_file()
+    if python_executable(&config.bundle_dir).is_none()
         || !config.bundle_dir.join("model/config.json").is_file()
         || !config.bundle_dir.join("model/encoder/model.onnx").is_file()
     {
         return (
             false,
-            "The full Cohere Transcribe 2 model or runtime is missing.",
+            "The Cohere Transcribe 2 model or runtime is missing.",
         );
     }
     let detail = match ENGINE.try_lock() {
         Ok(engine) => match engine.as_ref().filter(|engine| engine.config == config) {
+            Some(engine) if engine.worker.is_some() && engine.config.model == Model::Nano => {
+                "Cohere Transcribe 2 Nano is using the CPU."
+            }
             Some(engine) if engine.worker.is_some() && engine.device == Device::Cpu => {
                 "Cohere Transcribe 2 (2B) is using CPU fallback."
             }
+            Some(engine) if engine.worker.is_some() && engine.device == Device::Gpu => {
+                "Cohere Transcribe 2 (2B) has DirectML enabled; unsupported operations use the CPU."
+            }
             Some(engine) if engine.worker.is_some() => "Cohere Transcribe 2 (2B) is using the NPU.",
+            _ if config.model == Model::Nano => {
+                "Cohere Transcribe 2 Nano is configured to use the CPU."
+            }
+            _ if cfg!(target_arch = "x86_64") => {
+                "Cohere Transcribe 2 (2B) is configured to try DirectML with CPU fallback."
+            }
             _ => "Cohere Transcribe 2 (2B) is configured with automatic CPU fallback.",
         },
         Err(_) => "Cohere Transcribe 2 (2B) is loading or transcribing.",
     };
     (true, detail)
+}
+
+fn python_executable(root: &Path) -> Option<PathBuf> {
+    [
+        root.join("python/python.exe"),
+        root.join("python/Scripts/python.exe"),
+    ]
+    .into_iter()
+    .find(|path| path.is_file())
 }
 
 impl Engine {
@@ -103,13 +138,14 @@ impl Engine {
         let model = root.join("model");
         let logs = root.join("app-logs");
         std::fs::create_dir_all(&logs).map_err(|err| err.to_string())?;
-        let stderr = std::fs::File::create(logs.join(if self.device == Device::Npu {
-            "qnn.stderr.log"
-        } else {
-            "cpu.stderr.log"
+        let stderr = std::fs::File::create(logs.join(match self.device {
+            Device::Npu => "qnn.stderr.log",
+            Device::Gpu => "directml.stderr.log",
+            Device::Cpu => "cpu.stderr.log",
         }))
         .map_err(|err| err.to_string())?;
-        let mut command = Command::new(root.join("python/python.exe"));
+        let mut command =
+            Command::new(python_executable(root).ok_or("The Python runtime is missing")?);
         // The worker program is embedded in the app. Pass it over the private
         // pipe so neither a writable script nor a long command line is needed.
         command.args(["-I", "-B", "-u", "-c",
@@ -129,12 +165,22 @@ impl Engine {
                 .arg(encoder)
                 .arg("--qnn-cache")
                 .arg(root.join("qnn-compiled-cache"));
+        } else if self.device == Device::Gpu {
+            let encoder = model.join("encoder/directml.onnx");
+            if !encoder.is_file() {
+                return Err("The DirectML encoder graph is missing".into());
+            }
+            command
+                .args(["--encoder", "directml", "--encoder-graph"])
+                .arg(encoder)
+                .arg("--device-id")
+                .arg(self.config.gpu_device_id.to_string());
         }
         let worker = Worker::spawn(&mut command, Some(WORKER_SCRIPT))?;
-        let expected = if self.device == Device::Npu {
-            "QNNExecutionProvider"
-        } else {
-            "CPUExecutionProvider"
+        let expected = match self.device {
+            Device::Npu => "QNNExecutionProvider",
+            Device::Gpu => "DmlExecutionProvider",
+            Device::Cpu => "CPUExecutionProvider",
         };
         if !worker.ready["encoder_providers"]
             .as_array()
@@ -157,15 +203,15 @@ impl Engine {
                 self.device = device;
                 match self.spawn() {
                     Ok(worker) => {
-                        crate::dlog::log(if self.device == Device::Npu {
-                            "cohere: NPU worker ready"
-                        } else {
-                            "cohere: CPU worker ready"
+                        crate::dlog::log(match self.device {
+                            Device::Npu => "cohere: NPU worker ready",
+                            Device::Gpu => "cohere: DirectML worker ready",
+                            Device::Cpu => "cohere: CPU worker ready",
                         });
                         self.worker = Some(worker);
                         return Ok(());
                     }
-                    Err(reason) if device == Device::Npu => self.select_cpu(&reason),
+                    Err(reason) if device != Device::Cpu => self.select_cpu(&reason),
                     Err(reason) => {
                         crate::dlog::log(&format!("cohere: CPU startup failed ({reason})"));
                         return Err("cohere_start");
@@ -180,7 +226,7 @@ impl Engine {
         let audio = Arc::new(audio);
         self.ensure_started()?;
         match self.request(audio.clone()) {
-            Err(reason @ ("cohere_encoder" | "cohere_worker")) if self.device == Device::Npu => {
+            Err(reason @ ("cohere_encoder" | "cohere_worker")) if self.device != Device::Cpu => {
                 self.select_cpu(reason);
                 self.ensure_started()?;
                 self.request(audio)
@@ -212,9 +258,16 @@ fn with_engine<T>(
         return run(engine);
     }
     crate::geniex::shutdown();
+    let device = if config.model == Model::Nano {
+        Device::Cpu
+    } else if cfg!(target_arch = "aarch64") {
+        Device::Npu
+    } else {
+        Device::Gpu
+    };
     let engine = slot.insert(Engine {
         config,
-        device: Device::Npu,
+        device,
         worker: None,
     });
     run(engine)
@@ -234,6 +287,7 @@ pub(crate) fn shutdown() {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
 pub(crate) fn deactivate() {
     if let Ok(mut engine) = ENGINE.lock() {
         engine.take();
