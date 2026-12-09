@@ -54,7 +54,11 @@ enum Device {
 }
 
 fn fallback_device(device: Device, model: Model) -> Device {
-    if device == Device::Cuda && model == Model::Full { Device::Gpu } else { Device::Cpu }
+    if device == Device::Cuda && model == Model::Full {
+        Device::Gpu
+    } else {
+        Device::Cpu
+    }
 }
 
 #[cfg(test)]
@@ -133,7 +137,9 @@ pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
                 "Cohere Transcribe 2 (2B) has DirectML enabled; unsupported operations use the CPU."
             }
             Some(engine) if engine.worker.is_some() => "Cohere Transcribe 2 (2B) is using the NPU.",
-            _ if config.cuda => "Cohere Transcribe 2 is configured to try NVIDIA CUDA with fallback.",
+            _ if config.cuda => {
+                "Cohere Transcribe 2 is configured to try NVIDIA CUDA with fallback."
+            }
             _ if config.model == Model::Nano => {
                 "Cohere Transcribe 2 Nano is configured to use the CPU."
             }
@@ -174,7 +180,9 @@ impl Engine {
         } else {
             python_executable(root).ok_or("The Python runtime is missing")?
         };
-        if !python.is_file() { return Err("The Python runtime is missing".into()); }
+        if !python.is_file() {
+            return Err("The Python runtime is missing".into());
+        }
         let mut command = Command::new(python);
         // The worker program is embedded in the app. Pass it over the private
         // pipe so neither a writable script nor a long command line is needed.
@@ -225,7 +233,9 @@ impl Engine {
     }
 
     fn select_fallback(&mut self, reason: &str) {
-        crate::dlog::log(&format!("cohere: switching transcription backend ({reason})"));
+        crate::dlog::log(&format!(
+            "cohere: switching transcription backend ({reason})"
+        ));
         self.worker = None;
         self.device = fallback_device(self.device, self.config.model);
     }
@@ -260,7 +270,9 @@ impl Engine {
         loop {
             self.ensure_started()?;
             match self.request(audio.clone()) {
-                Err(reason @ ("cohere_encoder" | "cohere_worker")) if self.device != Device::Cpu => {
+                Err(reason @ ("cohere_encoder" | "cohere_worker"))
+                    if self.device != Device::Cpu =>
+                {
                     self.select_fallback(reason);
                 }
                 result => return result,
