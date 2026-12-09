@@ -7,6 +7,7 @@ on:
       - 'scripts/test-windows-bootstrap.ps1'
       - 'scripts/test-transcription-setup.ps1'
       - 'scripts/test-cohere-setup.py'
+      - 'scripts/test-cohere-cuda.py'
       - 'scripts/cohere-asr-pilot.py'
       - 'scripts/prepare-cohere-directml-encoder.py'
       - 'src-tauri/windows/transcription-setup.ps1'
@@ -60,6 +61,8 @@ jobs:
           }
           python scripts/test-cohere-setup.py
           if ($LASTEXITCODE -ne 0) { throw 'Cohere selection tests failed' }
+          python scripts/test-cohere-cuda.py
+          if ($LASTEXITCODE -ne 0) { throw 'CUDA fallback tests failed' }
       - name: Check, install and start the packaged app
         shell: pwsh
         env:
