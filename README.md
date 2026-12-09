@@ -26,7 +26,7 @@ These **0.7.2** installers are built from this fork. Pick the one for your compu
 irm https://raw.githubusercontent.com/evdev/whatRust/master/install.ps1 | iex
 ```
 
-The wizard offers to install the transcription tools. You can skip that step and set them up later in **Settings → Transcription**. It keeps any tools and models you've already installed. For a silent install, use `/S`. Add `/TRANSCRIBE` if you want the optional tools installed too.
+The Windows wizard offers to install transcription tools. On x64 it downloads and tests Cohere Transcribe 2; on ARM64 it offers GenieX and Qwen3-ASR. Existing configurations are kept. For a silent install use `/S`, and add `/TRANSCRIBE` to include the optional tools. If you skip this step, run the installer again to add them later.
 
 **macOS.** Open the disk image and drag whatRust into Applications. The app is unsigned. If macOS says the downloaded app is damaged, run the following in Terminal for this copy of whatRust, then open it again.
 
@@ -72,11 +72,13 @@ In **Settings → Transcription**, turn on **Transcribe voice notes** to see the
 
 Needs Attention uses available voice transcripts to find items and to check whether later incoming or outgoing messages resolve them. Automatic clearing follows the Needs Attention settings. Transcripts used for these checks are sent to the configured Needs Attention provider.
 
-- **Windows x64:** Open FluidVoice, download a speech model, and enable its local API. Then click **Test connection** in whatRust. whatRust detects the Windows beta on port `47610` and reads its token from FluidVoice's settings, so the older default port setting can stay as it is.
+- **Windows x64:** Select transcription tools during installation. Setup tests DirectML and downloads Cohere Transcribe 2 (2B) when its encoder works on the GPU; otherwise it downloads Cohere Transcribe 2 Nano for the CPU. The full model requires about 2.4 GB of downloads and several GB of free disk space; Nano requires about 0.4 GB of downloads. Model weights and runtime packages are checksum-verified. For the full model, the decoder runs on the CPU and failed GPU inference retries on the CPU.
 - **Windows ARM64:** Use the configured local Cohere Transcribe 2 bundle, or use **GenieX CLI** with **Qwen3-ASR 0.6B Q8** from Transcription settings. The GenieX setup requires a supported Snapdragon NPU and about 1.1 GiB for the model.
 - **Other builds that use FluidVoice:** Run FluidVoice with its local API enabled. The default port is `47733`.
 
 For a local Windows ARM64 build, `%APPDATA%\com.karem.whatrust\cohere-asr.json` selects the prepared full 2B Cohere bundle. Set `bundle_dir` to the absolute directory containing the prepared `python/` runtime and `model/` from the [Cohere benchmark](scripts/cohere-asr-pilot.py). Set `qnn_encoder` to the stabilized encoder's filename within `model/encoder/`. The app tries QNN first and retries the same clip on CPU if the NPU worker or encoder fails. Transcription settings show which device the app is using.
+
+The x64 setup downloads the pinned [Whisperian ONNX exports](https://huggingface.co/whisperian/cohere-transcribe-2.0-onnx) and an isolated Python runtime. DirectML can place unsupported operations on the CPU. Transcription settings show which model and device are configured.
 
 Under **Settings → Transcription → AI provider**, choose Claude Code, Codex, or Antigravity CLI to translate transcripts and summarize transcripts or chats using your CLI sign-in. Sign in through the CLI first. These options require a native install. You can also select OpenRouter API, Gemini API, or Anthropic API and save an API key. You can choose separate models for translation and summaries. When you change the translation language, provider, or model, whatRust refreshes translations already on screen. Once you summarize a transcript, you can turn it into a to-do.
 
