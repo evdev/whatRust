@@ -84,6 +84,15 @@ New-Item -ItemType Directory -Force -Path (Split-Path $existingConfig) | Out-Nul
 Install-Cohere
 Assert ([IO.File]::ReadAllText($existingConfig) -eq '{"existing":true}') 'existing Cohere configuration is preserved'
 $env:APPDATA = $previousAppData
+$script:cudaCalls = 0
+function Has-NvidiaGpu { return $script:hasNvidia }
+function Install-CudaRuntime { $script:cudaCalls++; if ($script:cudaFails) { throw 'CUDA download or inference failed' } }
+$script:hasNvidia = $false; $script:cudaFails = $false
+Assert (-not (Select-CudaRuntime 'test' @{} 'test' 'nano') -and $script:cudaCalls -eq 0) 'no NVIDIA GPU skips CUDA installation'
+$script:hasNvidia = $true; $script:cudaFails = $true
+Assert (-not (Select-CudaRuntime 'test' @{} 'test' 'nano') -and $script:cudaCalls -eq 1) 'CUDA download or verification failure keeps the existing backend'
+$script:cudaFails = $false
+Assert ((Select-CudaRuntime 'test' @{} 'test' 'nano') -and $script:cudaCalls -eq 2) 'verified CUDA is selected'
 $script:downloads = @(); $script:starts = @()
 $script:cohereCalls = 0
 function Install-Cohere { $script:cohereCalls++ }

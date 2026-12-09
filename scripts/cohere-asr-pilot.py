@@ -264,6 +264,18 @@ def make_sessions(args):
             encoder, cache_status = cached_encoder(encoder_path, args, qnn, devices[0], provider_options, qnn_session)
         else:
             encoder = qnn_session(encoder_path)
+    elif args.encoder == "cuda":
+        if "CUDAExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("ONNX Runtime CUDA is unavailable")
+        # ORT may silently fall back to CPU when its CUDA DLLs cannot load.
+        if hasattr(ort, "preload_dlls"):
+            ort.preload_dlls()
+        encoder_options = options()
+        encoder = ort.InferenceSession(str(encoder_path), encoder_options,
+                                       providers=[("CUDAExecutionProvider", {"device_id": args.device_id}), "CPUExecutionProvider"])
+        if "CUDAExecutionProvider" not in encoder.get_providers():
+            raise RuntimeError("Encoder session did not initialize CUDA")
+        encoder.disable_fallback()
     elif args.encoder == "directml":
         if "DmlExecutionProvider" not in ort.get_available_providers():
             raise RuntimeError("ONNX Runtime DirectML is unavailable")
@@ -432,7 +444,7 @@ def main():
     parser.add_argument("--ffmpeg", type=Path)
     parser.add_argument("--encoder-graph", type=Path, help="Use an experimental encoder graph with the same inputs and outputs")
     parser.add_argument("--stdio", action="store_true", help="Run as the smoke test's WAV worker")
-    parser.add_argument("--encoder", choices=("cpu", "qnn", "directml"), default="cpu")
+    parser.add_argument("--encoder", choices=("cpu", "qnn", "directml", "cuda"), default="cpu")
     parser.add_argument("--device-id", type=int, default=0, help="DirectML GPU adapter index")
     parser.add_argument("--frames", type=int, help="Pad to this many 10 ms frames")
     parser.add_argument("--strict-encoder", action="store_true", help="Forbid fallback inside the QNN encoder")
