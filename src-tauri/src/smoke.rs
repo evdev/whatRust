@@ -2,6 +2,16 @@
 use serde_json::{json, Value};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
+#[cfg(target_arch = "aarch64")]
+mod cohere_pilot;
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn cohere_pilot_enabled() -> bool {
+    cohere_pilot::enabled()
+}
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn cohere_pilot_transcribe(audio: Vec<u8>) -> Result<String, &'static str> {
+    cohere_pilot::transcribe(audio)
+}
 fn eval(app: &AppHandle, label: &str, script: &str) -> Result<String, String> {
     let v = app.get_webview(label).ok_or("missing webview")?;
     let (tx, rx) = std::sync::mpsc::channel();
@@ -639,13 +649,37 @@ pub fn start(app: &AppHandle) {
 // startup, NPU inference and transcript persistence together.
 #[cfg(target_arch = "aarch64")]
 fn asr_smoke(app: AppHandle) {
-    let run = || -> Result<(), String> {
+    let cohere = cohere_pilot::enabled();
+    let cohere_runtime = !cohere && crate::cohere_asr::configured(&app);
+    let qnn_requested = cohere && std::env::var_os("WHATRUST_COHERE_QNN_FRAMES").is_some();
+    let mut cohere_startup = Value::Null;
+    let mut cohere_profile = Value::Null;
+    let mut transcription_timings = Value::Null;
+    let mut transcription_checks = Value::Null;
+    let mut run = || -> Result<(), String> {
         let source = std::env::var_os("WHATRUST_ASR_TEST_WAV").ok_or("missing test WAV")?;
         let bytes = std::fs::read(source).map_err(|e| e.to_string())?;
         let encoded = serde_json::to_string(&crate::window::base64_encode(&bytes))
             .map_err(|e| e.to_string())?;
         let missing_kind = std::env::var("WHATRUST_ASR_EXPECT_MISSING").unwrap_or_default();
         let missing = missing_kind == "1" || missing_kind == "cli";
+        let references = if cohere || cohere_runtime {
+            if missing {
+                return Err("Cohere smoke requires both media samples".into());
+            }
+            let read_reference = |name: &str| -> Result<String, String> {
+                let path = std::env::var_os(name).ok_or_else(|| format!("Missing {name}"))?;
+                let text = std::fs::read_to_string(path).map_err(|err| err.to_string())?;
+                if text.trim().is_empty() {
+                    return Err(format!("Empty transcript reference in {name}"));
+                }
+                Ok(text)
+            };
+            json!({"voice":read_reference("WHATRUST_ASR_VOICE_REFERENCE")?,
+                   "video":read_reference("WHATRUST_ASR_VIDEO_REFERENCE")?})
+        } else {
+            Value::Null
+        };
         let expected_error = if missing_kind == "cli" {
             "geniex_missing"
         } else {
@@ -665,7 +699,7 @@ fn asr_smoke(app: AppHandle) {
             if eval(
                 &app,
                 &label,
-                "!!window.__whatrustAudioSmoke && !!window.__TAURI__",
+                "!!document.body && !!window.__whatrustAudioSmoke && !!window.__TAURI__",
             )
             .unwrap_or_default()
                 == "true"
@@ -678,16 +712,45 @@ fn asr_smoke(app: AppHandle) {
         if !ready {
             return Err("remote webview did not become ready".into());
         }
+        if cohere {
+            cohere_startup = cohere_pilot::start()?;
+        } else if !cohere_runtime
+            && !missing
+            && std::env::var("WHATRUST_ASR_WARMUP").as_deref() == Ok("1")
+        {
+            crate::geniex::test_npu()?;
+        }
         let script = r#"(async function() {
           try {
+            const references = $REFERENCES;
+            function words(text) {
+              const digitWords = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'];
+              return (text.normalize('NFKC').toLowerCase().replace(/['’]/g, '').match(/[\p{L}\p{M}\p{N}]+/gu) || [])
+                .map(word => /^\d$/.test(word) ? digitWords[Number(word)] : word).join(' ');
+            }
+            function matches(text, media, hint) {
+              if (!references) return hint.test(text);
+              const expected = words(references[media]);
+              return expected.length > 0 && words(text) === expected;
+            }
             const raw = Uint8Array.from(atob($ENCODED), c => c.charCodeAt(0));
             const id = 'false_123@c.us_SMOKE' + Date.now();
             const videoRaw = Uint8Array.from(atob($VIDEO), c => c.charCodeAt(0));
             const videoId = 'false_123@c.us_VIDEO' + Date.now();
+            // Keep synthetic rows attached so the voice sweep doesn't release
+            // completed transcripts before the test reads the displayed text.
+            function fixtureRow(noteId) {
+              const row = document.createElement('div');
+              row.setAttribute('data-id', noteId);
+              document.body.appendChild(row);
+              return row;
+            }
+            const noteRow = fixtureRow(id);
+            const videoRow = fixtureRow(videoId);
             if (!window.WPP) window.WPP = { isReady:true, chat:{} };
             if (!window.WPP.chat) window.WPP.chat = {};
             let lookups = 0, downloads = 0;
-            window.WPP.chat.getMessageById = async () => { lookups++; return {type:'ptt', t:Date.now()}; };
+            window.WPP.chat.getMessageById = async noteId => { lookups++; return {type:noteId === videoId ? 'video' : 'ptt', t:Date.now()}; };
             window.WPP.chat.downloadMedia = async noteId => { downloads++; return new Blob([noteId === videoId ? videoRaw : raw]); };
             window.WPP.isReady = true;
             window.__whatrustVoicePrefs({enabled:true, video:true, geniex:true, translate:false});
@@ -695,11 +758,13 @@ fn asr_smoke(app: AppHandle) {
               const until = Date.now() + 45000;
               while (Date.now() < until) {
                 const view = window.__whatrustAudioSmoke.view(noteId);
-                if (view && (view.status === 'ready' || view.status === 'error')) return view;
-                await new Promise(resolve => setTimeout(resolve, 200));
+                if (view && (view.status === 'error' || (view.status === 'ready' &&
+                    document.querySelector('[data-wr-voice="' + noteId + '"]')?.textContent?.includes(view.text)))) return view;
+                await new Promise(resolve => setTimeout(resolve, 50));
               }
               throw Error('queue timed out: ' + JSON.stringify({state:window.__whatrustAudioSmoke.state(noteId), view:window.__whatrustAudioSmoke.view(noteId), lookups, downloads}));
             }
+            const noteStart = performance.now();
             window.__whatrustVoiceEnsure(id);
             const view = await waitView(id);
             if (view.status === 'error') {
@@ -708,28 +773,63 @@ fn asr_smoke(app: AppHandle) {
               throw Error(view.notice);
             }
             const stored = await window.__TAURI__.core.invoke('voice_lookup', {id});
-            if (!(view.status === 'ready' && /country/i.test(view.text) && stored.status === 'ready' && stored.text === view.text)) throw Error('voice or persisted transcript incorrect');
+            const noteMs = performance.now() - noteStart;
+            const voicePassed = view.status === 'ready' && matches(view.text, 'voice', /country/i) && noteRow.textContent.includes(view.text) && stored.status === 'ready' && stored.text === view.text;
+            window.__asrSmokeChecks = {voice: voicePassed};
+            window.__asrSmokeTimings = {noteMs};
+            const videoStart = performance.now();
             window.__whatrustVideoTranscribe(videoId);
             const videoView = await waitView(videoId);
             const videoStored = await window.__TAURI__.core.invoke('voice_lookup', {id:videoId});
-            window.__asrSmokeResult = (videoView.status === 'ready' && /whatsapp/i.test(videoView.text) && videoStored.status === 'ready' && videoStored.text === videoView.text) ? 'pass' : 'unexpected video result';
+            const videoPassed = videoView.status === 'ready' && matches(videoView.text, 'video', /whatsapp/i) && videoRow.textContent.includes(videoView.text) && videoStored.status === 'ready' && videoStored.text === videoView.text;
+            window.__asrSmokeChecks.video = videoPassed;
+            window.__asrSmokeTimings.videoMs = performance.now() - videoStart;
+            window.__asrSmokeResult = voicePassed && videoPassed ? 'pass' : 'transcript or persistence check failed';
           } catch (e) { window.__asrSmokeResult = 'error: ' + String(e); }
-        })();"#.replace("$ENCODED", &encoded).replace("$VIDEO", &video_encoded).replace("$ERROR", &serde_json::to_string(expected_error).unwrap()).replace("$MISSING", if missing { "true" } else { "false" });
+        })();"#.replace("$ENCODED", &encoded).replace("$VIDEO", &video_encoded).replace("$ERROR", &serde_json::to_string(expected_error).unwrap()).replace("$MISSING", if missing { "true" } else { "false" }).replace("$REFERENCES", &references.to_string());
         eval(&app, &label, &script)?;
         let deadline = std::time::Instant::now() + Duration::from_secs(180);
-        loop {
+        let state = loop {
             let state = eval(&app, &label, "window.__asrSmokeResult || 'waiting'")?;
             let state: String = serde_json::from_str(&state).unwrap_or(state);
-            if state == "pass" {
-                break;
-            }
             if state != "waiting" {
-                return Err(state);
+                break state;
             }
             if std::time::Instant::now() >= deadline {
                 return Err("transcription timed out".into());
             }
             std::thread::sleep(Duration::from_millis(500));
+        };
+        if !missing {
+            let data = eval(&app, &label, "window.__asrSmokeTimings || null")?;
+            transcription_timings = serde_json::from_str(&data).map_err(|err| err.to_string())?;
+            let checks = eval(&app, &label, "window.__asrSmokeChecks || null")?;
+            transcription_checks = serde_json::from_str(&checks).map_err(|err| err.to_string())?;
+        }
+        if state != "pass" {
+            return Err(state);
+        }
+        if cohere_runtime {
+            crate::sessions::open_panel(&app, Some("main")).map_err(|err| err.to_string())?;
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            loop {
+                let status = eval(&app, "settings", r#"
+                    document.getElementById('fluidvoice_status')?.textContent.includes('using CPU fallback') &&
+                    document.getElementById('geniex_install_row')?.hidden &&
+                    document.getElementById('geniex_model_row')?.hidden
+                "#).unwrap_or_default();
+                if status == "true" {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err("Transcription Settings did not report Cohere CPU fallback".into());
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            return Ok(());
+        }
+        if cohere {
+            return Ok(());
         }
         crate::sessions::open_panel(&app, Some("main")).map_err(|e| e.to_string())?;
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
@@ -804,12 +904,41 @@ fn asr_smoke(app: AppHandle) {
             std::thread::sleep(Duration::from_millis(500));
         }
     };
-    let result = run();
+    let mut result = run();
+    if cohere {
+        match cohere_pilot::stop() {
+            Ok(profile) => {
+                cohere_profile = profile.unwrap_or(Value::Null);
+                if result.is_ok() && qnn_requested && cohere_profile["npu_verified"] != true {
+                    result = Err(
+                        "QNN profiling did not prove NPU execution for every encoder run".into(),
+                    );
+                }
+            }
+            Err(err) if result.is_ok() => result = Err(err),
+            Err(_) => {}
+        }
+    }
     if let Some(path) = std::env::var_os("WHATRUST_SMOKE_REPORT") {
-        let report = match &result {
+        let mut report = match &result {
             Ok(()) => json!({"passed": true}),
             Err(e) => json!({"passed": false, "error": e}),
         };
+        if cohere {
+            report["cohere_startup"] = cohere_startup;
+            if !cohere_profile.is_null() {
+                report["cohere_profile"] = cohere_profile;
+            }
+        }
+        if cohere_runtime {
+            report["cohere_status"] = json!(crate::cohere_asr::status(&app).1);
+        }
+        if !transcription_timings.is_null() {
+            report["transcription_timings"] = transcription_timings;
+        }
+        if !transcription_checks.is_null() {
+            report["transcription_checks"] = transcription_checks;
+        }
         let _ = std::fs::write(path, serde_json::to_string_pretty(&report).unwrap());
     }
     app.exit(if result.is_ok() { 0 } else { 1 });

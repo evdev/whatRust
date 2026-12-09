@@ -509,6 +509,7 @@
     if (text.indexOf("fluidvoice") !== -1) return L("FluidVoice não respondeu. Abra o FluidVoice e ative a API local.", "FluidVoice did not respond. Open FluidVoice and turn on its local API.");
     if (text.indexOf("geniex_missing") !== -1 || text.indexOf("geniex_model_missing") !== -1) return L("Instale o GenieX e o modelo Q8 em Configurações → Transcrição.", "Install GenieX and the Q8 model in Settings → Transcription.");
     if (text.indexOf("geniex_") !== -1) return L("A transcrição local falhou. Verifique o GenieX e a NPU nas configurações.", "Local transcription failed. Check GenieX and NPU availability in Settings.");
+    if (text.indexOf("cohere_") !== -1) return L("Não foi possível transcrever com o Cohere. Verifique Configurações → Transcrição.", "Cohere could not transcribe this audio. Check Settings → Transcription.");
     if (text.indexOf("audio_decode") !== -1) return L("Não foi possível decodificar o áudio deste arquivo.", "Could not decode this audio on this computer.");
     if (text.indexOf("no_audio") !== -1) return L("Este vídeo não tem áudio para transcrever.", "This video has no audio to transcribe.");
     if (text.indexOf("too_large") !== -1) return L("Esta nota é longa demais para transcrever.", "This note is too long to transcribe.");

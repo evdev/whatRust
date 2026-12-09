@@ -73,8 +73,10 @@ In **Settings → Transcription**, turn on **Transcribe voice notes** to see the
 Needs Attention uses available voice transcripts to find items and to check whether later incoming or outgoing messages resolve them. Automatic clearing follows the Needs Attention settings. Transcripts used for these checks are sent to the configured Needs Attention provider.
 
 - **Windows x64:** Open FluidVoice, download a speech model, and enable its local API. Then click **Test connection** in whatRust. whatRust detects the Windows beta on port `47610` and reads its token from FluidVoice's settings, so the older default port setting can stay as it is.
-- **Windows ARM64:** Use **GenieX CLI** and download **Qwen3-ASR 0.6B Q8** from the Transcription settings. This requires a supported Snapdragon NPU and about 1.1 GiB for the model.
+- **Windows ARM64:** Use the configured local Cohere Transcribe 2 bundle, or use **GenieX CLI** with **Qwen3-ASR 0.6B Q8** from Transcription settings. The GenieX setup requires a supported Snapdragon NPU and about 1.1 GiB for the model.
 - **Other builds that use FluidVoice:** Run FluidVoice with its local API enabled. The default port is `47733`.
+
+For a local Windows ARM64 build, `%APPDATA%\com.karem.whatrust\cohere-asr.json` selects the prepared full 2B Cohere bundle. Set `bundle_dir` to the absolute directory containing the prepared `python/` runtime and `model/` from the [Cohere benchmark](scripts/cohere-asr-pilot.py). Set `qnn_encoder` to the stabilized encoder's filename within `model/encoder/`. The app tries QNN first and retries the same clip on CPU if the NPU worker or encoder fails. Transcription settings show which device the app is using.
 
 Under **Settings → Transcription → AI provider**, choose Claude Code, Codex, or Antigravity CLI to translate transcripts and summarize transcripts or chats using your CLI sign-in. Sign in through the CLI first. These options require a native install. You can also select OpenRouter API, Gemini API, or Anthropic API and save an API key. You can choose separate models for translation and summaries. When you change the translation language, provider, or model, whatRust refreshes translations already on screen. Once you summarize a transcript, you can turn it into a to-do.
 

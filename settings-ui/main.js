@@ -278,6 +278,7 @@ async function resetMentionSound() {
 
 let hostPlatform = "";
 let hostGeniex = false;
+let hostCohere = false;
 
 function paintChatSummaryConsent(on) {
   const state = document.getElementById("chat_summary_consent_state");
@@ -315,11 +316,12 @@ async function load() {
   const s = await invoke("get_settings");
   hostPlatform = s.platform;
   hostGeniex = !!s.geniex_transcription;
+  hostCohere = !!s.cohere_transcription;
   setMacRows(s.platform === "macos");
   document.getElementById("fluidvoice_install_row").hidden = s.platform !== "windows" || hostGeniex;
   document.getElementById("fluidvoice_port_row").hidden = hostGeniex;
-  document.getElementById("geniex_install_row").hidden = !hostGeniex;
-  document.getElementById("geniex_model_row").hidden = !hostGeniex;
+  document.getElementById("geniex_install_row").hidden = !hostGeniex || hostCohere;
+  document.getElementById("geniex_model_row").hidden = !hostGeniex || hostCohere;
   // Title bar (Linux): auto hides it on tiling window managers like Hyprland.
   document.getElementById("theme").value = ["light", "dark"].includes(s.theme) ? s.theme : "system";
   document.getElementById("title_bar_row").hidden = s.platform !== "linux";
@@ -375,7 +377,12 @@ async function load() {
   const lang = LANGS.includes(s.language) ? s.language : "en";
   document.getElementById("language").value = lang;
   if (I18n.lang() !== lang) I18n.setLang(lang);
-  if (hostGeniex) {
+  if (hostCohere) {
+    document.getElementById("voice_backend_desc").textContent = "Transcribes voice notes locally with Cohere Transcribe 2 (2B).";
+    document.getElementById("video_backend_desc").textContent = "Transcribes the audio of videos locally with Cohere Transcribe 2 (2B).";
+    document.getElementById("test_fluidvoice").textContent = "Load model";
+    void refreshTranscriptionStatus();
+  } else if (hostGeniex) {
     document.getElementById("voice_backend_desc").textContent = "Shows transcripts under voice notes using Qwen3-ASR Q8 locally on this computer.";
     document.getElementById("video_backend_desc").textContent = "Shows a transcription button on videos using Qwen3-ASR Q8 locally.";
     document.getElementById("test_fluidvoice").textContent = "Test NPU";
@@ -1564,6 +1571,12 @@ async function offerFluidVoiceInstall(missing) {
 async function testFluidVoice() {
   if (hostGeniex) {
     const status = document.getElementById("fluidvoice_status");
+    if (hostCohere) {
+      status.textContent = "Loading Cohere Transcribe 2…";
+      try { await invoke("geniex_test"); await refreshTranscriptionStatus(); }
+      catch (e) { status.textContent = t("Could not load Cohere Transcribe 2 ({0}).", [errorText(e)]); }
+      return;
+    }
     status.textContent = "Testing the NPU. Loading the model may take a minute…";
     try { await invoke("geniex_test"); status.textContent = "GenieX and the Q8 model responded on the NPU."; }
     catch (e) { status.textContent = t("NPU test failed. Confirm GenieX and the Q8 model are installed and this computer has a supported Snapdragon NPU. ({0})", [errorText(e)]); }

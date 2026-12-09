@@ -1,0 +1,362 @@
+//! Local full Cohere Transcribe 2 inference on Windows ARM64.
+use serde::Deserialize;
+use serde_json::Value;
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::windows::{io::OwnedHandle, process::CommandExt};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
+use tauri::{AppHandle, Manager};
+
+type Transcription = Result<String, &'static str>;
+const WORKER_SCRIPT: &[u8] = include_bytes!("../../scripts/cohere-asr-pilot.py");
+
+struct Request {
+    audio: Arc<Vec<u8>>,
+    reply: mpsc::Sender<Transcription>,
+}
+
+pub(crate) struct Worker {
+    requests: mpsc::Sender<Request>,
+    _summary: mpsc::Receiver<io::Result<Option<Value>>>,
+    _job: OwnedHandle,
+    pub(crate) ready: Value,
+}
+
+#[derive(Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    bundle_dir: PathBuf,
+    qnn_encoder: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Device {
+    Npu,
+    Cpu,
+}
+
+struct Engine {
+    config: Config,
+    device: Device,
+    worker: Option<Worker>,
+}
+
+static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
+
+fn config_file(app: &AppHandle) -> Option<PathBuf> {
+    Some(app.path().app_data_dir().ok()?.join("cohere-asr.json"))
+}
+
+pub(crate) fn configured(app: &AppHandle) -> bool {
+    config_file(app).is_some_and(|path| path.is_file())
+}
+
+fn load_config(app: &AppHandle) -> Result<Config, &'static str> {
+    let path = config_file(app).ok_or("cohere_config")?;
+    let config: Config = serde_json::from_slice(&std::fs::read(path).map_err(|_| "cohere_config")?)
+        .map_err(|_| "cohere_config")?;
+    let mut components = Path::new(&config.qnn_encoder).components();
+    if !config.bundle_dir.is_absolute()
+        || !matches!(components.next(), Some(Component::Normal(_)))
+        || components.next().is_some()
+        || !config.qnn_encoder.ends_with(".onnx")
+    {
+        return Err("cohere_config");
+    }
+    Ok(config)
+}
+
+pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
+    let Ok(config) = load_config(app) else {
+        return (
+            false,
+            "The Cohere Transcribe 2 configuration could not be read.",
+        );
+    };
+    if !config.bundle_dir.join("python/python.exe").is_file()
+        || !config.bundle_dir.join("model/config.json").is_file()
+        || !config.bundle_dir.join("model/encoder/model.onnx").is_file()
+    {
+        return (
+            false,
+            "The full Cohere Transcribe 2 model or runtime is missing.",
+        );
+    }
+    let detail = match ENGINE.try_lock() {
+        Ok(engine) => match engine.as_ref().filter(|engine| engine.config == config) {
+            Some(engine) if engine.worker.is_some() && engine.device == Device::Cpu => {
+                "Cohere Transcribe 2 (2B) is using CPU fallback."
+            }
+            Some(engine) if engine.worker.is_some() => "Cohere Transcribe 2 (2B) is using the NPU.",
+            _ => "Cohere Transcribe 2 (2B) is configured with automatic CPU fallback.",
+        },
+        Err(_) => "Cohere Transcribe 2 (2B) is loading or transcribing.",
+    };
+    (true, detail)
+}
+
+impl Engine {
+    fn spawn(&self) -> Result<Worker, String> {
+        let root = &self.config.bundle_dir;
+        let model = root.join("model");
+        let logs = root.join("app-logs");
+        std::fs::create_dir_all(&logs).map_err(|err| err.to_string())?;
+        let stderr = std::fs::File::create(logs.join(if self.device == Device::Npu {
+            "qnn.stderr.log"
+        } else {
+            "cpu.stderr.log"
+        }))
+        .map_err(|err| err.to_string())?;
+        let mut command = Command::new(root.join("python/python.exe"));
+        // The worker program is embedded in the app. Pass it over the private
+        // pipe so neither a writable script nor a long command line is needed.
+        command.args(["-I", "-B", "-u", "-c",
+            "import struct,sys; f=sys.stdin.buffer; n,=struct.unpack('<I',f.read(4)); exec(compile(f.read(n),'cohere-asr','exec'))",
+            "--stdio", "--threads", "8"])
+            .arg("--model").arg(&model)
+            .arg("--profile-dir").arg(logs)
+            .stderr(stderr);
+        if self.device == Device::Npu {
+            let encoder = model.join("encoder").join(&self.config.qnn_encoder);
+            if !encoder.is_file() {
+                return Err("The compiled-model source graph is missing".into());
+            }
+            command
+                .args(["--encoder", "qnn", "--frames", "3008", "--no-qnn-profile"])
+                .arg("--encoder-graph")
+                .arg(encoder)
+                .arg("--qnn-cache")
+                .arg(root.join("qnn-compiled-cache"));
+        }
+        let worker = Worker::spawn(&mut command, Some(WORKER_SCRIPT))?;
+        let expected = if self.device == Device::Npu {
+            "QNNExecutionProvider"
+        } else {
+            "CPUExecutionProvider"
+        };
+        if !worker.ready["encoder_providers"]
+            .as_array()
+            .is_some_and(|providers| providers.iter().any(|provider| provider == expected))
+        {
+            return Err(format!("The Cohere worker did not start {expected}"));
+        }
+        Ok(worker)
+    }
+
+    fn select_cpu(&mut self, reason: &str) {
+        crate::dlog::log(&format!("cohere: switching to CPU fallback ({reason})"));
+        self.worker = None;
+        self.device = Device::Cpu;
+    }
+
+    fn ensure_started(&mut self) -> Result<(), &'static str> {
+        if self.worker.is_none() {
+            for device in [self.device, Device::Cpu] {
+                self.device = device;
+                match self.spawn() {
+                    Ok(worker) => {
+                        crate::dlog::log(if self.device == Device::Npu {
+                            "cohere: NPU worker ready"
+                        } else {
+                            "cohere: CPU worker ready"
+                        });
+                        self.worker = Some(worker);
+                        return Ok(());
+                    }
+                    Err(reason) if device == Device::Npu => self.select_cpu(&reason),
+                    Err(reason) => {
+                        crate::dlog::log(&format!("cohere: CPU startup failed ({reason})"));
+                        return Err("cohere_start");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn transcribe(&mut self, audio: Vec<u8>) -> Transcription {
+        let audio = Arc::new(audio);
+        self.ensure_started()?;
+        match self.request(audio.clone()) {
+            Err(reason @ ("cohere_encoder" | "cohere_worker")) if self.device == Device::Npu => {
+                self.select_cpu(reason);
+                self.ensure_started()?;
+                self.request(audio)
+            }
+            result => result,
+        }
+    }
+
+    fn request(&mut self, audio: Arc<Vec<u8>>) -> Transcription {
+        let result = self
+            .worker
+            .as_ref()
+            .ok_or("cohere_start")?
+            .transcribe(audio);
+        if result == Err("cohere_worker") {
+            self.worker = None;
+        }
+        result
+    }
+}
+
+fn with_engine<T>(
+    app: &AppHandle,
+    run: impl FnOnce(&mut Engine) -> Result<T, &'static str>,
+) -> Result<T, &'static str> {
+    let config = load_config(app)?;
+    let mut slot = ENGINE.lock().map_err(|_| "cohere_worker")?;
+    if let Some(engine) = slot.as_mut().filter(|engine| engine.config == config) {
+        return run(engine);
+    }
+    crate::geniex::shutdown();
+    let engine = slot.insert(Engine {
+        config,
+        device: Device::Npu,
+        worker: None,
+    });
+    run(engine)
+}
+
+pub(crate) fn transcribe(app: &AppHandle, audio: Vec<u8>) -> Transcription {
+    with_engine(app, |engine| engine.transcribe(audio))
+}
+
+pub(crate) fn load(app: &AppHandle) -> Result<(), &'static str> {
+    with_engine(app, Engine::ensure_started)
+}
+
+pub(crate) fn shutdown() {
+    if let Ok(mut engine) = ENGINE.try_lock() {
+        engine.take();
+    }
+}
+
+pub(crate) fn deactivate() {
+    if let Ok(mut engine) = ENGINE.lock() {
+        engine.take();
+    }
+}
+
+impl Worker {
+    pub(crate) fn spawn(
+        command: &mut Command,
+        bootstrap: Option<&'static [u8]>,
+    ) -> Result<Self, String> {
+        command
+            .creation_flags(0x08000000)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped());
+        let mut child = command.spawn().map_err(|err| err.to_string())?;
+        let job = crate::geniex::own_process(&child).map_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            "Could not attach the Cohere worker to a Windows job"
+        })?;
+        let mut input = child.stdin.take().ok_or("Missing Cohere worker stdin")?;
+        let output = child.stdout.take().ok_or("Missing Cohere worker stdout")?;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (requests, pending) = mpsc::channel::<Request>();
+        let (summary_tx, summary) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = BufReader::new(output);
+            let ready = (|| {
+                if let Some(script) = bootstrap {
+                    let size = u32::try_from(script.len()).map_err(io::Error::other)?;
+                    input.write_all(&size.to_le_bytes())?;
+                    input.write_all(script)?;
+                }
+                read_record(&mut output)
+            })();
+            let started = ready.as_ref().is_ok_and(Option::is_some);
+            if ready_tx.send(ready).is_ok() && started {
+                let result = (|| {
+                    for request in pending {
+                        let size = u32::try_from(request.audio.len()).map_err(io::Error::other)?;
+                        input.write_all(&size.to_le_bytes())?;
+                        input.write_all(&request.audio)?;
+                        let response = read_record(&mut output)?.ok_or_else(|| {
+                            io::Error::new(
+                                io::ErrorKind::UnexpectedEof,
+                                "Cohere worker closed stdout",
+                            )
+                        })?;
+                        let reply = if let Some(text) = response.get("text").and_then(Value::as_str)
+                        {
+                            Ok(text.to_owned())
+                        } else if response.get("error").and_then(Value::as_str).is_some() {
+                            Err(match response.get("code").and_then(Value::as_str) {
+                                Some("invalid_audio") => "invalid_audio",
+                                Some("cohere_encoder") => "cohere_encoder",
+                                _ => "cohere_inference",
+                            })
+                        } else {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "Invalid Cohere response",
+                            ));
+                        };
+                        let _ = request.reply.send(reply);
+                    }
+                    Ok(())
+                })();
+                drop(input);
+                // A QNN worker emits a final profile record when it gets EOF.
+                let _ = summary_tx.send(result.and_then(|_| read_record(&mut output)));
+            }
+            let _ = child.wait();
+        });
+        let ready = ready_rx
+            .recv_timeout(Duration::from_secs(180))
+            .map_err(|err| format!("Cohere worker startup failed ({err}). See worker.stderr.log."))?
+            .map_err(|err| err.to_string())?
+            .ok_or("Cohere worker exited during startup. See worker.stderr.log.")?;
+        if ready.get("startup_seconds").is_none() {
+            return Err("Cohere worker did not report startup".into());
+        }
+        Ok(Self {
+            requests,
+            _summary: summary,
+            _job: job,
+            ready,
+        })
+    }
+
+    #[cfg(debug_assertions)]
+    pub(crate) fn finish(self) -> Result<Option<Value>, String> {
+        let Worker {
+            requests,
+            _summary: summary,
+            _job: job,
+            ..
+        } = self;
+        drop(requests);
+        let result = summary.recv_timeout(Duration::from_secs(10));
+        drop(job);
+        result
+            .map_err(|err| format!("Cohere worker did not finish ({err}). See worker.stderr.log."))?
+            .map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn transcribe(&self, audio: Arc<Vec<u8>>) -> Transcription {
+        let (reply, response) = mpsc::channel();
+        self.requests
+            .send(Request { audio, reply })
+            .map_err(|_| "cohere_worker")?;
+        response
+            .recv_timeout(Duration::from_secs(180))
+            .map_err(|_| "cohere_worker")?
+    }
+}
+
+fn read_record(output: &mut impl BufRead) -> io::Result<Option<Value>> {
+    let mut line = String::new();
+    if output.read_line(&mut line)? == 0 {
+        return Ok(None);
+    }
+    serde_json::from_str(&line)
+        .map(Some)
+        .map_err(io::Error::other)
+}

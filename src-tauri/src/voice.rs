@@ -342,6 +342,9 @@ pub fn open_fluidvoice_windows(window: Webview, app: AppHandle) -> Result<(), St
     settings_window(&window, &app)?;
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
+        if crate::cohere_asr::configured(&app) {
+            return Err("cohere_configured".into());
+        }
         crate::opener::open_url(
             &app,
             "https://github.com/qualcomm/GenieX/releases/latest"
@@ -371,6 +374,9 @@ pub async fn geniex_download(window: Webview, app: AppHandle) -> Result<(), Stri
     settings_window(&window, &app)?;
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
+        if crate::cohere_asr::configured(&app) {
+            return Err("cohere_configured".into());
+        }
         return tauri::async_runtime::spawn_blocking(crate::geniex::download_model)
             .await
             .map_err(|_| "geniex_download".to_string())?
@@ -387,6 +393,12 @@ pub async fn geniex_test(window: Webview, app: AppHandle) -> Result<(), String> 
     settings_window(&window, &app)?;
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
+        if crate::cohere_asr::configured(&app) {
+            return tauri::async_runtime::spawn_blocking(move || crate::cohere_asr::load(&app))
+                .await
+                .map_err(|_| "cohere_start".to_string())?
+                .map_err(str::to_string);
+        }
         return tauri::async_runtime::spawn_blocking(crate::geniex::test_npu)
             .await
             .map_err(|_| "geniex_inference".to_string())?
@@ -412,6 +424,14 @@ pub async fn fluidvoice_status(
     #[cfg(all(windows, target_arch = "aarch64"))]
     {
         let _ = port;
+        if crate::cohere_asr::configured(&app) {
+            let (ok, detail) = crate::cohere_asr::status(&app);
+            return Ok(FluidStatus {
+                ok,
+                version: String::new(),
+                detail: detail.into(),
+            });
+        }
         let status = tauri::async_runtime::spawn_blocking(crate::geniex::model_present)
             .await
             .map_err(|_| "geniex_unavailable".to_string())?;
@@ -714,10 +734,20 @@ async fn transcribe_locked(
             let port = settings.fluidvoice_port;
             let filename = audio_filename(&audio).to_string();
             let bytes = audio.len();
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            let backend_app = app.clone();
             let transcribed = tauri::async_runtime::spawn_blocking(move || {
                 #[cfg(all(windows, target_arch = "aarch64"))]
                 {
                     let _ = (port, filename);
+                    #[cfg(debug_assertions)]
+                    if crate::smoke::cohere_pilot_enabled() {
+                        return crate::smoke::cohere_pilot_transcribe(audio);
+                    }
+                    if crate::cohere_asr::configured(&backend_app) {
+                        return crate::cohere_asr::transcribe(&backend_app, audio);
+                    }
+                    crate::cohere_asr::deactivate();
                     crate::geniex::transcribe(&audio)
                 }
                 #[cfg(not(all(windows, target_arch = "aarch64")))]

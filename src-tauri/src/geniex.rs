@@ -45,7 +45,7 @@ fn command() -> Result<Command, &'static str> {
     Ok(cmd)
 }
 
-fn own_process(child: &Child) -> Result<OwnedHandle, &'static str> {
+pub(crate) fn own_process(child: &Child) -> Result<OwnedHandle, &'static str> {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,

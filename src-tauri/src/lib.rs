@@ -16,6 +16,8 @@ mod biometric;
 mod calendar_event;
 mod chat_summary;
 mod clipboard;
+#[cfg(all(windows, target_arch = "aarch64"))]
+mod cohere_asr;
 mod commands;
 mod decorations;
 mod dlog;
@@ -636,6 +638,7 @@ pub fn run() {
         .run(|_app_handle, _event| {
             #[cfg(all(windows, target_arch = "aarch64"))]
             if let tauri::RunEvent::Exit = &_event {
+                cohere_asr::shutdown();
                 geniex::shutdown();
             }
             // Give restyled panels their real geometry back before the exit
