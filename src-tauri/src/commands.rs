@@ -245,9 +245,9 @@ pub fn get_settings(window: tauri::Webview, app: tauri::AppHandle) -> Result<Set
         settings: crate::settings::load(&app),
         platform: std::env::consts::OS,
         geniex_transcription: cfg!(all(windows, target_arch = "aarch64")),
-        #[cfg(all(windows, target_arch = "aarch64"))]
-        cohere_transcription: crate::cohere_asr::configured(&app),
-        #[cfg(not(all(windows, target_arch = "aarch64")))]
+        #[cfg(windows)]
+        cohere_transcription: cfg!(target_arch = "x86_64") || crate::cohere_asr::configured(&app),
+        #[cfg(not(windows))]
         cohere_transcription: false,
         menubar_supported: crate::menubar::supported(),
         tiling_wm: crate::decorations::tiling_wm(),

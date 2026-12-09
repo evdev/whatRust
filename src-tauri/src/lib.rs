@@ -16,13 +16,14 @@ mod biometric;
 mod calendar_event;
 mod chat_summary;
 mod clipboard;
-#[cfg(all(windows, target_arch = "aarch64"))]
+#[cfg(windows)]
 mod cohere_asr;
 mod commands;
 mod decorations;
 mod dlog;
 mod downloads;
-#[cfg(all(windows, target_arch = "aarch64"))]
+#[cfg(windows)]
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
 mod geniex;
 #[cfg(target_os = "linux")]
 mod gpu;
@@ -41,7 +42,7 @@ mod mention;
 mod mention_sound;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod menubar;
-#[cfg_attr(all(windows, target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code))]
 mod mp4audio;
 mod native_icon;
 mod notif_icon;
@@ -65,7 +66,7 @@ mod ui_health;
 mod unread;
 mod update_service;
 mod updater;
-#[cfg_attr(all(windows, target_arch = "aarch64"), allow(dead_code))]
+#[cfg_attr(windows, allow(dead_code))]
 mod voice;
 mod voice_ogg;
 #[cfg(target_os = "macos")]
@@ -636,7 +637,7 @@ pub fn run() {
         .build(context)
         .expect("error while building whatRust")
         .run(|_app_handle, _event| {
-            #[cfg(all(windows, target_arch = "aarch64"))]
+            #[cfg(windows)]
             if let tauri::RunEvent::Exit = &_event {
                 cohere_asr::shutdown();
                 geniex::shutdown();

@@ -11,6 +11,11 @@
 // page switches it live with I18n.setLang().
 (function (root) {
   var PT = {
+    "Transcribes voice notes locally with Cohere Transcribe 2.": "Transcreve mensagens de voz localmente com Cohere Transcribe 2.",
+    "Transcribes the audio of videos locally with Cohere Transcribe 2.": "Transcreve o áudio de vídeos localmente com Cohere Transcribe 2.",
+    "Load model": "Carregar modelo",
+    "Loading Cohere Transcribe 2…": "Carregando Cohere Transcribe 2…",
+    "Could not load Cohere Transcribe 2 ({0}).": "Não foi possível carregar o Cohere Transcribe 2 ({0}).",
     "Storage": "Armazenamento",
     "Cached WhatsApp media": "Mídia em cache do WhatsApp",
     "Review photos, videos, and voice messages. Remove cached copies from this computer while keeping the chat messages.": "Revise fotos, vídeos e mensagens de voz. Remova as cópias em cache deste computador e mantenha as mensagens nas conversas.",

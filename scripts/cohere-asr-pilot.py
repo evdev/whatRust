@@ -264,6 +264,16 @@ def make_sessions(args):
             encoder, cache_status = cached_encoder(encoder_path, args, qnn, devices[0], provider_options, qnn_session)
         else:
             encoder = qnn_session(encoder_path)
+    elif args.encoder == "directml":
+        if "DmlExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("ONNX Runtime DirectML is unavailable")
+        encoder_options = options()
+        encoder_options.enable_mem_pattern = False
+        encoder_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        encoder = ort.InferenceSession(str(encoder_path), encoder_options,
+                                       providers=[("DmlExecutionProvider", {"device_id": args.device_id}), "CPUExecutionProvider"])
+        if "DmlExecutionProvider" not in encoder.get_providers():
+            raise RuntimeError("Encoder session did not initialize DirectML")
     else:
         encoder_options = options()
         encoder_options.enable_cpu_mem_arena = False
@@ -297,6 +307,31 @@ def transcribe_chunk(pcm, config, tables, sessions, tokenizer, args):
 
     decoder_inputs = [(item.name, canonical(item.name)) for item in decoder.get_inputs()]
     decoder_outputs = [canonical(item.name) for item in decoder.get_outputs()]
+    prompt = config["prompts"][args.language]["verbatim"]
+    if any(name == "position_ids" for name, _ in decoder_inputs):
+        values["cross_bias"] = np.where(mask[:, None, None, :], np.float32(0), np.float32(-1e4))
+        for item in decoder.get_inputs():
+            if item.name.startswith("past_key_values."):
+                values[item.name] = np.zeros((1, int(item.shape[1]), 0, int(item.shape[3])), dtype=np.float32)
+        tokens, position, generated = prompt, 0, []
+        for _ in range(config["max_length"] - len(prompt)):
+            values["input_ids"] = np.asarray([tokens], dtype=np.int64)
+            values["position_ids"] = np.arange(position, position + len(tokens), dtype=np.int64)[None, :]
+            result = decoder.run(None, {name: values[key] for name, key in decoder_inputs})
+            outputs = dict(zip(decoder_outputs, result))
+            logits = outputs["logits"][0, -1]
+            if not np.isfinite(logits).all():
+                raise RuntimeError("Decoder returned nonfinite logits")
+            token = int(logits.argmax())
+            if token == config["eos_token_id"]:
+                return tokenizer.decode(generated, skip_special_tokens=True).strip(), encoder_time
+            generated.append(token)
+            position += len(tokens)
+            tokens = [token]
+            values.update(("past_key_values." + key.removeprefix("present."), value)
+                          for key, value in outputs.items() if key.startswith("present."))
+        raise RuntimeError("Cohere reached its token limit before completing a chunk")
+
     for item in decoder.get_inputs():
         if "self_attention_cache" in item.name:
             values[canonical(item.name)] = np.zeros((1, int(item.shape[1]), 0, int(item.shape[3])), dtype=np.float32)
@@ -311,7 +346,6 @@ def transcribe_chunk(pcm, config, tables, sessions, tokenizer, args):
             raise RuntimeError("Decoder returned nonfinite logits")
         return int(logits.argmax())
 
-    prompt = config["prompts"][args.language]["verbatim"]
     for token in prompt:
         next_token = step(token)
     generated = []
@@ -398,7 +432,8 @@ def main():
     parser.add_argument("--ffmpeg", type=Path)
     parser.add_argument("--encoder-graph", type=Path, help="Use an experimental encoder graph with the same inputs and outputs")
     parser.add_argument("--stdio", action="store_true", help="Run as the smoke test's WAV worker")
-    parser.add_argument("--encoder", choices=("cpu", "qnn"), default="cpu")
+    parser.add_argument("--encoder", choices=("cpu", "qnn", "directml"), default="cpu")
+    parser.add_argument("--device-id", type=int, default=0, help="DirectML GPU adapter index")
     parser.add_argument("--frames", type=int, help="Pad to this many 10 ms frames")
     parser.add_argument("--strict-encoder", action="store_true", help="Forbid fallback inside the QNN encoder")
     parser.add_argument("--profile-dir", type=Path, default=Path.cwd())
@@ -409,7 +444,7 @@ def main():
     parser.add_argument("--language", default="auto")
     parser.add_argument("audio", type=Path, nargs="*")
     args = parser.parse_args()
-    if args.threads < 1 or args.repeat < 1 or (args.frames is not None and args.frames < 100):
+    if args.threads < 1 or args.repeat < 1 or args.device_id < 0 or (args.frames is not None and args.frames < 100):
         parser.error("Use positive threads/repeat and at least 100 frames for fixed windows")
     if args.encoder == "qnn" and not args.frames:
         parser.error("QNN requires --frames")
@@ -425,8 +460,8 @@ def main():
     if args.qnn_cache:
         args.qnn_cache = args.qnn_cache.resolve()
     config = json.loads((args.model / "config.json").read_text(encoding="utf-8"))["onnx_bundle"]
-    if config["source"]["repository"] != "CohereLabs/cohere-transcribe-2.0":
-        parser.error("Use the full Cohere Transcribe 2 export")
+    if config["source"]["repository"] not in ("CohereLabs/cohere-transcribe-2.0", "CohereLabs/cohere-transcribe-2.0-nano"):
+        parser.error("Use a supported Cohere Transcribe 2 export")
     if args.language not in config["prompts"]:
         parser.error("Unsupported language")
 
