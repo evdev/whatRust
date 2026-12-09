@@ -1,5 +1,6 @@
 """Download, verify and test the local Windows x64 Cohere transcription model."""
 import argparse
+import ctypes
 import gzip
 import hashlib
 import importlib.util
@@ -18,6 +19,21 @@ MODELS = {
     "nano": ("whisperian/cohere-transcribe-2.0-nano-onnx", "0f160e8363f4febc59b4d8524a12239995f25b5f", "116dbc63cec3d0e1b0400ae0cc97e834b6e8367229179e69c83798c566786a4f"),
 }
 FILES = {"encoder/model.onnx", "encoder/model.onnx.data", "cache_init/model.onnx", "cache_init/model.onnx.data", "decoder/model.onnx", "decoder/model.onnx.data", "frontend.f32", "tokenizer.json"}
+FULL_MODEL_MIN_RAM_KIB = 24 * 1024 * 1024
+
+
+def installed_ram_kib():
+    """Read installed physical RAM, including memory reserved by hardware."""
+    memory = ctypes.c_ulonglong()
+    try:
+        get_memory = ctypes.windll.kernel32.GetPhysicallyInstalledSystemMemory
+        get_memory.argtypes = [ctypes.POINTER(ctypes.c_ulonglong)]
+        get_memory.restype = ctypes.c_int
+        if get_memory(ctypes.byref(memory)):
+            return memory.value
+    except (AttributeError, OSError):
+        pass
+    return None
 
 
 def digest(path):
@@ -151,8 +167,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--helper-dir", type=Path, required=True)
+    parser.add_argument("--model-preference", choices=("nano", "full"), default="nano")
     args = parser.parse_args()
-    device_id = gpu_device(args.root)
+    ram_kib = installed_ram_kib()
+    eligible = ram_kib is not None and ram_kib >= FULL_MODEL_MIN_RAM_KIB
+    if args.model_preference == "full" and not eligible:
+        print("Less than 24 GB of installed RAM, or RAM could not be detected; using Nano.", flush=True)
+    device_id = gpu_device(args.root) if args.model_preference == "full" and eligible else None
     kind = "full" if device_id is not None else "nano"
     print("Selected Cohere " + kind, flush=True)
     get_model(kind, args.root / "model")

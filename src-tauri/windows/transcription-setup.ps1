@@ -1,4 +1,4 @@
-param([ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64', [string]$HelperDir = $PSScriptRoot)
+param([ValidateSet('arm64', 'x64')][string]$Architecture = 'arm64', [string]$HelperDir = $PSScriptRoot, [ValidateSet('nano', 'full')][string]$ModelPreference = 'nano')
 
 $ErrorActionPreference = 'Stop'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
@@ -115,7 +115,7 @@ function Install-Cohere {
   }
   $python = Join-Path $runtime 'python.exe'
   Write-Output 'Checking the Cohere runtime and downloading the model...'
-  & $python -I (Join-Path $HelperDir 'cohere-setup.py') --root $bundle --helper-dir $HelperDir
+  & $python -I (Join-Path $HelperDir 'cohere-setup.py') --root $bundle --helper-dir $HelperDir --model-preference $ModelPreference
   if ($LASTEXITCODE -ne 0) { throw 'Cohere download or inference test failed; see the installation details.' }
   $kind = (Get-Content -LiteralPath (Join-Path $bundle 'model-kind.txt') -Raw).Trim()
   if ($kind -notin @('full', 'nano')) { throw 'Cohere setup returned an invalid model selection.' }

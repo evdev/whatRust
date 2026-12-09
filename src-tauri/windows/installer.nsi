@@ -80,6 +80,8 @@ Var OldMainBinaryName
 Var WantTranscription
 Var TranscriptionCheckbox
 Var TranscriptionPageVisited
+Var WantFullModel
+Var FullModelCheckbox
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -437,6 +439,27 @@ Function TranscriptionPage
   ${EndIf}
   StrCpy $TranscriptionPageVisited 1
   ${NSD_OnClick} $TranscriptionCheckbox TranscriptionCheckboxChanged
+!if "${ARCH}" == "x64"
+  StrCpy $FullModelCheckbox ""
+  ; GetPhysicallyInstalledSystemMemory returns installed KiB, including memory
+  ; reserved by the GPU. Recheck this limit inside the setup helper as well.
+  System::Call 'kernel32::GetPhysicallyInstalledSystemMemory(*l .r1) i .r2'
+  ${If} $2 != 0
+    System::Int64Op $1 < 25165824
+    Pop $3
+    ${If} $3 == 0
+      ${NSD_CreateCheckbox} 0 90u 100% 30u "$(wrTranscriptionFullModel)"
+      Pop $FullModelCheckbox
+      ${If} $WantFullModel = 1
+        ${NSD_Check} $FullModelCheckbox
+      ${EndIf}
+    ${Else}
+      StrCpy $WantFullModel 0
+    ${EndIf}
+  ${Else}
+    StrCpy $WantFullModel 0
+  ${EndIf}
+!endif
   nsDialogs::Show
 FunctionEnd
 Function TranscriptionCheckboxChanged
@@ -445,6 +468,11 @@ Function TranscriptionCheckboxChanged
 FunctionEnd
 Function TranscriptionPageLeave
   ${NSD_GetState} $TranscriptionCheckbox $WantTranscription
+!if "${ARCH}" == "x64"
+  ${If} $FullModelCheckbox != ""
+    ${NSD_GetState} $FullModelCheckbox $WantFullModel
+  ${EndIf}
+!endif
   StrCpy $TranscriptionPageVisited 1
 FunctionEnd
 
@@ -537,8 +565,10 @@ LangString wrFluidVoiceNext ${LANG_PORTUGUESEBR} "Abra o FluidVoice, configure s
   LangString wrTranscriptionDescription ${LANG_ENGLISH} "Installs Qualcomm GenieX CLI and Qwen3-ASR 0.6B Q8. Requires a supported Snapdragon NPU, an internet connection, and about 1.2 GiB of downloads. Existing installations and models are kept. You can also set this up later in Settings."
   LangString wrTranscriptionDescription ${LANG_PORTUGUESEBR} "Instala o Qualcomm GenieX CLI e o Qwen3-ASR 0.6B Q8. Requer uma NPU Snapdragon compatível, internet e cerca de 1,2 GiB de downloads. Instalações e modelos existentes são mantidos. Também pode configurar depois."
 !else
-  LangString wrTranscriptionDescription ${LANG_ENGLISH} "Downloads and configures Cohere Transcribe 2 for local transcription. A supported GPU uses the full model (about 2.4 GB download); otherwise Nano runs on the CPU (about 0.4 GB download). Requires internet and several GB of free space. Existing configurations are kept."
-  LangString wrTranscriptionDescription ${LANG_PORTUGUESEBR} "Baixa e configura o Cohere Transcribe 2 para transcrição local. Uma GPU compatível usa o modelo completo (cerca de 2,4 GB); caso contrário, Nano usa a CPU (cerca de 0,4 GB). Requer internet e vários GB livres. Configurações existentes são mantidas."
+  LangString wrTranscriptionDescription ${LANG_ENGLISH} "Downloads and configures Cohere Transcribe 2 Nano for local transcription on the CPU (about 0.4 GB download). Requires internet and free disk space. Existing configurations are kept."
+  LangString wrTranscriptionDescription ${LANG_PORTUGUESEBR} "Baixa e configura o Cohere Transcribe 2 Nano para transcrição local na CPU (cerca de 0,4 GB). Requer internet e espaço livre. Configurações existentes são mantidas."
+  LangString wrTranscriptionFullModel ${LANG_ENGLISH} "Use the larger 2B model instead (requires a supported GPU; about 2.4 GB download)"
+  LangString wrTranscriptionFullModel ${LANG_PORTUGUESEBR} "Usar o modelo maior 2B (requer GPU compatível; download de cerca de 2,4 GB)"
 !endif
 !insertmacro MUI_RESERVEFILE_LANGDLL
 {{#each language_files}}
@@ -547,6 +577,8 @@ LangString wrFluidVoiceNext ${LANG_PORTUGUESEBR} "Abra o FluidVoice, configure s
 
 Function .onInit
   StrCpy $WantTranscription 0
+  StrCpy $WantFullModel 0
+  StrCpy $FullModelCheckbox ""
   ${GetOptions} $CMDLINE "/TRANSCRIBE" $R0
   ${IfNot} ${Errors}
     StrCpy $WantTranscription 1
@@ -870,7 +902,11 @@ Section Install
       File "/oname=$PLUGINSDIR\cohere-asr-pilot.py" "${COHERE_WORKER_SOURCE}"
       File "/oname=$PLUGINSDIR\prepare-cohere-directml-encoder.py" "${COHERE_PREPARE_SOURCE}"
     !endif
-    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\whatrust-transcription-setup.ps1" -Architecture "${ARCH}" -HelperDir "$PLUGINSDIR"'
+    StrCpy $1 "nano"
+    ${If} $WantFullModel = 1
+      StrCpy $1 "full"
+    ${EndIf}
+    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\whatrust-transcription-setup.ps1" -Architecture "${ARCH}" -HelperDir "$PLUGINSDIR" -ModelPreference "$1"'
     Pop $0
     ${If} $0 != 0
       ${If} $0 == 2
