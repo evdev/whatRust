@@ -318,8 +318,8 @@ async function load() {
   hostGeniex = !!s.geniex_transcription;
   hostCohere = !!s.cohere_transcription;
   setMacRows(s.platform === "macos");
-  document.getElementById("fluidvoice_install_row").hidden = s.platform !== "windows" || hostGeniex;
-  document.getElementById("fluidvoice_port_row").hidden = hostGeniex;
+  document.getElementById("fluidvoice_install_row").hidden = s.platform !== "windows" || hostGeniex || hostCohere;
+  document.getElementById("fluidvoice_port_row").hidden = hostGeniex || hostCohere;
   document.getElementById("geniex_install_row").hidden = !hostGeniex || hostCohere;
   document.getElementById("geniex_model_row").hidden = !hostGeniex || hostCohere;
   // Title bar (Linux): auto hides it on tiling window managers like Hyprland.
@@ -378,8 +378,8 @@ async function load() {
   document.getElementById("language").value = lang;
   if (I18n.lang() !== lang) I18n.setLang(lang);
   if (hostCohere) {
-    document.getElementById("voice_backend_desc").textContent = "Transcribes voice notes locally with Cohere Transcribe 2 (2B).";
-    document.getElementById("video_backend_desc").textContent = "Transcribes the audio of videos locally with Cohere Transcribe 2 (2B).";
+    document.getElementById("voice_backend_desc").textContent = "Transcribes voice notes locally with Cohere Transcribe 2.";
+    document.getElementById("video_backend_desc").textContent = "Transcribes the audio of videos locally with Cohere Transcribe 2.";
     document.getElementById("test_fluidvoice").textContent = "Load model";
     void refreshTranscriptionStatus();
   } else if (hostGeniex) {
@@ -1153,12 +1153,12 @@ window.addEventListener("DOMContentLoaded", () => {
     finally { button.disabled = false; }
   });
   document.getElementById("voice_transcribe").addEventListener("change", () => {
-    if (hostPlatform === "windows" && !hostGeniex && document.getElementById("voice_transcribe").checked) {
+    if (hostPlatform === "windows" && !hostGeniex && !hostCohere && document.getElementById("voice_transcribe").checked) {
       offerFluidVoiceIfMissing();
     }
   });
   document.getElementById("video_transcribe").addEventListener("change", () => {
-    if (hostPlatform === "windows" && !hostGeniex && document.getElementById("video_transcribe").checked) {
+    if (hostPlatform === "windows" && !hostGeniex && !hostCohere && document.getElementById("video_transcribe").checked) {
       offerFluidVoiceIfMissing();
     }
   });
@@ -1569,7 +1569,7 @@ async function offerFluidVoiceInstall(missing) {
 }
 
 async function testFluidVoice() {
-  if (hostGeniex) {
+  if (hostGeniex || hostCohere) {
     const status = document.getElementById("fluidvoice_status");
     if (hostCohere) {
       status.textContent = "Loading Cohere Transcribe 2…";
