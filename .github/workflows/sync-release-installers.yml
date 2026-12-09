@@ -38,7 +38,11 @@ jobs:
           latest=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
           if [ "$latest" != "$RELEASE_TAG" ]; then echo "Not the latest release; leaving downloads unchanged"; exit 0; fi
           mkdir release-assets
-          gh release download "$RELEASE_TAG" --dir release-assets --pattern SHA256SUMS --pattern '*_arm64-setup.exe' --pattern '*_x64-setup.exe' --pattern '*_aarch64.dmg' --pattern '*_aarch64.app.tar.gz'
+          if [ "$RELEASE_TAG" = v0.7.4 ]; then
+            gh release download "$RELEASE_TAG" --dir release-assets --pattern SHA256SUMS --pattern '*_arm64-setup.exe' --pattern '*_x64-setup.exe'
+          else
+            gh release download "$RELEASE_TAG" --dir release-assets --pattern SHA256SUMS --pattern '*_arm64-setup.exe' --pattern '*_x64-setup.exe' --pattern '*_aarch64.dmg' --pattern '*_aarch64.app.tar.gz'
+          fi
           node scripts/sync-github-release.mjs release-assets "$RELEASE_TAG"
           pwsh -File scripts/test-windows-bootstrap.ps1
       - name: Commit matching release assets

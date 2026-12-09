@@ -25,12 +25,12 @@ function findFiles(dir, wanted) {
   return matches;
 }
 
-export function publishBuiltInstallers(rootDir, sourceDir) {
+export function publishBuiltInstallers(rootDir, sourceDir, { windowsOnly = false } = {}) {
   const cargo = readFileSync(join(rootDir, 'src-tauri/Cargo.toml'), 'utf8');
   const version = /^version\s*=\s*"([^"\r\n]+)"/m.exec(cargo)?.[1];
   if (!version || !/^\d+\.\d+\.\d+$/.test(version)) throw new Error('Invalid package version');
   const { windows, macos } = installerNames(version);
-  const names = [...windows, ...macos];
+  const names = [...windows, ...(windowsOnly ? [] : macos)];
   const hashes = new Map();
   const files = new Map();
   for (const name of names) {
@@ -65,12 +65,12 @@ export function publishBuiltInstallers(rootDir, sourceDir) {
   writeFileSync(script, bootstrap);
   const readme = join(rootDir, 'README.md');
   let docs = readFileSync(readme, 'utf8');
-  docs = docs.replace(/whatRust_\d+\.\d+\.\d+_(x64-setup\.exe|arm64-setup\.exe|aarch64\.dmg)/g, (_, suffix) => `whatRust_${version}_${suffix}`);
+  docs = docs.replace(/whatRust_\d+\.\d+\.\d+_(x64-setup\.exe|arm64-setup\.exe|aarch64\.dmg)/g, (match, suffix) => windowsOnly && suffix === 'aarch64.dmg' ? match : `whatRust_${version}_${suffix}`);
   docs = docs.replace(/(These \*\*)\d+\.\d+\.\d+(\*\* installers)/, `$1${version}$2`);
   writeFileSync(readme, docs);
   const installerReadme = join(installers, 'README.md');
   let installerDocs = readFileSync(installerReadme, 'utf8');
-  installerDocs = installerDocs.replace(/whatRust_\d+\.\d+\.\d+_aarch64\.dmg/g, `whatRust_${version}_aarch64.dmg`);
+  if (!windowsOnly) installerDocs = installerDocs.replace(/whatRust_\d+\.\d+\.\d+_aarch64\.dmg/g, `whatRust_${version}_aarch64.dmg`);
   installerDocs = installerDocs.replace(/(install version )\d+\.\d+\.\d+( of this fork)/, `$1${version}$2`);
   writeFileSync(installerReadme, installerDocs);
 }

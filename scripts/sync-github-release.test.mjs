@@ -33,3 +33,13 @@ test('rejects a mismatched version or modified asset without updating downloads'
   assert.throws(() => syncRelease(root, source, 'v0.7.2'), /Checksum mismatch/);
   assert.match(readFileSync(join(root, 'install.ps1'), 'utf8'), /0\.7\.1/);
 });
+test('v0.7.4 synchronizes verified Windows installers without macOS files', () => {
+  const {root, source} = fixture();
+  writeFileSync(join(root, 'src-tauri/Cargo.toml'), 'version = "0.7.4"\n');
+  const names = installerNames('0.7.4').windows;
+  const sums = names.map(name => { const body = Buffer.from(name); writeFileSync(join(source, name), body); return `${createHash('sha256').update(body).digest('hex')}  ${name}`; });
+  writeFileSync(join(source, 'SHA256SUMS'), sums.join('\n'));
+  syncRelease(root, source, 'v0.7.4');
+  for (const name of names) assert.equal(readFileSync(join(root, 'installers', name), 'utf8'), name);
+  assert.equal(readFileSync(join(root, 'installers/SHA256SUMS'), 'utf8').trim().split('\n').length, 2);
+});
