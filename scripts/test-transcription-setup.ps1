@@ -76,16 +76,17 @@ $rejected = $false
 try { Install-Transcription arm64 } catch { $rejected = $_.Exception.Message -like '*registered*' }
 Assert ($rejected -and $script:starts.Count -eq 1) 'a registered GenieX installation is not overwritten when its executable cannot be found'
 
-$script:registered = $false; $script:fluidExists = $false
+$previousAppData = $env:APPDATA
+$env:APPDATA = Join-Path $env:TEMP ('whatrust-existing-cohere-' + [guid]::NewGuid().ToString('N'))
+$existingConfig = Join-Path $env:APPDATA 'com.karem.whatrust\cohere-asr.json'
+New-Item -ItemType Directory -Force -Path (Split-Path $existingConfig) | Out-Null
+[IO.File]::WriteAllText($existingConfig, '{"existing":true}')
+Install-Cohere
+Assert ([IO.File]::ReadAllText($existingConfig) -eq '{"existing":true}') 'existing Cohere configuration is preserved'
+$env:APPDATA = $previousAppData
 $script:downloads = @(); $script:starts = @()
+$script:cohereCalls = 0
+function Install-Cohere { $script:cohereCalls++ }
 Install-Transcription x64
-Assert ($script:downloads.Count -eq 1 -and $script:downloads[0].Url -match 'altic-dev/FluidVoice/.+windows-v0\.0\.13' -and $script:downloads[0].Hash -eq 'c6c9253c689bf6e6376ad133e1a09251ce146a1060b601ded46d2837efad391f') 'fresh x64 setup downloads the pinned FluidVoice installer'
-Assert ($script:starts.Count -eq 1 -and $script:starts[0].Args -contains '/S') 'fresh x64 setup launches the FluidVoice installer'
-Install-Transcription x64
-Assert ($script:starts.Count -eq 1) 'existing FluidVoice is not reinstalled'
-
-$script:genieExists = $false; $script:fluidExists = $false; $script:exitCode = 23
-$rejected = $false
-try { Install-Transcription x64 } catch { $rejected = $_.Exception.Message -like '*code 23*' }
-Assert $rejected 'an installer failure is reported'
+Assert ($script:cohereCalls -eq 1 -and $script:downloads.Count -eq 0 -and $script:starts.Count -eq 0) 'x64 invokes Cohere setup rather than installing FluidVoice'
 Write-Output 'Transcription setup tests passed.'
