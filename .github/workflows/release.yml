@@ -76,8 +76,12 @@ jobs:
           - platform: windows-latest
             target: aarch64-pc-windows-msvc
             args: --target aarch64-pc-windows-msvc --bundles nsis
-          # v0.7.4 omits macOS while hosted macOS runners are unavailable.
-          # Restore both macOS targets for the next complete release.
+          - platform: macos-15-intel
+            target: aarch64-apple-darwin
+            args: --target aarch64-apple-darwin --bundles dmg
+          - platform: macos-15-intel
+            target: x86_64-apple-darwin
+            args: --target x86_64-apple-darwin --bundles dmg
     name: build (${{ matrix.platform }}${{ matrix.target && format(', {0}', matrix.target) || '' }})
     runs-on: ${{ matrix.platform }}
     steps:
@@ -147,16 +151,28 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          if [ -n "$TARGET" ]; then bundle_dir="src-tauri/target/$TARGET/release/bundle/macos"; else bundle_dir="src-tauri/target/release/bundle/macos"; fi
+          if [ -n "$TARGET" ]; then bundle_dir="src-tauri/target/$TARGET/release/bundle"; else bundle_dir="src-tauri/target/release/bundle"; fi
           case "${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}" in
-            aarch64-*) arch=aarch64 ;;
-            x86_64-*) arch=x64 ;;
+            aarch64-*) arch=aarch64; machine=arm64 ;;
+            x86_64-*) arch=x64; machine=x86_64 ;;
             *) echo "::error::unsupported macOS target"; exit 1 ;;
           esac
-          app="$bundle_dir/whatRust.app"
-          test -d "$app/Contents/MacOS"
+          shopt -s nullglob
+          images=("$bundle_dir"/dmg/*_"$arch".dmg)
+          [ "${#images[@]}" -eq 1 ] || { echo "::error::expected one $arch disk image"; exit 1; }
+          mount="$RUNNER_TEMP/whatrust-dmg-$arch"
+          mkdir -p "$mount"
+          hdiutil attach "${images[0]}" -mountpoint "$mount" -nobrowse -readonly
+          trap 'hdiutil detach "$mount"' EXIT
+          app="$mount/whatRust.app"
+          executable="$app/Contents/MacOS/whatrust"
+          test -x "$executable"
+          lipo -archs "$executable" | grep -qw "$machine"
+          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+          [ "$version" = "${RELEASE_TAG#v}" ] || { echo "::error::disk image version does not match release"; exit 1; }
           archive="$RUNNER_TEMP/whatRust_${RELEASE_TAG#v}_${arch}.app.tar.gz"
-          tar -czf "$archive" -C "$bundle_dir" whatRust.app
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$mount" whatRust.app
+          test -s "$archive"
           gh release upload "$RELEASE_TAG" "$archive" --clobber
 
       # Build-only runs (no tag) publish nothing, so keep the Windows installers
@@ -272,8 +288,8 @@ jobs:
           done < assets.txt
           # A release must carry the bundles the updater looks for; fail rather than
           # publish one it cannot use.
-          [ "$RELEASE_TAG" = v0.7.4 ] || { echo '::error::restore macOS builds and asset checks for subsequent releases'; exit 1; }
           for pattern in '*_x64-setup.exe' '*_x64_en-US.msi' '*_arm64-setup.exe' \
+                         '*_aarch64.dmg' '*_x64.dmg' '*_aarch64.app.tar.gz' '*_x64.app.tar.gz' \
                          '*_amd64.deb' '*_amd64.AppImage' '*_arm64.deb' '*_aarch64.AppImage' \
                          '*.x86_64.rpm' '*.aarch64.rpm' \
                          'whatRust_x86_64.flatpak' 'whatRust_aarch64.flatpak'; do
