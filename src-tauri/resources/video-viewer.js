@@ -88,6 +88,14 @@
         width: var(--wr-video-width) !important;
         height: var(--wr-video-height) !important;
       }
+      /* WhatsApp's empty control backdrop covers the entire video. Keep the
+         controls' contrast at the edges without dimming the picture between. */
+      ${playerSelector} span > div.x47corl:empty {
+        background-color: transparent !important;
+        background-image: linear-gradient(to bottom,
+          rgba(11, 20, 26, .3), transparent 20%,
+          transparent 80%, rgba(11, 20, 26, .3)) !important;
+      }
     `;
     document.head.append(style);
     usePlayer(document.querySelector(playerSelector));
