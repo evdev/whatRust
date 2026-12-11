@@ -422,7 +422,9 @@
       if (Math.abs(r.left - pending.x) > 600 || Math.abs(r.top - pending.y) > 600) continue;
       var matched = pending;
       timer = setTimeout(function () {
-        if (pending !== matched || !menu.isConnected || !menu.getClientRects().length || unavailable()) return;
+        if (pending !== matched) return;
+        if (unavailable()) { close(); return; }
+        if (!menu.isConnected || !menu.getClientRects().length) { findMenu(); return; }
         show(menu, matched.item);
         diagnostic("menu found");
         pending = null;

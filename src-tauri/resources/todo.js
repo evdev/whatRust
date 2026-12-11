@@ -1078,6 +1078,7 @@
   var menuGone = 0;
   var menuFoundLogged = false;
   var menuMissLogged = false;
+  var closingNativeMenu = false;
   var companion;
   var companionKey = "";
   var themeAppObserver = null;
@@ -3502,6 +3503,15 @@
   }
 
   function runMenuAction(action, extract, existing) {
+    var nativeMenu = menuFound && locateMenu();
+    stopMenuWatch();
+    if (nativeMenu && typeof KeyboardEvent === "function") {
+      closingNativeMenu = true;
+      try {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+        document.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true }));
+      } finally { closingNativeMenu = false; }
+    }
     if (action === "add") withExtract(extract, function (next) { addExtract(next, null); });
     else if (action === "remind") withExtract(extract, function (next) { addExtract(next, { remind: true }); });
     else if (action === "waiting" || action === "owe") withExtract(extract, function (next) { addWatch(next, action); });
@@ -3518,7 +3528,6 @@
       if (existing) clearWatch(existing, true);
     } else if (action === "open" && existing) openPanel(existing.id);
     else if (action === "complete" && existing) completeItem(existing.id);
-    stopMenuWatch();
   }
 
   function completeItem(id) {
@@ -3765,9 +3774,9 @@
       showCompanion(menu, pending.extract);
       return;
     }
-    var stamp = pending.at;
+    var request = pending;
     setTimeout(function () {
-      if (!pending || pending.at !== stamp) return;
+      if (pending !== request) return;
       var current = locateMenu();
       if (!current) return;
       showCompanion(current, pending.extract);
@@ -3791,6 +3800,7 @@
 
   function armMenuWatch(extract, x, y, fallback) {
     if (!extract) return;
+    hideCompanion();
     pending = { extract: extract, at: Date.now(), x: x, y: y, fallback: !!fallback };
     menuFound = false;
     menuGone = 0;
@@ -3839,13 +3849,8 @@
           menuTimer = setTimeout(pump, 120);
           return;
         }
-        // The message menu closed on its own. Keep the actions until the user
-        // picks one or clicks away.
-        if (companion && companion.style.display !== "none") menuFound = false;
-        else {
-          stopMenuWatch();
-          return;
-        }
+        stopMenuWatch();
+        return;
       } else menuGone = 0;
       menuTimer = setTimeout(pump, 120);
     })();
@@ -4192,19 +4197,41 @@
     for (var i = 0; i < path.length; i++) {
       var node = path[i];
       if (!node || !node.getAttribute || node.getAttribute("data-wr-todo-menu") !== "1") continue;
+      if (event.button !== 0) return;
+      runMenuNode(node, event);
+      return;
+    }
+  }, true);
+
+  window.addEventListener("click", function (event) {
+    if (event.detail !== 0) return;
+    var path = typeof event.composedPath === "function" ? event.composedPath() : null;
+    if (!path || !path.length) path = event.target ? [event.target] : [];
+    for (var i = 0; i < path.length; i++) {
+      var node = path[i];
+      if (!node || !node.getAttribute || node.getAttribute("data-wr-todo-menu") !== "1") continue;
       runMenuNode(node, event);
       return;
     }
   }, true);
 
   document.addEventListener("pointerdown", function (event) {
-    if (!companion || companion.style.display === "none") return;
-    if (pending && Date.now() - pending.at < 280) return;
-    if (event.target && companion.contains(event.target)) return;
+    if (!pending) return;
+    if (companion && event.target && companion.contains(event.target)) return;
     if (isOurControl(event.target)) return;
     var menu = locateMenu();
-    if (menu && menu.contains && event.target && menu.contains(event.target)) return;
+    if (menu && menu.contains && event.target && menu.contains(event.target)) {
+      stopMenuWatch();
+      return;
+    }
     stopMenuWatch();
+  }, true);
+
+  // Keyboard activation can produce a click without a pointerdown.
+  document.addEventListener("click", function (event) {
+    if (!pending) return;
+    var menu = locateMenu();
+    if (menu && menu.contains && event.target && menu.contains(event.target)) stopMenuWatch();
   }, true);
 
   document.addEventListener("contextmenu", function (event) {
@@ -4223,6 +4250,8 @@
   }, true);
 
   document.addEventListener("keydown", function (event) {
+    if (closingNativeMenu) return;
+    if (event.key === "Escape" && pending) { stopMenuWatch(); return; }
     if (event.key === "Escape" && open) {
       var path = typeof event.composedPath === "function" ? event.composedPath() : [];
       if (path.some(function (node) { return node.tagName === "DIALOG" && node.open; })) return;
@@ -4311,10 +4340,9 @@
   function arm() {
     if (!document.documentElement) return;
     new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
-    document.addEventListener("scroll", function () {
-      if (!menuFound && pending && pending.fallback && Date.now() - pending.at > 700 && companion && companion.style.display !== "none") {
-        stopMenuWatch();
-      }
+    document.addEventListener("scroll", function (event) {
+      var menu = pending && locateMenu();
+      if (pending && companion && !companion.contains(event.target) && !(menu && menu.contains(event.target))) stopMenuWatch();
       schedule();
     }, true);
     root.addEventListener("resize", schedule);
