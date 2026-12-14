@@ -20,8 +20,11 @@
 
   // What the "Install updates automatically" switch does for this install type.
   function autoInstallNote(m) {
-    if (m.id === "appimage" || m.id === "macos") {
+    if (m.id === "appimage") {
       return t("Downloads, verifies and replaces the app in the background. The new version starts the next time you open whatRust.");
+    }
+    if (m.id === "macos") {
+      return t("Downloads and verifies in the background. Click Restart and install to install the update and restart whatRust.");
     }
     if (m.id === "windows-nsis") {
       return t("Downloads and verifies in the background. The installer runs when you click Restart and install, because it restarts whatRust.");
@@ -56,6 +59,7 @@
           else if (!m.assetAvailable) message = t("This release has no file for your install type.");
           else {
             reinstall = true;
+            if (m.id === "macos" && !m.opensDiskImage) message = t("whatRust will restart after reinstalling.");
             if (m.opensDiskImage) message = t("The disk image is downloaded, checked, and opened. Drag whatRust into Applications to finish.");
           }
         }
@@ -69,6 +73,7 @@
           else if (!m.assetAvailable) message = t("This release has no file for your install type.");
           else {
             install = true;
+            if (m.id === "macos" && !m.opensDiskImage) message = t("whatRust will restart after installing the update.");
             if (m.opensDiskImage) message = t("The disk image is downloaded, checked, and opened. Drag whatRust into Applications to finish.");
           }
         } else if (s.state === "error") {
@@ -91,7 +96,7 @@
         break;
       case "staged":
         title = t("Version {0} is ready to install", [v]);
-        message = t("The installer has been downloaded and verified. whatRust will close and open again when it installs.");
+        message = t("The update has been downloaded and verified. whatRust will close and open again when it installs.");
         apply = true;
         break;
       case "ready":

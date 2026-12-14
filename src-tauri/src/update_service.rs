@@ -5,10 +5,9 @@
 //!
 //! Two switches in Settings control it: "Check for updates automatically" (on
 //! by default) and "Install updates automatically" (on by default, but it only
-//! acts where no password is needed: AppImage and macOS bundles are replaced in
-//! place and take effect on the next start; a Windows installer is downloaded
-//! and verified in the background and runs when the user clicks "Restart and
-//! install", because it restarts the app).
+//! acts where no password is needed: AppImages are replaced in place; macOS
+//! updates and Windows installers are downloaded and verified in the background
+//! and applied when the user clicks "Restart and install").
 //!
 //! The only hosts contacted are api.github.com (the release feed), github.com
 //! (release assets) and raw.githubusercontent.com (installers committed in the
@@ -221,8 +220,8 @@ fn check(app: &AppHandle) -> Option<Release> {
             set(|s| {
                 if !busy_with_install {
                     s.state = if newer { "available" } else { "current" };
+                    s.latest = Some(rel);
                 }
-                s.latest = Some(rel);
             });
         }
         Err(e) => {
@@ -378,9 +377,25 @@ fn version_allowed(
     }
 }
 
+fn wait_for_restart(auto: bool, method: &Method, kind: updater::AssetKind) -> bool {
+    auto && (matches!(method, Method::WindowsNsis)
+        || matches!(
+            (method, kind),
+            (Method::MacApp(_), updater::AssetKind::MacTar)
+        ))
+}
+
 fn run_install(app: &AppHandle, intent: InstallIntent) {
-    let Some(rel) = crate::lock::guard(status()).latest.clone() else {
-        return;
+    let rel = {
+        let s = crate::lock::guard(status());
+        // Periodic checks continue while an update awaits the user.
+        if matches!(intent, InstallIntent::AutomaticUpdate)
+            && matches!(s.state, "staged" | "ready" | "handoff")
+        {
+            return;
+        }
+        let Some(rel) = s.latest.clone() else { return };
+        rel
     };
     if !version_allowed(intent, &rel.version, &updater::current_version())
         || (matches!(intent, InstallIntent::Reinstall) && matches!(method(), Method::WindowsMsi))
@@ -420,9 +435,9 @@ fn run_install(app: &AppHandle, intent: InstallIntent) {
         Ok(s) => s,
         Err(e) => return fail(app, e),
     };
-    // A Windows installer restarts the app, so unattended runs stop after the
-    // verified download and wait for the click.
-    if auto && matches!(m, Method::WindowsNsis) {
+    // Replacing a running macOS bundle can disconnect AppKit services from the
+    // process. Keep the verified archive staged until the user can restart.
+    if wait_for_restart(auto, m, staged.kind) {
         set(|s| {
             s.state = "staged";
             s.staged = Some(staged);
@@ -444,8 +459,20 @@ fn apply_staged(app: &AppHandle, rel: &Release, staged: Staged, auto: bool) {
     let ctx = updater::ApplyCtx::current(downloads_dir(app), updater::Env::current().exe);
     set(|s| s.state = "installing");
     publish(app);
+    let restart_mac = matches!(
+        (method(), staged.kind),
+        (Method::MacApp(_), updater::AssetKind::MacTar)
+    );
     match updater::apply(method(), &staged, &ctx) {
-        Ok(o) => finish(app, rel, o, auto),
+        Ok(o) => {
+            finish(app, rel, o, auto);
+            // If launching fails, `ready` remains visible for a manual restart.
+            if restart_mac {
+                if let Err(e) = restart(app) {
+                    crate::dlog::log(&format!("update: restart failed: {e}"));
+                }
+            }
+        }
         Err(e) => fail(app, e),
     }
 }
@@ -606,6 +633,24 @@ mod tests {
         let p: Persisted = serde_json::from_str("{}").unwrap();
         assert_eq!(p.last_check_ms, 0);
         assert_eq!(p.notified, "");
+    }
+
+    #[test]
+    fn automatic_mac_archive_and_windows_installer_wait_for_restart() {
+        let mac = Method::MacApp("/Applications/whatRust.app".into());
+        assert!(wait_for_restart(true, &mac, updater::AssetKind::MacTar));
+        assert!(!wait_for_restart(false, &mac, updater::AssetKind::MacTar));
+        assert!(!wait_for_restart(true, &mac, updater::AssetKind::MacDmg));
+        assert!(wait_for_restart(
+            true,
+            &Method::WindowsNsis,
+            updater::AssetKind::Nsis
+        ));
+        assert!(!wait_for_restart(
+            true,
+            &Method::AppImage("/app".into()),
+            updater::AssetKind::AppImage
+        ));
     }
 
     #[test]
