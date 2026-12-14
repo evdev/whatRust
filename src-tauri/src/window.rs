@@ -298,6 +298,7 @@ macro_rules! account_webview {
             .initialization_script(include_str!("../resources/gap-recovery.js"))
             .initialization_script(MEDIA_JS)
             .initialization_script(include_str!("../resources/video-viewer.js"))
+            .initialization_script(include_str!("../resources/video-resume.js"))
             .initialization_script(if cfg!(target_os = "macos") {
                 include_str!("../resources/macos-video-playback.js")
             } else {

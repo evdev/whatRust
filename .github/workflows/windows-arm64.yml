@@ -1,14 +1,8 @@
 name: windows-arm64
 
-# Separate from release.yml so an ARM64 failure cannot block a release.
-# After `release` succeeds, this builds the ARM64 NSIS and MSI, uploads them
-# onto that tag, and rewrites SHA256SUMS to include them. The in-app updater
-# refuses an asset missing from SHA256SUMS. The files show up a few minutes
-# after the rest of the release.
+# The release workflow builds both ARM64 installers before publication. This
+# manual workflow is retained for maintenance of an existing release.
 on:
-  workflow_run:
-    workflows: ["release"]
-    types: [completed]
   workflow_dispatch:
     inputs:
       tag:

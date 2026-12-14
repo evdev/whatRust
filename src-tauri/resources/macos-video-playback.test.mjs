@@ -249,3 +249,39 @@ test("diagnostics distinguish a viewer that never opened", () => {
   h.advance(15_000);
   assert.ok(h.logs.some((line) => /waiting viewer=false videos=0 matched=false source=false ready=-1/.test(line)));
 });
+
+test("a restored position waits for Play, then allows the deferred request", () => {
+  const h = setup();
+  h.clickPreview();
+  const video = h.openViewer().video = new h.Video();
+  video.currentTime = 42;
+  video.__wrResumePositionRestored = true;
+  video.__wrResumeAwaitingPlay = true;
+  h.ready(video);
+  h.advance(1000);
+  assert.equal(video.plays, 0);
+  delete video.__wrResumeAwaitingPlay;
+  h.clickViewerPlay();
+  h.advance(50);
+  assert.equal(video.plays, 1);
+});
+
+test("the first player button queues Play but never restarts a Pause", () => {
+  for (const paused of [true, false]) {
+    const h = setup();
+    const video = h.openViewer().video = new h.Video();
+    video.paused = paused;
+    video.readyState = 3;
+    const button = {};
+    const player = { querySelector: selector => selector === "button" ? button : video };
+    const target = {
+      inViewer: true,
+      closest: selector => selector === "button" ? button :
+        selector === '[data-testid="media-video"]' ? player : null,
+    };
+    h.emit("click", { button: 0, target });
+    if (!paused) video.paused = true;
+    h.advance(550);
+    assert.equal(video.plays, paused ? 1 : 0);
+  }
+});

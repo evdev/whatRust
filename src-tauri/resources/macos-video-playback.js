@@ -28,7 +28,8 @@
   function readyToPlay(video) {
     return video?.isConnected && /^(blob:|https:)/i.test(video.currentSrc) &&
       video.readyState >= HTMLMediaElement.HAVE_METADATA && video.paused &&
-      video.currentTime === 0 && !video.ended && !video.error;
+      !video.__wrResumeAwaitingPlay && !video.ended && !video.error &&
+      (video.currentTime === 0 || video.__wrResumePositionRestored);
   }
 
   function check() {
@@ -112,8 +113,12 @@
     if (!event.isTrusted) return;
     const viewer = document.querySelector(viewerSelector);
     const target = event.target;
+    const player = target.closest?.('[data-testid="media-video"]');
+    const button = target.closest?.("button");
     const viewerPlay = viewer && viewer.contains(target) &&
-      (target.closest?.(playSelector) || (target instanceof HTMLVideoElement && target.paused));
+      (target.closest?.(playSelector) || (button && button === player?.querySelector("button") &&
+        player.querySelector("video")?.paused) ||
+        (target instanceof HTMLVideoElement && target.paused));
     cancel();
     if (event.button !== 0 || document.hidden || window.__whatrustLocked) return;
     if (viewerPlay) return start(viewer);
