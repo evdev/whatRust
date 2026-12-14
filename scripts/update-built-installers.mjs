@@ -66,6 +66,10 @@ export function publishBuiltInstallers(rootDir, sourceDir, { windowsOnly = false
   const readme = join(rootDir, 'README.md');
   let docs = readFileSync(readme, 'utf8');
   docs = docs.replace(/whatRust_\d+\.\d+\.\d+_(x64-setup\.exe|arm64-setup\.exe|aarch64\.dmg)/g, (match, suffix) => windowsOnly && suffix === 'aarch64.dmg' ? match : `whatRust_${version}_${suffix}`);
+  if (!windowsOnly) {
+    docs = docs.replace(/^\| Mac with Apple Silicon \| .*?\((https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/releases\/download\/)v\d+\.\d+\.\d+\/whatRust_\d+\.\d+\.\d+_aarch64\.dmg\).*?\|(?=\r?$)/m,
+      (_, prefix) => `| Mac with Apple Silicon | [macOS disk image](${prefix}v${version}/whatRust_${version}_aarch64.dmg) |`);
+  }
   docs = docs.replace(/(These \*\*)\d+\.\d+\.\d+(\*\* installers)/, `$1${version}$2`);
   writeFileSync(readme, docs);
   const installerReadme = join(installers, 'README.md');

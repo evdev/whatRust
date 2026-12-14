@@ -22,7 +22,7 @@ test('a rebuild publishes the macOS update archive with the installers', () => {
     writeFileSync(join(source, name), body);
     return [name, createHash('sha256').update(body).digest('hex')];
   }));
-  writeFileSync(join(root, 'README.md'), 'These **0.7.0** installers: whatRust_0.7.0_x64-setup.exe\n');
+  writeFileSync(join(root, 'README.md'), 'These **0.7.0** installers: whatRust_0.7.0_x64-setup.exe\n| Mac with Apple Silicon | [macOS v0.6.9 disk image](https://github.com/evdev/whatRust/releases/download/v0.6.9/whatRust_0.7.0_aarch64.dmg) (old note) |\n');
   writeFileSync(join(root, 'installers/README.md'), 'whatRust_0.7.0_aarch64.dmg install version 0.7.0 of this fork\n');
   writeFileSync(join(root, 'installers/whatRust_0.6.0_aarch64.app.tar.gz'), 'stale update');
   const old = '0'.repeat(64);
@@ -40,6 +40,8 @@ test('a rebuild publishes the macOS update archive with the installers', () => {
   assert.throws(() => readFileSync(join(root, 'installers/whatRust_0.6.0_aarch64.app.tar.gz')));
   assert.match(readFileSync(join(root, 'installers/README.md'), 'utf8'), /whatRust_0\.7\.1_aarch64\.dmg install version 0\.7\.1/);
   assert.match(readFileSync(join(root, 'README.md'), 'utf8'), /These \*\*0\.7\.1\*\* installers: whatRust_0\.7\.1_x64-setup\.exe/);
+  assert.match(readFileSync(join(root, 'README.md'), 'utf8'), /\| Mac with Apple Silicon \| \[macOS disk image\]\(https:\/\/github\.com\/evdev\/whatRust\/releases\/download\/v0\.7\.1\/whatRust_0\.7\.1_aarch64\.dmg\) \|/);
+  assert.doesNotMatch(readFileSync(join(root, 'README.md'), 'utf8'), /old note/);
   const bootstrap = readFileSync(join(root, 'install.ps1'), 'utf8');
   for (const name of windows) { assert.ok(bootstrap.includes(name)); assert.match(bootstrap, new RegExp(`sha256 = '${hashes.get(name)}'`)); }
   assert.doesNotMatch(bootstrap, new RegExp(old));
