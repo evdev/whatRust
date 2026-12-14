@@ -66,8 +66,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # x86_64 and aarch64 for every OS. Build Windows ARM64 natively so its
-        # MSI and NSIS installers are both present before checksums are written.
+        # Build both Windows and Linux architectures, and Apple Silicon macOS.
+        # Windows ARM64 runs natively so both installer formats are available.
         include:
           - platform: ubuntu-22.04
           - platform: ubuntu-22.04-arm
@@ -75,12 +75,9 @@ jobs:
           - platform: windows-11-arm
             target: aarch64-pc-windows-msvc
             args: --target aarch64-pc-windows-msvc
-          - platform: macos-15-intel
+          - platform: macos-15
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin --bundles dmg
-          - platform: macos-15-intel
-            target: x86_64-apple-darwin
-            args: --target x86_64-apple-darwin --bundles dmg
     name: build (${{ matrix.platform }}${{ matrix.target && format(', {0}', matrix.target) || '' }})
     runs-on: ${{ matrix.platform }}
     steps:
@@ -153,7 +150,6 @@ jobs:
           if [ -n "$TARGET" ]; then bundle_dir="src-tauri/target/$TARGET/release/bundle"; else bundle_dir="src-tauri/target/release/bundle"; fi
           case "${TARGET:-$(rustc -vV | sed -n 's/^host: //p')}" in
             aarch64-*) arch=aarch64; machine=arm64 ;;
-            x86_64-*) arch=x64; machine=x86_64 ;;
             *) echo "::error::unsupported macOS target"; exit 1 ;;
           esac
           shopt -s nullglob
@@ -288,7 +284,7 @@ jobs:
           # A release must carry the bundles the updater looks for; fail rather than
           # publish one it cannot use.
           for pattern in '*_x64-setup.exe' '*_x64_en-US.msi' '*_arm64-setup.exe' '*_arm64_en-US.msi' \
-                         '*_aarch64.dmg' '*_x64.dmg' '*_aarch64.app.tar.gz' '*_x64.app.tar.gz' \
+                         '*_aarch64.dmg' '*_aarch64.app.tar.gz' \
                          '*_amd64.deb' '*_amd64.AppImage' '*_arm64.deb' '*_aarch64.AppImage' \
                          '*.x86_64.rpm' '*.aarch64.rpm' \
                          'whatRust_x86_64.flatpak' 'whatRust_aarch64.flatpak'; do
