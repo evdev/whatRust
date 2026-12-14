@@ -461,6 +461,11 @@ pub fn run() {
             // A reset only runs while no WebViews hold the session stores open.
             // Failure aborts startup before reading accounts or creating a view.
             applock::complete_pending_reset(handle).map_err(std::io::Error::other)?;
+            if let Ok(dir) = handle.path().app_data_dir() {
+                if let Err(err) = transcript_store::recover_interrupted(&dir.join("transcripts")) {
+                    dlog::log(&format!("voice: interrupted claim recovery failed ({err})"));
+                }
+            }
             if smoke_mode {
                 s.language = i18n::EN.into();
                 s.start_minimized = true;

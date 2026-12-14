@@ -128,6 +128,26 @@ fn open_account(dir: &Path, account: &str) -> Result<Connection, String> {
     open_path(&db_path(dir, account)?)
 }
 
+/// The previous single-instance process can no longer finish these requests.
+/// Run before opening account views so no current-process claim can be removed.
+pub fn recover_interrupted(dir: &Path) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err.to_string()),
+    };
+    for entry in entries {
+        let path = entry.map_err(|err| err.to_string())?.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("sqlite") || !path.is_file() {
+            continue;
+        }
+        open_path(&path)?
+            .execute("DELETE FROM note WHERE state = 'running'", [])
+            .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
 fn token_of(id: &str) -> Result<String, String> {
     let token = crate::todo::message_token(id);
     if token.is_empty() {
@@ -930,6 +950,39 @@ mod tests {
             Claim::Owned(_)
         ));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_recovers_interrupted_claims_without_removing_saved_transcripts() {
+        let dir = scratch();
+        let pending = "false_1555@c.us_PENDING";
+        let completed = "false_1555@c.us_COMPLETED";
+        assert!(matches!(
+            claim(&dir, "default", &seed(pending, 1), 10, 180_000).unwrap(),
+            Claim::Owned(10)
+        ));
+        assert!(matches!(
+            claim(&dir, "acct-1", &seed(completed, 1), 11, 180_000).unwrap(),
+            Claim::Owned(11)
+        ));
+        assert!(finish(&dir, "acct-1", completed, "kept", 1, 12, 11).unwrap());
+
+        recover_interrupted(&dir).unwrap();
+
+        assert!(matches!(
+            claim(&dir, "default", &seed(pending, 1), 20, 180_000).unwrap(),
+            Claim::Owned(20)
+        ));
+        assert_eq!(
+            load(&dir, "acct-1", completed).unwrap().unwrap().text,
+            "kept"
+        );
+        // Recovery only runs at startup; fresh claims remain protected.
+        assert!(matches!(
+            claim(&dir, "default", &seed(pending, 1), 21, 180_000).unwrap(),
+            Claim::Busy
+        ));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

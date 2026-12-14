@@ -280,7 +280,7 @@ const live = {
     if (cmd === "voice_lookup") return args.id === savedId ? { id: args.id, status: "ready", text: "saved" } : { status: "missing" };
     if (cmd === "transcribe_voice") return { id: newId, status: "ready", text: "new" };
   } } },
-  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1,
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
   Blob, Uint8Array, TextEncoder, Promise,
 };
 live.window = live;
@@ -300,6 +300,88 @@ live.__whatrustVoicePrefs({ enabled: false });
 listeners["chat.new_message"]({ id: "false_456@c.us_DISABLED", type: "ptt" });
 await new Promise((resolve) => setImmediate(resolve));
 assert(!calls.some(([cmd, noteId]) => cmd === "voice_lookup" && noteId === "false_456@c.us_DISABLED"), "disabled transcription ignores incoming notes");
+
+// Simulate an upgrade relaunch where registration, settings IPC, and the DOM
+// observer each fail once. A retry must recover without a second app restart.
+const timers = new Map();
+let timerId = 0, registrations = 0, preferenceRequests = 0, observations = 0;
+const recoveryListeners = {};
+const recoveryCalls = [];
+const recovery = {
+  location: { origin: "https://web.whatsapp.com" },
+  WPP: { isReady: true, on: (event, fn) => {
+    if (++registrations === 1) throw new Error("webview still starting");
+    recoveryListeners[event] = fn;
+  }, chat: {
+    getMessageById: async () => null,
+    downloadMedia: async () => new Blob(["audio"]),
+  } },
+  document: { documentElement: {}, addEventListener() {}, getElementById() { return null; }, querySelectorAll() { return []; } },
+  MutationObserver: class { observe() { if (++observations === 1) throw new Error("document still starting"); } },
+  __TAURI__: { core: { invoke: async (cmd, args) => {
+    recoveryCalls.push(cmd);
+    if (cmd === "voice_prefs") {
+      if (++preferenceRequests === 1) throw new Error("IPC still starting");
+      return { enabled: true };
+    }
+    if (cmd === "voice_lookup") return { status: "missing" };
+    if (cmd === "transcribe_voice") return { id: args.id, status: "ready", text: "recovered" };
+  } } },
+  setInterval: () => 1, clearInterval: () => {},
+  setTimeout: (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; },
+  clearTimeout: (id) => timers.delete(id),
+  Blob, Uint8Array, TextEncoder, Promise,
+};
+recovery.window = recovery;
+runInNewContext(source, recovery);
+for (let n = 0; n < 8; n++) {
+  await new Promise((resolve) => setImmediate(resolve));
+  const pending = [...timers.entries()].filter(([, t]) => t.ms <= 1000);
+  for (const [id, timer] of pending) { timers.delete(id); timer.fn(); }
+}
+assert(registrations === 2 && !!recoveryListeners["chat.new_message"], "listener registration recovers after a transient startup error");
+assert(preferenceRequests === 2, "a failed preferences request is retried");
+assert(observations === 2, "a failed page observer is retried");
+recoveryListeners["chat.new_message"]({ id: "false_456@c.us_RECOVERED", type: "ptt" });
+for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
+assert(recoveryCalls.includes("transcribe_voice"), "a voice note is transcribed after startup recovers");
+
+// A stalled IPC call must be retried, and a late old response must not
+// overwrite a newer disabled preference.
+const stalledTimers = new Map();
+const stalledListeners = {};
+let stalledId = 0, stalledRequests = 0, resolveOld;
+const stalledCalls = [];
+const stalled = {
+  location: { origin: "https://web.whatsapp.com" },
+  WPP: { isReady: true, on: (event, fn) => { stalledListeners[event] = fn; }, chat: {
+    getMessageById: async () => null, downloadMedia: async () => new Blob(["audio"]),
+  } },
+  __TAURI__: { core: { invoke: (cmd) => {
+    stalledCalls.push(cmd);
+    if (cmd === "voice_prefs") {
+      if (++stalledRequests === 1) return new Promise((resolve) => { resolveOld = resolve; });
+      return Promise.resolve({ enabled: false });
+    }
+    return Promise.resolve();
+  } } },
+  setInterval: () => 1, clearInterval: () => {},
+  setTimeout: (fn, ms) => { const id = ++stalledId; stalledTimers.set(id, { fn, ms }); return id; },
+  clearTimeout: (id) => stalledTimers.delete(id),
+  Blob, Uint8Array, TextEncoder, Promise,
+};
+stalled.window = stalled;
+runInNewContext(source, stalled);
+const timeout = [...stalledTimers.entries()].find(([, timer]) => timer.ms === 5000);
+stalledTimers.delete(timeout[0]);
+timeout[1].fn();
+await new Promise((resolve) => setImmediate(resolve));
+resolveOld({ enabled: true });
+await new Promise((resolve) => setImmediate(resolve));
+stalledListeners["chat.new_message"]({ id: "false_456@c.us_DISABLED", type: "ptt" });
+await new Promise((resolve) => setImmediate(resolve));
+assert(stalledRequests === 2, "a stalled preferences request is retried");
+assert(!stalledCalls.includes("voice_lookup"), "a late response cannot re-enable transcription after settings say it is disabled");
 
 if (failures) {
   console.error(`\n${failures} failed`);

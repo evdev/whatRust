@@ -1175,8 +1175,8 @@
   var incomingArmed = false;
   var pendingIncoming = [];
   function armIncoming() {
-    if (incomingArmed || !root.WPP || typeof root.WPP.on !== "function") return;
-    incomingArmed = true;
+    if (incomingArmed) return true;
+    if (!root.WPP || typeof root.WPP.on !== "function") return false;
     root.WPP.on("chat.new_message", function (msg) {
       var id = liveVoiceId(msg);
       if (!id) return;
@@ -1186,6 +1186,8 @@
       }
       if (prefs.enabled) consider(id, msg);
     });
+    incomingArmed = true;
+    return true;
   }
   function noteMenuGesture(event) {
     var target = event && event.target;
@@ -1207,16 +1209,18 @@
   }
 
   function arm() {
-    if (armed || !root.document || !root.document.documentElement) return;
-    armed = true;
+    if (armed) return true;
+    if (!root.document || !root.document.documentElement) return false;
+    new MutationObserver(schedule).observe(root.document.documentElement, { childList: true, subtree: true });
     if (root.document.addEventListener) {
       root.document.addEventListener("pointerdown", noteMenuGesture, true);
       root.document.addEventListener("contextmenu", noteMenuGesture, true);
     }
-    new MutationObserver(schedule).observe(root.document.documentElement, { childList: true, subtree: true });
     root.document.addEventListener("scroll", schedule, true);
+    armed = true;
     schedule();
     crumb("voice: watching");
+    return true;
   }
 
   // isReady waits on conn.main_init. That event is not replayed, so a page
@@ -1247,8 +1251,11 @@
       var ready = false;
       try { ready = chatApiReady(root.WPP); } catch (e) { ready = false; }
       if (ready) {
-        done();
-        return;
+        try {
+          if (done() !== false) return;
+        } catch (e) {
+          if (waits === 0) crumb("voice: initialization retry");
+        }
       }
       waits += 1;
       if (waits === 25) crumb("voice: waiting for chat api");
@@ -1279,7 +1286,7 @@
     } else clearVideoUi();
     if (!prefs.enabled && !prefs.video) return;
     whenReady(function () {
-      arm();
+      if (!arm()) return false;
       schedule();
       Object.keys(known).forEach(function (id) {
         var view = known[id];
@@ -1291,12 +1298,30 @@
     });
   };
 
-  whenReady(function () {
-    armIncoming();
+  // Preference retrieval and event registration must not prevent each other
+  // from recovering after a slow or incomplete webview startup. Never assume
+  // transcription is enabled when the settings request fails.
+  whenReady(armIncoming);
+  var prefsAttempt = 0;
+  function loadPrefs() {
+    if (prefsReady) return;
+    var attempt = ++prefsAttempt;
+    var timeout = setTimeout(function () {
+      if (prefsReady || attempt !== prefsAttempt) return;
+      crumb("voice: preferences retry");
+      loadPrefs();
+    }, 5000);
     invoke("voice_prefs").then(function (next) {
-      root.__whatrustVoicePrefs(next || { enabled: true, video: false, translate: false, target: "English" });
+      if (prefsReady || attempt !== prefsAttempt) return;
+      clearTimeout(timeout);
+      if (!next || typeof next !== "object") throw new Error("invalid preferences");
+      root.__whatrustVoicePrefs(next);
     }).catch(function () {
-      root.__whatrustVoicePrefs({ enabled: true, video: false, translate: false, target: "English" });
+      if (prefsReady || attempt !== prefsAttempt) return;
+      clearTimeout(timeout);
+      crumb("voice: preferences retry");
+      setTimeout(loadPrefs, 1000);
     });
-  });
+  }
+  loadPrefs();
 })();
