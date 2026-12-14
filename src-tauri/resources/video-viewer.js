@@ -80,6 +80,31 @@
     }
   }
 
+  function onKeydown(event) {
+    if ((event.key !== " " && event.code !== "Space") || event.altKey || event.ctrlKey ||
+        event.metaKey || event.shiftKey || event.isComposing || event.defaultPrevented ||
+        document.hidden || window.__whatrustLocked ||
+        event.target?.isContentEditable ||
+        event.target?.closest?.('input, textarea, select, button, a[href], [role="button"], [role="slider"], [contenteditable]:not([contenteditable="false"])')) return;
+    const player = document.querySelector(playerSelector);
+    const video = player?.querySelector("video");
+    if (!video) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (event.repeat) return;
+
+    // Use WhatsApp's own control when available so its playback manager sees
+    // the user's action. Fall back to the media element if its controls changed.
+    const action = video.paused || video.ended ? "media-play" : "media-pause";
+    const control = player.querySelector(`[data-testid="${action}"], [data-icon="${action}"]`);
+    const button = control?.closest?.('button, [role="button"]') || control;
+    if (button?.click) button.click();
+    else if (video.paused || video.ended) {
+      try { video.play()?.catch?.(() => {}); } catch (_) {}
+    }
+    else video.pause();
+  }
+
   function install() {
     const style = document.createElement("style");
     style.textContent = `
@@ -114,6 +139,7 @@
     document.addEventListener("loadedmetadata", videoDimensionsChanged, true);
     document.addEventListener("resize", videoDimensionsChanged, true);
     document.addEventListener("emptied", videoDimensionsChanged, true);
+    document.addEventListener("keydown", onKeydown, true);
   }
 
   if (document.head) install();

@@ -136,8 +136,9 @@
     }
   }
   document.addEventListener("playing", mediaStarted, true);
-  document.addEventListener("keydown", (event) => {
-    if (event.isTrusted && ["Escape", "ArrowLeft", "ArrowRight", " "].includes(event.key)) cancel();
+  // Observe keys before the viewer's capture handler consumes Space.
+  window.addEventListener("keydown", (event) => {
+    if (event.isTrusted && (["Escape", "ArrowLeft", "ArrowRight", " "].includes(event.key) || event.code === "Space")) cancel();
   }, true);
   document.addEventListener("visibilitychange", () => {
     if (document.hidden) cancel();

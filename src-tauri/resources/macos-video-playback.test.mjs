@@ -11,7 +11,7 @@ function setup(origin = whatsapp) {
   const timers = new Map();
   const listeners = new Map();
   const logs = [];
-  const window = { __TAURI__: { core: { invoke: (_command, { msg }) => { logs.push(msg); return Promise.resolve(); } } } };
+  const window = { addEventListener: (type, handler) => listeners.set(type, handler), __TAURI__: { core: { invoke: (_command, { msg }) => { logs.push(msg); return Promise.resolve(); } } } };
   const document = {
     documentElement: {}, hidden: false,
     querySelector: () => viewer,
@@ -158,6 +158,7 @@ test("closing, switching items, or a new interaction cancels the request", () =>
   for (const leave of [
     (viewer) => { viewer.isConnected = false; },
     (_viewer, h) => h.emit("keydown", { key: "ArrowRight" }),
+    (_viewer, h) => h.emit("keydown", { key: "Unidentified", code: "Space" }),
     (_viewer, h) => h.emit("click", { button: 0, target: { closest: () => null } }),
     (viewer, h) => { viewer.video = new h.Video(); h.mutate(); },
     (viewer, h) => { viewer.video.currentSrc = "blob:" + whatsapp + "/other"; h.mutate(); },

@@ -8,7 +8,7 @@ const marker = "data-wr-video-fit";
 
 function setup() {
   const listeners = new Map();
-  let notify, resize, observed;
+  let notify, resize, observed, currentPlayer;
   class Video {
     videoWidth = 0;
     videoHeight = 0;
@@ -17,11 +17,11 @@ function setup() {
   const document = {
     head: { append() {} },
     createElement: () => ({}),
-    querySelector: () => null,
+    querySelector: () => currentPlayer || null,
     addEventListener: (type, callback) => listeners.set(type, callback),
   };
   runInNewContext(script, {
-    location: { origin: "https://web.whatsapp.com" }, document,
+    location: { origin: "https://web.whatsapp.com" }, document, window: {},
     Node: { ELEMENT_NODE: 1 }, HTMLVideoElement: Video,
     MutationObserver: class {
       constructor(callback) { notify = callback; }
@@ -44,7 +44,7 @@ function setup() {
         assert.match(selector, /media-viewer-modal.*media-video/);
         return this.inViewer;
       },
-      querySelector: (selector) => selector === "video" ? video : null,
+      querySelector: (selector) => selector === "video" ? video : player.control || null,
     };
     const fit = {
       localName: "div",
@@ -60,6 +60,7 @@ function setup() {
     const box = { localName: "div", parentElement: fit, style: { width, height }, setAttribute() {}, removeAttribute() {} };
     player.parentElement = box;
     video.player = player;
+    if (inViewer) currentPlayer = player;
     notify([{ addedNodes: [player] }]);
     const size = () => [properties.get("--wr-video-width"), properties.get("--wr-video-height")];
     return { attributes, box, fit, player, video, size };
@@ -69,12 +70,44 @@ function setup() {
     addPlayer,
     resize: () => { if (observed) resize(); },
     media: (type, video) => listeners.get(type)({ type, target: video }),
+    key: (event) => listeners.get("keydown")(event),
     removePlayer(player) {
       player.isConnected = false;
+      if (currentPlayer === player) currentPlayer = null;
       notify([{ addedNodes: [] }]);
     },
   };
 }
+
+test("Space toggles the viewer video once and leaves typing and modified keys alone", () => {
+  const h = setup();
+  const { player, video } = h.addPlayer();
+  const calls = [];
+  video.paused = false;
+  player.control = { click: () => calls.push("control") };
+  const event = (extra = {}) => ({ key: " ", target: {}, preventDefault() { calls.push("prevent"); }, stopImmediatePropagation() { calls.push("stop"); }, ...extra });
+  h.key(event());
+  h.key(event({ repeat: true }));
+  h.key(event({ target: { isContentEditable: true } }));
+  h.key(event({ target: { closest: (selector) => selector.includes("button") ? {} : null } }));
+  h.key(event({ metaKey: true }));
+  h.key(event({ defaultPrevented: true }));
+  assert.deepEqual(calls, ["prevent", "stop", "control", "prevent", "stop"]);
+
+  player.control = null;
+  video.pause = () => calls.push("pause");
+  video.play = () => { calls.push("play"); return Promise.resolve(); };
+  h.key(event());
+  video.paused = true;
+  h.key(event({ key: "Unidentified", code: "Space" }));
+  assert.deepEqual(calls.slice(-6), ["prevent", "stop", "pause", "prevent", "stop", "play"]);
+  video.play = () => { throw new Error("playback unavailable"); };
+  assert.doesNotThrow(() => h.key(event()));
+  h.removePlayer(player);
+  const before = calls.length;
+  h.key(event());
+  assert.equal(calls.length, before);
+});
 
 test("a small landscape video fills the width even when there is no caption paragraph", () => {
   const { addPlayer } = setup();
