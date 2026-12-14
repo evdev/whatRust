@@ -24,6 +24,9 @@ async function load() {
     currentMessage = card.msg_id;
     const audio = document.getElementById("heard-audio");
     audio.pause();
+    audio.playbackRate = SPEEDS[0];
+    heardSpeedIndex = 0;
+    document.getElementById("heard-speed").textContent = SPEEDS[0].toFixed(1) + "x";
     audio.removeAttribute("src");
     if (heardUrl) URL.revokeObjectURL(heardUrl);
     heardUrl = "";
@@ -179,6 +182,7 @@ const VOICE_WAV_MAX = 8 * 1024 * 1024;
 const VOICE_RATE = 16000;
 const SPEEDS = [1, 1.5, 2];
 let speedIndex = 0;
+let heardSpeedIndex = 0;
 let attached = null;
 let attachmentUrl = "";
 let voiceBlob = null;
@@ -727,6 +731,12 @@ document.getElementById("heard-play").addEventListener("click", async () => {
   play.classList.add("playing");
   play.setAttribute("aria-label", "Pause the voice note");
   paintHeard();
+});
+document.getElementById("heard-speed").addEventListener("click", () => {
+  heardSpeedIndex = (heardSpeedIndex + 1) % SPEEDS.length;
+  const rate = SPEEDS[heardSpeedIndex];
+  document.getElementById("heard-audio").playbackRate = rate;
+  document.getElementById("heard-speed").textContent = rate.toFixed(1) + "x";
 });
 document.getElementById("heard-progress").addEventListener("click", (event) => {
   const audio = document.getElementById("heard-audio");

@@ -343,7 +343,7 @@ textarea {
   font-size: 12px;
   font-variant-numeric: tabular-nums;
 }
-#voice-speed {
+#voice-speed, #heard-speed {
   flex: 0 0 auto;
   min-width: 44px;
   height: 28px;
