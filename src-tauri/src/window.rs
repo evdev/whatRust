@@ -337,6 +337,7 @@ macro_rules! account_webview {
             .initialization_script(include_str!("../resources/calendar-chrono.js"))
             .initialization_script(include_str!("../resources/calendar-actions.js"))
             .initialization_script(include_str!("../resources/message-actions.js"))
+            .initialization_script(include_str!("../resources/quick-reply.js"))
             // To-do list: a button under the account switcher, message capture,
             // and reminders. todo.js reads the account from this webview's label
             // via the todo_* commands.
