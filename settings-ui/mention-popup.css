@@ -28,6 +28,7 @@ body {
   background: linear-gradient(180deg, #ff5a45 0%, #e10600 38%, #8d1020 100%);
 }
 .card {
+  position: relative;
   height: 100%;
   display: flex;
   flex-direction: column;
@@ -90,9 +91,17 @@ header { display: flex; align-items: flex-start; gap: 8px; flex-shrink: 0; }
   min-height: 44px;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+}
+.message-content {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
   gap: 8px;
   overflow: auto;
 }
+#react { flex: 0 0 28px; align-self: flex-end; }
 #history:empty { display: none; }
 .earlier-message { padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--field); white-space: pre-wrap; overflow-wrap: anywhere; }
 .earlier-message strong { display: block; font-size: 12px; color: var(--dim); }
@@ -196,6 +205,7 @@ textarea {
 }
 .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 #error { margin: 0; color: var(--danger); font-size: 12px; overflow-wrap: anywhere; }
+#error[data-success] { color: var(--green); }
 #error:empty { position: absolute; }
 #mark-read {
   margin-inline-start: auto;
@@ -220,7 +230,7 @@ textarea {
   cursor: pointer;
 }
 #mark-read:disabled, #send:disabled { opacity: 0.55; cursor: default; }
-#attach, #voice, #attachment-clear {
+#react, #emoji, #attach, #voice, #attachment-clear {
   display: grid;
   place-items: center;
   width: 28px;
@@ -231,13 +241,31 @@ textarea {
   color: var(--dim);
   cursor: pointer;
 }
-#attach svg, #voice svg { width: 22px; height: 22px; }
+#react svg, #emoji svg, #attach svg, #voice svg { width: 22px; height: 22px; }
 #voice .icon-stop { display: none; }
 #voice.recording { background: #e10600; color: #fff; }
 #voice.recording .icon-mic { display: none; }
 #voice.recording .icon-stop { display: block; }
 #attachment-clear::before { content: "×"; }
-#attach:hover, #voice:hover, #attachment-clear:hover { background: var(--field); color: var(--fg); }
+#react:hover, #emoji:hover, #attach:hover, #voice:hover, #attachment-clear:hover { background: var(--field); color: var(--fg); }
+#emoji-panel {
+  position: absolute;
+  z-index: 2;
+  inset: 12px 10px 50px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: var(--bg);
+  box-shadow: 0 2px 12px rgba(0, 0, 0, 0.3);
+}
+#emoji-panel[hidden] { display: none; }
+#emoji-panel emoji-picker {
+  width: 100%;
+  height: 100%;
+  --emoji-size: 1.25rem;
+  --emoji-padding: 0.25rem;
+  --category-emoji-padding: 0.2rem;
+  --indicator-color: var(--green);
+}
 #voice.recording:hover { background: #c8102e; color: #fff; }
 #voice-status {
   display: flex;

@@ -52,6 +52,7 @@
     protocol: true,
     ciphertext: true,
     revoked: true,
+    reaction: true,
     notification: true,
     e2e_notification: true,
     gp2: true,
@@ -367,6 +368,7 @@
     function start() {
       if (listening) return;
       listening = true;
+      if (typeof hooks.ready === "function") hooks.ready();
       var readyAt = Number(hooks.now()) || 0;
       var activeChat = "";
       wpp.on("chat.active_chat", function (chat) {
@@ -445,8 +447,14 @@
         hooks.emit(hit, msg);
       });
     }
-    if (wpp.isFullReady) start();
-    else wpp.on("conn.main_ready", start);
+    // The account may become ready between WA-JS injection and this listener
+    // attaching. Its ready event is not replayed, but its readiness is latched.
+    wpp.on("conn.main_ready", start);
+    wpp.on("loader.full_ready", start);
+    var mainReady = false;
+    try { mainReady = !!(wpp.conn && typeof wpp.conn.isMainReady === "function" && wpp.conn.isMainReady()); }
+    catch (e) {}
+    if (wpp.isFullReady || mainReady) start();
     return true;
   }
 
@@ -766,9 +774,9 @@
     } catch (e) {}
   };
 
-  root.__whatrustMentionSend = function (chatId, msgId, text, popupLabel, kind) {
-    function finish(ok, error) {
-      invoke("mention_sent", { label: popupLabel, ok: ok, error: error || "" }).catch(function () {});
+  root.__whatrustMentionSend = function (chatId, msgId, text, popupLabel, kind, request) {
+    function finish(ok, error, confirmed) {
+      invoke("mention_sent", { label: popupLabel, request: request, ok: ok, error: error || "", confirmed: confirmed !== false }).catch(function () {});
     }
     var wpp = root.WPP;
     if (!wpp || !wpp.chat) {
@@ -776,12 +784,46 @@
       return;
     }
     var send;
-    if (kind === "file" || kind === "voice") {
+    if (kind === "reaction") {
+      if (typeof wpp.chat.sendReactionToMessage !== "function") {
+        finish(false, "O WhatsApp ainda está abrindo. Tente de novo.");
+        return;
+      }
+      send = Promise.resolve().then(function () {
+        return wpp.chat.sendReactionToMessage(msgId, text);
+      }).then(function (result) {
+        // wa-js resolves even when WhatsApp returns a failure code.
+        var code = result && result.sendMsgResult;
+        if (code && typeof code === "object") {
+          code = code.messageSendResult != null ? code.messageSendResult : code._value;
+        }
+        var codes = wpp.whatsapp && wpp.whatsapp.enums && wpp.whatsapp.enums.SendMsgResult;
+        if (code === "OK" || code === "success" || (codes && codes.OK != null && code === codes.OK)) return true;
+        if (code === "ERROR" || code === "FAIL" || code === "FAILED") throw new Error("reaction_failed");
+        // Some WhatsApp versions return an undocumented value after applying a
+        // reaction. Check the message instead of treating that as a failure.
+        if (typeof wpp.chat.getReactions !== "function") return false;
+        return new Promise(function (resolve) {
+          var timer = setTimeout(function () { resolve(false); }, 1500);
+          Promise.resolve().then(function () { return wpp.chat.getReactions(msgId); }).then(function (state) {
+            var stripVariation = function (value) { return String(value || "").replace(/\uFE0F/g, ""); };
+            var expected = stripVariation(text);
+            var own = state && state.reactionByMe;
+            var groups = state && Array.isArray(state.reactions) ? state.reactions : [];
+            var matched = !!(own && stripVariation(own.reactionText) === expected) || groups.some(function (group) {
+              return group && group.hasReactionByMe && stripVariation(group.aggregateEmoji) === expected;
+            });
+            clearTimeout(timer);
+            resolve(matched);
+          }, function () { clearTimeout(timer); resolve(false); });
+        });
+      });
+    } else if (kind === "file" || kind === "voice") {
       if (typeof wpp.chat.sendFileMessage !== "function") {
         finish(false, "O WhatsApp ainda está abrindo. Tente de novo.");
         return;
       }
-      send = invoke("mention_media", { label: popupLabel }).then(function (media) {
+      send = invoke("mention_media", { label: popupLabel, request: request }).then(function (media) {
         var binary = atob(media.data || "");
         var bytes = new Uint8Array(binary.length);
         for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -838,7 +880,7 @@
         createChat: false,
       }));
     }
-    Promise.resolve(send).then(function () { finish(true, ""); }, function (err) {
+    Promise.resolve(send).then(function (result) { finish(true, "", kind !== "reaction" || result === true); }, function (err) {
       var code = (err && (err.code || err.name)) || "send_failed";
       try { invoke("dlog", { msg: ("mention: send failed " + String(code)).slice(0, 180) }); } catch (e) {}
       finish(false, "Não foi possível enviar.");
@@ -903,6 +945,9 @@
     watching = attach(wpp, {
       now: function () { return Date.now(); },
       selfIds: function () { return selfIdsFrom(wpp); },
+      ready: function () {
+        invoke("dlog", { msg: "mention: listener ready " + String(root.__whatrustMentionAccount || "unknown") }).catch(function () {});
+      },
       settle: function (chatId, at) {
         if (!chatId) return;
         invoke("mention_settled", { chatId: chatId, msgId: "", atMs: at || 0 }).catch(function () {});
@@ -910,6 +955,7 @@
       emit: function (hit, msg) {
         if (!wantsAlert(hit, prefs)) return;
         if (root.__whatrustPrivacy && root.__whatrustPrivacy.masksNotifications()) return;
+        invoke("dlog", { msg: "mention: qualifying event " + String(root.__whatrustMentionAccount || "unknown") }).catch(function () {});
         var view = displayFrom(msg || {}, hit);
         remember(view);
         invoke("mention_event", {
@@ -927,7 +973,9 @@
           replies: !!hit.replies,
           direct: !!hit.direct,
           everyone: !!hit.everyone,
-        }).catch(function () {});
+        }).catch(function () {
+          invoke("dlog", { msg: "mention: event rejected " + String(root.__whatrustMentionAccount || "unknown") }).catch(function () {});
+        });
       },
     });
     // Read-on-the-phone is checked only for alerts parked by the lock.

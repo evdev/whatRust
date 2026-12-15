@@ -57,6 +57,8 @@ Open **Settings → Notifications**, choose an account, and turn on alerts for t
 
 Use **Do not disturb** to pause whatRust notifications during a daily time window, including overnight hours. Turn off **Notification sound** to silence message alerts while keeping calls audible.
 
+Choose the smiley beside the attachment button to add an emoji to your reply, or the smiley at the bottom right of the message to react to it. The picker includes categories, search, and frequently used emoji.
+
 Choose **Mark as read** on a reply popup to mark its WhatsApp chat as read without opening it.
 
 Switching to a WhatsApp chat closes its existing reply popups. New messages can still show popups while that chat is open.

@@ -20,26 +20,32 @@
         <button id="close" type="button" aria-label="Close"></button>
       </header>
       <div class="message">
-        <div id="history" aria-label="Earlier messages"></div>
-        <div id="heard" hidden>
-          <div id="heard-player">
-            <button id="heard-play" type="button" aria-label="Play the voice note">
-              <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
-              <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
-            </button>
-            <span id="heard-progress"><i></i></span>
-            <span id="heard-duration"></span>
-            <button id="heard-speed" type="button" aria-label="Playback speed" title="Playback speed">1.0x</button>
+        <div class="message-content">
+          <div id="history" aria-label="Earlier messages"></div>
+          <div id="heard" hidden>
+            <div id="heard-player">
+              <button id="heard-play" type="button" aria-label="Play the voice note">
+                <svg class="icon-play" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M8 5v14l11-7z"/></svg>
+                <svg class="icon-pause" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M6 5h4v14H6zm8 0h4v14h-4z"/></svg>
+              </button>
+              <span id="heard-progress"><i></i></span>
+              <span id="heard-duration"></span>
+              <button id="heard-speed" type="button" aria-label="Playback speed" title="Playback speed">1.0x</button>
+            </div>
+            <p id="heard-transcript" hidden></p>
+            <audio id="heard-audio" hidden preload="none"></audio>
           </div>
-          <p id="heard-transcript" hidden></p>
-          <audio id="heard-audio" hidden preload="none"></audio>
+          <button id="body" type="button">
+            <img id="incoming" alt="" hidden />
+            <span id="body-text"></span>
+          </button>
         </div>
-        <button id="body" type="button">
-          <img id="incoming" alt="" hidden />
-          <span id="body-text"></span>
+        <button id="react" type="button" aria-label="React to this message" title="React to this message" aria-expanded="false" aria-controls="emoji-panel">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="1.8"/><circle cx="9" cy="10" r="1.15" fill="currentColor"/><circle cx="15" cy="10" r="1.15" fill="currentColor"/><path d="M8 14c.8 1.6 2.2 2.4 4 2.4s3.2-.8 4-2.4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="1.8"/></svg>
         </button>
       </div>
       <form id="reply">
+        <div id="emoji-panel" hidden></div>
         <div id="attachment" hidden>
           <img id="attachment-preview" alt="" hidden />
           <span id="attachment-name"></span>
@@ -66,6 +72,9 @@
           <button id="attach" type="button" aria-label="Attach a file">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M10.5 4.5h3v6h6v3h-6v6h-3v-6h-6v-3h6z"/></svg>
           </button>
+          <button id="emoji" type="button" aria-label="Choose an emoji" title="Choose an emoji" aria-expanded="false" aria-controls="emoji-panel">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20Zm0 18a8 8 0 1 1 0-16 8 8 0 0 1 0 16ZM8.5 10.5a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3Zm7 0a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3ZM12 17a5.5 5.5 0 0 0 5.2-3.8H6.8A5.5 5.5 0 0 0 12 17Z"/></svg>
+          </button>
           <button id="voice" type="button" aria-label="Record a voice note">
             <svg class="icon-mic" viewBox="0 0 24 24" aria-hidden="true">
               <path fill="currentColor" d="M11.999 14.942c2.001 0 3.531-1.53 3.531-3.531V4.35c0-2.001-1.53-3.531-3.531-3.531S8.469 2.35 8.469 4.35v7.061c0 2.001 1.53 3.531 3.53 3.531zm6.238-3.53c0 3.531-2.942 6.238-6.237 6.238-3.296 0-6.238-2.707-6.238-6.238H3.761c0 4.003 3.061 7.296 6.945 7.767v3.531h2.588v-3.531c3.884-.471 6.945-3.764 6.945-7.767h-2.002z"/>
@@ -81,5 +90,6 @@
       <input id="file" type="file" hidden />
     </article>
     <script src="mention-popup.js"></script>
+    <script type="module" src="mention-emoji.js"></script>
   </body>
 </html>

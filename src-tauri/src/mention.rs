@@ -37,12 +37,33 @@ const LISTEN_MAX: usize = 8 * 1024 * 1024;
 #[derive(Default)]
 pub struct Popups {
     inner: Mutex<Inner>,
-    pending: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<(), String>>>>,
+    pending: Mutex<HashMap<String, PendingReply>>,
+    next_reply: AtomicU64,
     audio: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Heard, String>>>>,
     chat_actions: Mutex<HashMap<String, ChatActionWait>>,
     next_chat_action: AtomicU64,
     filters: Mutex<HashMap<String, FilterWait>>,
     media: Mutex<HashMap<String, OutgoingMedia>>,
+}
+
+struct PendingReply {
+    request: String,
+    tx: tokio::sync::oneshot::Sender<Result<bool, String>>,
+}
+
+fn take_pending_reply(
+    pending: &mut HashMap<String, PendingReply>,
+    label: &str,
+    request: &str,
+) -> Option<PendingReply> {
+    if pending
+        .get(label)
+        .is_some_and(|item| item.request == request)
+    {
+        pending.remove(label)
+    } else {
+        None
+    }
 }
 
 struct ChatActionWait {
@@ -196,11 +217,13 @@ fn effective_prefs(
 
 pub fn boot_script(app: &AppHandle, label: &str) -> String {
     let settings = crate::settings::load(app);
-    boot_script_from(&effective_prefs(
+    let prefs = boot_script_from(&effective_prefs(
         &settings,
         &crate::accounts::load(app),
         label,
-    ))
+    ));
+    let account = serde_json::to_string(label).unwrap_or_else(|_| "\"\"".into());
+    format!("window.__whatrustMentionAccount={account};{prefs}")
 }
 
 pub fn boot_script_from(prefs: &MentionAccountPrefs) -> String {
@@ -281,9 +304,17 @@ fn prepare_reply(
         "" | "text" => "text",
         "file" => "file",
         "voice" => "voice",
+        "reaction" => "reaction",
         _ => return Err(tr("Não foi possível enviar.").into_owned()),
     };
-    if kind == "text" {
+    if kind == "text" || kind == "reaction" {
+        if kind == "reaction"
+            && (text.trim() != text
+                || text.chars().count() > 32
+                || text.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err(tr("Não foi possível enviar.").into_owned());
+        }
         return Ok(PreparedReply {
             text: reply_text(text)?,
             kind,
@@ -721,15 +752,35 @@ fn hold_drop_msg(queue: &mut VecDeque<Held>, account: &str, msg: &str) {
     queue.retain(|held| !(held.account_label == account && held.msg_id == msg));
 }
 
-fn send_script(chat_id: &str, msg_id: &str, text: &str, popup: &str, kind: &str) -> String {
+fn send_script(
+    chat_id: &str,
+    msg_id: &str,
+    text: &str,
+    popup: &str,
+    kind: &str,
+    request: &str,
+) -> String {
     let chat = serde_json::to_string(chat_id).unwrap_or_else(|_| "\"\"".into());
     let msg = serde_json::to_string(msg_id).unwrap_or_else(|_| "\"\"".into());
     let body = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
     let label = serde_json::to_string(popup).unwrap_or_else(|_| "\"\"".into());
     let kind = serde_json::to_string(kind).unwrap_or_else(|_| "\"text\"".into());
+    let request = serde_json::to_string(request).unwrap_or_else(|_| "\"\"".into());
     format!(
-        "window.__whatrustMentionSend&&window.__whatrustMentionSend({chat},{msg},{body},{label},{kind})"
+        "window.__whatrustMentionSend&&window.__whatrustMentionSend({chat},{msg},{body},{label},{kind},{request})"
     )
+}
+
+// The message shown when the picker opened can move into history while a new
+// alert arrives. Only allow a reaction to a message belonging to this card.
+fn reaction_target<'a>(
+    current: &str,
+    history: &[Held],
+    requested: Option<&'a str>,
+) -> Option<&'a str> {
+    let requested = requested.filter(|id| !id.is_empty())?;
+    (requested == current || history.iter().any(|item| item.msg_id == requested))
+        .then_some(requested)
 }
 
 fn chat_action_script(chat_id: &str, request: &str, action: ChatAction) -> String {
@@ -816,6 +867,7 @@ pub fn mention_event(
     everyone: bool,
 ) -> Result<(), String> {
     crate::integration::remote(&window)?;
+    crate::dlog::log(&format!("mention: event received {}", window.label()));
     if app
         .state::<crate::notify::Recent>()
         .privacy_masked(window.label())
@@ -854,6 +906,7 @@ pub fn mention_event(
         queued: Instant::now(),
     };
     if release_of(&prefs, &held) == Release::Drop {
+        crate::dlog::log(&format!("mention: event disabled {account}"));
         return Ok(());
     }
     let state = popups(&app);
@@ -1084,6 +1137,7 @@ pub async fn mention_transcript(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri exposes these arguments as the existing invoke API.
 pub async fn mention_reply(
     window: tauri::Webview,
     app: AppHandle,
@@ -1092,7 +1146,8 @@ pub async fn mention_reply(
     filename: Option<String>,
     mime: Option<String>,
     data: Option<String>,
-) -> Result<(), String> {
+    target_msg_id: Option<String>,
+) -> Result<bool, String> {
     if !local_popup(&window) {
         return Err("forbidden".into());
     }
@@ -1109,16 +1164,35 @@ pub async fn mention_reply(
         let state = popups(&app);
         let inner = lock::guard(&state.inner);
         let card = inner.cards.get(&label).ok_or("closed")?;
-        (
-            card.account_label.clone(),
-            card.chat_id.clone(),
-            card.msg_id.clone(),
-        )
+        let message_id = if prepared.kind == "reaction" {
+            reaction_target(&card.msg_id, &card.history, target_msg_id.as_deref())
+                .ok_or_else(|| {
+                    tr("Essa mensagem não está mais disponível. Escolha novamente.").to_string()
+                })?
+                .to_string()
+        } else {
+            card.msg_id.clone()
+        };
+        (card.account_label.clone(), card.chat_id.clone(), message_id)
     };
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let request = popups(&app)
+        .next_reply
+        .fetch_add(1, Ordering::Relaxed)
+        .to_string();
     {
         let state = popups(&app);
-        if lock::guard(&state.pending).contains_key(&label) {
-            return Err(tr("Não foi possível enviar.").into_owned());
+        let mut pending = lock::guard(&state.pending);
+        match pending.entry(label.clone()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(PendingReply {
+                    request: request.clone(),
+                    tx,
+                });
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                return Err(tr("Não foi possível enviar.").into_owned());
+            }
         }
     }
     if let Some(media) = prepared.media {
@@ -1128,40 +1202,33 @@ pub async fn mention_reply(
         let state = popups(&app);
         lock::guard(&state.media).remove(&label);
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let state = popups(&app);
-        lock::guard(&state.pending).insert(label.clone(), tx);
-    }
-    let wait = if prepared.kind == "text" {
+    let wait = if prepared.kind == "text" || prepared.kind == "reaction" {
         Duration::from_secs(25)
     } else {
         Duration::from_secs(60)
     };
-    if let Err(err) = deliver_reply(
-        &app,
-        &card.0,
+    let script = send_script(
         &card.1,
         &card.2,
         &prepared.text,
         &label,
         prepared.kind,
-    )
-    .await
-    {
+        &request,
+    );
+    if let Err(err) = deliver_reply(&app, &card.0, &script).await {
         let state = popups(&app);
-        lock::guard(&state.pending).remove(&label);
+        take_pending_reply(&mut lock::guard(&state.pending), &label, &request);
         return Err(err);
     }
     let result = match tokio::time::timeout(wait, rx).await {
         Ok(Ok(result)) => result,
         _ => {
             let state = popups(&app);
-            lock::guard(&state.pending).remove(&label);
+            take_pending_reply(&mut lock::guard(&state.pending), &label, &request);
             Err(tr("Não foi possível enviar.").into_owned())
         }
     };
-    if result.is_ok() {
+    if result.is_ok() && prepared.kind != "reaction" {
         close_popup(&app, &label);
     }
     result
@@ -1172,8 +1239,10 @@ pub fn mention_sent(
     window: tauri::Webview,
     app: AppHandle,
     label: String,
+    request: String,
     ok: bool,
     error: String,
+    confirmed: Option<bool>,
 ) -> Result<(), String> {
     crate::integration::remote(&window)?;
     if !is_popup(&label) {
@@ -1188,11 +1257,12 @@ pub fn mention_sent(
     if !owns {
         return Ok(());
     }
-    let Some(tx) = lock::guard(&state.pending).remove(&label) else {
+    let Some(pending) = take_pending_reply(&mut lock::guard(&state.pending), &label, &request)
+    else {
         return Ok(());
     };
-    let _ = tx.send(if ok {
-        Ok(())
+    let _ = pending.tx.send(if ok {
+        Ok(confirmed.unwrap_or(true))
     } else if error.trim().is_empty() {
         Err(tr("Não foi possível enviar.").into_owned())
     } else {
@@ -1215,6 +1285,7 @@ pub fn mention_media(
     window: tauri::Webview,
     app: AppHandle,
     label: String,
+    request: String,
 ) -> Result<MediaView, String> {
     crate::integration::remote(&window)?;
     if !is_popup(&label) {
@@ -1226,6 +1297,13 @@ pub fn mention_media(
         .get(&label)
         .is_some_and(|card| card.account_label == window.label());
     if !owns {
+        return Err("forbidden".into());
+    }
+    let pending = lock::guard(&state.pending);
+    if !pending
+        .get(&label)
+        .is_some_and(|item| item.request == request)
+    {
         return Err("forbidden".into());
     }
     let (filename, mime, voice, bytes) = {
@@ -1569,8 +1647,10 @@ pub fn on_lock(app: &AppHandle) {
         (parked, labels)
     };
     let pending = std::mem::take(&mut *lock::guard(&state.pending));
-    for (_, tx) in pending {
-        let _ = tx.send(Err(tr("Não foi possível enviar.").into_owned()));
+    for (_, pending) in pending {
+        let _ = pending
+            .tx
+            .send(Err(tr("Não foi possível enviar.").into_owned()));
     }
     lock::guard(&state.filters).clear();
     lock::guard(&state.chat_actions).clear();
@@ -1828,8 +1908,10 @@ fn evict_overflow(app: &AppHandle) {
 fn fail_pending(app: &AppHandle, label: &str) {
     let state = popups(app);
     let tx = lock::guard(&state.pending).remove(label);
-    if let Some(tx) = tx {
-        let _ = tx.send(Err(tr("Não foi possível enviar.").into_owned()));
+    if let Some(pending) = tx {
+        let _ = pending
+            .tx
+            .send(Err(tr("Não foi possível enviar.").into_owned()));
     }
 }
 
@@ -1893,6 +1975,7 @@ fn present(app: &AppHandle, label: &str) {
         .visible(native)
         .build();
     if let Ok(win) = built {
+        crate::dlog::log(&format!("mention: popup created {label}"));
         crate::window::allow_popup_microphone(&win);
         let handle = app.clone();
         let popup_label = label.to_owned();
@@ -2194,15 +2277,7 @@ fn forget(app: &AppHandle, label: &str, fill: bool) {
     }
 }
 
-async fn deliver_reply(
-    app: &AppHandle,
-    account: &str,
-    chat_id: &str,
-    msg_id: &str,
-    text: &str,
-    popup: &str,
-    kind: &str,
-) -> Result<(), String> {
+async fn deliver_reply(app: &AppHandle, account: &str, script: &str) -> Result<(), String> {
     ensure_view(app, account)?;
     for _ in 0..40 {
         if app.get_webview(account).is_some() {
@@ -2213,7 +2288,7 @@ async fn deliver_reply(
     let Some(view) = app.get_webview(account) else {
         return Err(tr("O WhatsApp ainda está abrindo. Tente de novo.").into_owned());
     };
-    view.eval(send_script(chat_id, msg_id, text, popup, kind))
+    view.eval(script)
         .map_err(|_| tr("Não foi possível enviar.").to_string())
 }
 
@@ -2254,9 +2329,9 @@ fn reveal_account(app: &AppHandle, label: &str) {
 mod tests {
     use super::{
         answered_by, boot_script_from, duplicate_photo, hold_drop_chat, hold_push, message_token,
-        popup_origin, prepare_reply, release_of, reply_text, same_popup_chat, send_script,
-        shown_body, shown_name, shown_preview, uses_native_popup_frame, Held, Release, FILE_MAX,
-        POPUP_H, POPUP_W,
+        popup_origin, prepare_reply, reaction_target, release_of, reply_text, same_popup_chat,
+        send_script, shown_body, shown_name, shown_preview, take_pending_reply,
+        uses_native_popup_frame, Held, PendingReply, Release, FILE_MAX, POPUP_H, POPUP_W,
     };
     use crate::settings::MentionAccountPrefs;
     use std::collections::{HashMap, VecDeque};
@@ -2315,6 +2390,7 @@ mod tests {
             "say \"hi\"",
             "mention-1",
             "text",
+            "request-1",
         );
         assert!(js.contains(r#"say \"hi\""#));
         assert!(js.starts_with("window.__whatrustMentionSend&&"));
@@ -2575,6 +2651,49 @@ mod tests {
         let again =
             prepare_reply("", "voice", "voice.wav", "audio/wav", &b64(&media.bytes)).unwrap();
         assert_eq!(again.media.unwrap().bytes, media.bytes);
+    }
+
+    #[test]
+    fn a_reaction_accepts_compound_emoji_but_not_empty_or_long_text() {
+        let reaction = prepare_reply("👩🏽‍💻", "reaction", "", "", "").unwrap();
+        assert_eq!(reaction.text, "👩🏽‍💻");
+        assert_eq!(reaction.kind, "reaction");
+        assert!(reaction.media.is_none());
+        assert!(prepare_reply("", "reaction", "", "", "").is_err());
+        assert!(prepare_reply("👍 👍", "reaction", "", "", "").is_err());
+        assert!(prepare_reply(&"👍".repeat(33), "reaction", "", "", "").is_err());
+    }
+
+    #[test]
+    fn a_reaction_stays_on_its_original_message_after_a_new_alert() {
+        let history = vec![sample("account-one", "older", Instant::now())];
+        assert_eq!(
+            reaction_target("newer", &history, Some("older")),
+            Some("older")
+        );
+        assert_eq!(
+            reaction_target("newer", &history, Some("newer")),
+            Some("newer")
+        );
+        assert_eq!(reaction_target("newer", &history, Some("other-chat")), None);
+        assert_eq!(reaction_target("newer", &history, None), None);
+    }
+
+    #[test]
+    fn a_late_confirmation_cannot_finish_a_newer_reply() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut pending = HashMap::new();
+        pending.insert(
+            "mention-1".to_string(),
+            PendingReply {
+                request: "new".into(),
+                tx,
+            },
+        );
+        assert!(take_pending_reply(&mut pending, "mention-1", "old").is_none());
+        assert!(pending.contains_key("mention-1"));
+        assert!(take_pending_reply(&mut pending, "mention-1", "new").is_some());
+        assert!(pending.is_empty());
     }
 
     fn b64(data: &[u8]) -> String {

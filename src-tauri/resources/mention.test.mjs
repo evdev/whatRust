@@ -12,6 +12,9 @@ vm.runInContext(source, context, { filename: "mention.js" });
 const api = context.__whatrustMentionApi;
 
 const suppressRows = [{ key: "the gate is open now", sender: "Ada", chat: "Family", until: 5_000 }];
+assert(!api.ownChat({ id: "true_1@c.us_REACT", from: "1@c.us", type: "reaction", t: 1763000000 },
+  { readyAt: 1763000000000, now: 1763000000000 }),
+  "an outgoing reaction does not settle a popup that may contain a draft");
 assert(api.shouldSuppress(suppressRows, "Ada", "the gate is open now", 1_000).hit, "a popup holds the ordinary notification for that text");
 assert(!api.shouldSuppress(suppressRows, "Someone else", "ok", 1_000).hit, "a short unrelated notification is not held");
 assert(api.shouldSuppress([{ key: "ok", sender: "Ada", chat: "Family", until: 5_000 }], "Ada", "ok", 1_000).hit,
@@ -500,6 +503,31 @@ api.attach(already, {
 already.emit("chat.new_message", incoming({ id: "false_15551212@c.us_NOW", t: clock }));
 assert(readyHits.join() === "direct", "an account that is already caught up listens immediately");
 
+const missedReady = fakeWpp(false);
+missedReady.conn = { isMainReady: () => true };
+const missedHits = [];
+api.attach(missedReady, {
+  now: () => clock,
+  selfIds: () => self,
+  emit: (hit) => missedHits.push(hit.kind),
+});
+missedReady.emit("chat.new_message", incoming({ id: "false_15551212@c.us_MISSED_READY", t: clock }));
+assert(missedHits.join() === "direct", "a listener still starts if the ready event was already emitted");
+
+const fullReady = fakeWpp(false);
+const fullHits = [];
+api.attach(fullReady, {
+  now: () => clock,
+  selfIds: () => self,
+  emit: (hit) => fullHits.push(hit.kind),
+});
+fullReady.emit("loader.full_ready");
+fullReady.emit("chat.new_message", incoming({ id: "false_15551212@c.us_FULL_READY", t: clock }));
+assert(fullHits.join() === "direct", "the full-ready event starts a waiting listener");
+fullReady.emit("conn.main_ready");
+fullReady.emit("chat.new_message", incoming({ id: "false_15551212@c.us_FULL_READY_2", t: clock }));
+assert(fullHits.join() === "direct,direct", "multiple ready events do not attach duplicate listeners");
+
 const answered = fakeWpp(true);
 const settled = [];
 const answerAlerts = [];
@@ -632,8 +660,11 @@ assert(bundle.includes('emit("chat.active_chat"'), "chat switches use the bundle
 
 const chatCalls = [];
 const acknowledgements = [];
+const sentResults = [];
 let failRead = false;
 const bridge = vm.createContext({
+  setTimeout,
+  clearTimeout,
   location: { origin: "https://web.whatsapp.com" },
   WPP: {
     isReady: true,
@@ -644,9 +675,11 @@ const bridge = vm.createContext({
         return { wid: id, unreadCount: 2 };
       },
       async openChatBottom(id) { chatCalls.push(["open", id]); },
+      async sendReactionToMessage(id, emoji) { chatCalls.push(["reaction", id, emoji]); return { sendMsgResult: "OK" }; },
     },
   },
   __TAURI__: { core: { invoke(cmd, args) {
+    if (cmd === "mention_sent") sentResults.push([args.label, args.request, args.ok, args.confirmed]);
     acknowledgements.push([cmd, args.request, args.ok]);
     return Promise.resolve();
   } } },
@@ -664,6 +697,47 @@ assert(JSON.stringify(acknowledgements.pop()) === JSON.stringify(["mention_chat_
 await bridge.__whatrustMentionChatAction("999@g.us", "open-1", "openChatBottom");
 assert(chatCalls.at(-1)?.[0] === "open" && acknowledgements.at(-1)?.[2] === true,
   "opening the chat still works through the shared action bridge");
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-3", "reaction", "request-1");
+await new Promise((resolve) => setImmediate(resolve));
+assert(JSON.stringify(chatCalls.at(-1)) === JSON.stringify(["reaction", "false_999@g.us_MSG", "👍"]),
+  "the reaction targets the selected message with the chosen emoji");
+assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-1", true, true]),
+  "the popup receives confirmation after the reaction is sent");
+bridge.WPP.chat.sendReactionToMessage = async () => { throw new Error("unavailable"); };
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-3", "reaction", "request-2");
+await new Promise((resolve) => setImmediate(resolve));
+assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-2", false, true]),
+  "a rejected reaction reports failure to the popup");
+bridge.WPP.chat.sendReactionToMessage = async () => ({ sendMsgResult: "ERROR" });
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-3", "reaction", "request-3");
+await new Promise((resolve) => setImmediate(resolve));
+assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-3", false, true]),
+  "a resolved WhatsApp error is not reported as a sent reaction");
+bridge.WPP.chat.sendReactionToMessage = async () => ({});
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-3", "reaction", "request-4");
+await new Promise((resolve) => setImmediate(resolve));
+assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-4", true, false]),
+  "a reaction with no result is reported as submitted, without claiming confirmation");
+bridge.WPP.chat.getReactions = async (id) => {
+  chatCalls.push(["get-reactions", id]);
+  return { reactionByMe: { reactionText: "👍" } };
+};
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-3", "reaction", "request-5");
+await new Promise((resolve) => setImmediate(resolve));
+assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-5", true, true]),
+  "an undocumented result is confirmed when the selected message has our reaction");
+assert(JSON.stringify(chatCalls.at(-1)) === JSON.stringify(["get-reactions", "false_999@g.us_MSG"]),
+  "reaction confirmation checks the same message");
+bridge.WPP.chat.getReactions = async () => ({ reactionByMe: { reactionText: "❤️" } });
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-3", "reaction", "request-6");
+await new Promise((resolve) => setImmediate(resolve));
+assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-6", true, false]),
+  "a different reaction does not confirm the selected emoji");
+bridge.WPP.chat.getReactions = async () => { throw new Error("reaction lookup unavailable"); };
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-3", "reaction", "request-7");
+await new Promise((resolve) => setImmediate(resolve));
+assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-7", true, false]),
+  "an unavailable lookup leaves the reaction submitted without showing a failure");
 
 const settingsPage = readFileSync(join(here, "../../settings-ui/index.html"), "utf8");
 const settingsI18n = readFileSync(join(here, "../../settings-ui/i18n.js"), "utf8");

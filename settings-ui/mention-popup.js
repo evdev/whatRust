@@ -15,7 +15,9 @@ function when(at) {
 }
 
 function showError(message) {
-  document.getElementById("error").textContent = message || "";
+  const node = document.getElementById("error");
+  node.removeAttribute("data-success");
+  node.textContent = message || "";
 }
 
 async function load() {
@@ -95,6 +97,7 @@ window.__whatrustRefreshMention = () => load().catch((error) => showError(String
 
 let heardUrl = "";
 let currentMessage = "";
+window.__whatrustMentionTarget = () => currentMessage;
 let heardLoading = false;
 let heardSeconds = 0;
 let transcriptTries = 0;
@@ -163,7 +166,25 @@ function setActionPending(pending) {
   openButton.disabled = pending;
   markReadButton.disabled = pending;
   sendButton.disabled = pending;
+  document.getElementById("react").disabled = pending;
+  updateEmojiAvailability();
 }
+
+window.__whatrustMentionReact = async function (emoji, targetMsgId) {
+  if (sendButton.disabled) return;
+  setActionPending(true);
+  showError("");
+  try {
+    const confirmed = await invoke("mention_reply", { text: emoji, kind: "reaction", targetMsgId });
+    const status = confirmed === false ? "Reaction submitted." : "Reaction sent.";
+    showError(window.t ? window.t(status) : status);
+    document.getElementById("error").setAttribute("data-success", "");
+  } catch (error) {
+    showError(String(error?.message || error));
+  } finally {
+    setActionPending(false);
+  }
+};
 
 async function chatAction(command) {
   if (sendButton.disabled) return;
@@ -203,6 +224,11 @@ function bytesToBase64(bytes) {
 let voiceEpoch = 0;
 let voiceStarting = false;
 
+function updateEmojiAvailability() {
+  document.getElementById("emoji").disabled = sendButton.disabled || voiceStarting || !!voiceBlob
+    || !!(recorder && recorder.state === "recording");
+}
+
 function clearVoice() {
   voiceEpoch += 1;
   stopMeters();
@@ -219,6 +245,7 @@ function clearVoice() {
   button.classList.remove("recording");
   button.setAttribute("aria-label", "Record a voice note");
   document.getElementById("text").hidden = false;
+  updateEmojiAvailability();
 }
 
 function imageMime(file) {
@@ -525,6 +552,7 @@ document.getElementById("voice").addEventListener("click", async () => {
   }
   clearFile();
   voiceStarting = true;
+  updateEmojiAvailability();
   const epoch = voiceEpoch;
   let stream;
   try {
@@ -534,10 +562,12 @@ document.getElementById("voice").addEventListener("click", async () => {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch (error) {
     voiceStarting = false;
+    updateEmojiAvailability();
     micError(error);
     return;
   }
   voiceStarting = false;
+  updateEmojiAvailability();
   if (epoch !== voiceEpoch) {
     stream.getTracks().forEach((track) => track.stop());
     return;
@@ -570,9 +600,11 @@ document.getElementById("voice").addEventListener("click", async () => {
     if (!blob.size) {
       showError("The recording was empty. Try again.");
       button.setAttribute("aria-label", "Record a voice note");
+      updateEmojiAvailability();
       return;
     }
     voiceBlob = blob;
+    updateEmojiAvailability();
     voiceSeconds = Math.max(1, Math.round((Date.now() - recordStarted) / 1000));
     if (voiceUrl) URL.revokeObjectURL(voiceUrl);
     voiceUrl = URL.createObjectURL(voiceBlob);
@@ -589,6 +621,7 @@ document.getElementById("voice").addEventListener("click", async () => {
     return;
   }
   startMeters(stream);
+  updateEmojiAvailability();
   document.getElementById("voice").classList.add("recording");
   document.getElementById("voice").setAttribute("aria-label", "Stop recording");
   showError("");
