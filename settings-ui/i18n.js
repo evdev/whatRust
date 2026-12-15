@@ -544,7 +544,7 @@
     "Translation model": "Modelo da tradução",
     "Summary model": "Modelo do resumo",
     "Model name accepted by that provider.": "Nome do modelo aceito por esse provedor.",
-    "Used by the Summarize button on each transcript and by chat summaries.": "Usado pelo botão Resumir em cada transcrição e pelos resumos de conversa.",
+    "Used to summarize messages, voice notes, and chats.": "Usado para resumir mensagens, áudios e conversas.",
     "Chat summaries": "Resumos de conversa",
     "Not allowed yet.": "Ainda não permitido.",
     "Allowed on this computer.": "Permitido neste computador.",

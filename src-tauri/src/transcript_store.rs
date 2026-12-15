@@ -45,6 +45,12 @@ CREATE TABLE IF NOT EXISTS note (
   translation_claim_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS note_chat ON note(chat, at_ms);
+CREATE TABLE IF NOT EXISTS message_summary (
+  chat TEXT NOT NULL,
+  token TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  PRIMARY KEY(chat, token)
+);
 ";
 
 #[derive(Clone, Debug)]
@@ -489,6 +495,52 @@ pub fn save_summary(
     Ok(())
 }
 
+pub fn save_message_summary(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    id: &str,
+    summary: &str,
+) -> Result<(), String> {
+    let token = token_of(id)?;
+    let conn = open_account(dir, account)?;
+    conn.execute(
+        "INSERT INTO message_summary(chat, token, summary) VALUES (?1, ?2, ?3)
+         ON CONFLICT(chat, token) DO UPDATE SET summary = excluded.summary",
+        params![chat, token, summary],
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+pub fn message_summaries(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    ids: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let path = db_path(dir, account)?;
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let conn = open_path(&path)?;
+    let mut stmt = conn
+        .prepare("SELECT summary FROM message_summary WHERE chat = ?1 AND token = ?2")
+        .map_err(|err| err.to_string())?;
+    let mut found = BTreeMap::new();
+    for id in ids {
+        let token = token_of(id)?;
+        let summary: Option<String> = stmt
+            .query_row(params![chat, token], |row| row.get(0))
+            .optional()
+            .map_err(|err| err.to_string())?;
+        if let Some(summary) = summary {
+            found.insert(token, summary);
+        }
+    }
+    Ok(found)
+}
+
 fn placeholders(count: usize) -> String {
     let mut out = String::new();
     for index in 0..count {
@@ -802,6 +854,36 @@ mod tests {
             at_ms: at,
             media: "voice",
         }
+    }
+
+    #[test]
+    fn message_summaries_survive_reload_and_are_scoped_to_account_and_chat() {
+        let dir = scratch();
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let ids = vec!["ABCDEFGHIJKLMNOP".to_string()];
+        save_message_summary(&dir, "default", "1555@c.us", id, "First point").unwrap();
+        assert_eq!(
+            message_summaries(&dir, "default", "1555@c.us", &ids)
+                .unwrap()
+                .get("ABCDEFGHIJKLMNOP")
+                .map(String::as_str),
+            Some("First point")
+        );
+        assert!(message_summaries(&dir, "default", "1666@c.us", &ids)
+            .unwrap()
+            .is_empty());
+        assert!(message_summaries(&dir, "acct-1", "1555@c.us", &ids)
+            .unwrap()
+            .is_empty());
+        save_message_summary(&dir, "default", "1555@c.us", id, "Updated point").unwrap();
+        assert_eq!(
+            message_summaries(&dir, "default", "1555@c.us", &ids)
+                .unwrap()
+                .get("ABCDEFGHIJKLMNOP")
+                .map(String::as_str),
+            Some("Updated point")
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -267,6 +267,10 @@
     var id = attr(row, "data-id");
     var token = messageToken(id);
     if (!token) return null;
+    if (typeof root.__whatrustVoiceMessageId === "function") {
+      var recovered = root.__whatrustVoiceMessageId(row);
+      if (recovered && messageToken(recovered) === token) id = recovered;
+    }
     var plain = attr(row, "data-pre-plain-text");
     var text = "";
     var voice = "";
@@ -291,6 +295,8 @@
       chat_name: "",
       sender: parsed.sender,
       snippet: String(text || "").replace(/\u0000/g, "").slice(0, 1000),
+      summary_text: String(text || "").replace(/\u0000/g, "").slice(0, 100000),
+      summary_row: row,
       msg_timestamp: parsed.time,
       kind: kind,
       from_me: messageOutgoing(row, id),
@@ -3359,6 +3365,7 @@
     else if (type === "document") extract.kind = "document";
     else if (type === "chat" && extract.kind === "other") extract.kind = "text";
     var body = msg.body || msg.caption || (msg.attributes && (msg.attributes.body || msg.attributes.caption)) || "";
+    if (body && extract.kind === "text") extract.summary_text = String(body).replace(/\u0000/g, "").slice(0, 100000);
     if (body && !extract.snippet) extract.snippet = String(body).slice(0, 1000);
     var chatId = directChatId(msg);
     if (chatId) extract.chat_id = chatId;
@@ -3453,6 +3460,7 @@
   }
 
   function menuLabel(action) {
+    if (action === "summarize") return L("Resumir", "Summarize");
     if (action === "add") return L("Adicionar à lista de tarefas", "Add to To-Do");
     if (action === "remind") return L("Lembrar desta mensagem…", "Remind me about this…");
     if (action === "open") return L("Abrir na lista de tarefas", "Open in To-Do");
@@ -3466,7 +3474,8 @@
 
   function menuIcon(action) {
     var path = '<path d="M12 5v14M5 12h14"/>';
-    if (action === "remind") path = '<circle cx="12" cy="13" r="7"/><path d="M12 10v3.5l2 1.5M9 5.5a4 4 0 0 1 6 0"/>';
+    if (action === "summarize") path = '<path d="M5 5h14M5 9h14M5 13h9M5 17h9"/><path d="m17 15 1 2 2 1-2 1-1 2-1-2-2-1 2-1z"/>';
+    else if (action === "remind") path = '<circle cx="12" cy="13" r="7"/><path d="M12 10v3.5l2 1.5M9 5.5a4 4 0 0 1 6 0"/>';
     else if (action === "waiting" || action === "reply-open") path = '<path d="M6 6h12a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H10l-3 3v-3H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/>' + (action === "waiting" ? '<circle cx="9" cy="12" r=".9" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r=".9" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r=".9" fill="currentColor" stroke="none"/>' : "");
     else if (action === "owe") path = '<path d="M8 7h9a3 3 0 0 1 0 6H8"/><path d="M11 10 8 13l3 3"/>';
     else if (action === "attention") path = '<path d="M4 5h16l2 9v5H2v-5zm-2 9h6l2 3h4l2-3h6M12 8v3m0 2h.01"/>';
@@ -3484,10 +3493,13 @@
   }
 
   function pendingMenuActions(extract, matches) {
+    var model = extract && loadedMessage(extract.msg_token || messageToken(extract.msg_id));
+    if (model) applyWppMessage(extract, model);
     var mine = !!(extract && extract.from_me);
     var tasks = matches.filter(isTask);
     var watches = matches.filter(isWatch);
     var actions = menuActions(tasks[0], watches[0], mine);
+    if (extract && (extract.kind === "text" || extract.kind === "voice" || extract.kind === "other")) actions.unshift("summarize");
     if (root.__wrAttention) actions.push("attention");
     return actions.flatMap(function (action) {
       var isTaskAction = action === "open" || action === "complete";
@@ -3505,14 +3517,22 @@
   function runMenuAction(action, extract, existing) {
     var nativeMenu = menuFound && locateMenu();
     stopMenuWatch();
-    if (nativeMenu && typeof KeyboardEvent === "function") {
+    if (nativeMenu && action === "summarize" && document.body && typeof MouseEvent === "function") {
+      // An Escape at document level can close the conversation after WhatsApp
+      // has already closed its menu. An outside press only dismisses the menu.
+      var OutsideEvent = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+      document.body.dispatchEvent(new OutsideEvent("pointerdown", { bubbles: true, button: 0 }));
+      document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+      document.body.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }));
+    } else if (nativeMenu && action !== "summarize" && typeof KeyboardEvent === "function") {
       closingNativeMenu = true;
       try {
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
         document.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true }));
       } finally { closingNativeMenu = false; }
     }
-    if (action === "add") withExtract(extract, function (next) { addExtract(next, null); });
+    if (action === "summarize") withExtract(extract, summarizeMessage);
+    else if (action === "add") withExtract(extract, function (next) { addExtract(next, null); });
     else if (action === "remind") withExtract(extract, function (next) { addExtract(next, { remind: true }); });
     else if (action === "waiting" || action === "owe") withExtract(extract, function (next) { addWatch(next, action); });
     else if (action === "attention" && root.__wrAttention) withExtract(extract, function (next) {
@@ -3528,6 +3548,210 @@
       if (existing) clearWatch(existing, true);
     } else if (action === "open" && existing) openPanel(existing.id);
     else if (action === "complete" && existing) completeItem(existing.id);
+  }
+
+  var messageSummaryCard = null;
+  var messageSummaryRun = 0;
+  var inlineSummaryChat = "";
+  var inlineSummaryCache = Object.create(null);
+  var inlineSummaryPending = Object.create(null);
+  var deferredInlineSummaries = Object.create(null);
+  var inlineSummaryRetryAt = 0;
+  var inlineSummaryFailures = 0;
+
+  function paintInlineSummary(row, chat, token, value, loading) {
+    if (!row || row.isConnected === false || messageToken(attr(row, "data-id")) !== token) return;
+    var key = chat + "\n" + token;
+    if (typeof root.__whatrustPageBusy === "function" && root.__whatrustPageBusy()) {
+      var deferred = deferredInlineSummaries[key];
+      if (!deferred) {
+        deferred = deferredInlineSummaries[key] = {};
+        (function waitForMenu() {
+          if (deferredInlineSummaries[key] !== deferred) return;
+          if (typeof root.__whatrustPageBusy === "function" && root.__whatrustPageBusy()) {
+            setTimeout(waitForMenu, 250);
+            return;
+          }
+          delete deferredInlineSummaries[key];
+          paintInlineSummary(deferred.row, chat, token, deferred.value, deferred.loading);
+        })();
+      }
+      deferred.row = row;
+      deferred.value = value;
+      deferred.loading = loading;
+      return;
+    }
+    delete deferredInlineSummaries[key];
+    var rowChat = normalizeChatId(attr(row, "data-id"));
+    var activeChat = openChatId();
+    if ((rowChat && rowChat !== chat) || (activeChat && activeChat !== chat) || (!rowChat && activeChat !== chat)) return;
+    var card = null;
+    var children = row.children || [];
+    for (var i = 0; i < children.length; i++) {
+      if (attr(children[i], "data-wr-message-summary")) { card = children[i]; break; }
+    }
+    if (!card) {
+      card = el("div");
+      card.setAttribute("data-wr-message-summary", token);
+      card.setAttribute("dir", "auto");
+      card.setAttribute("role", "status");
+      card.style.cssText = "margin-top:6px;padding:8px 10px;border-radius:8px;background:rgba(255,196,120,0.9);color:#3a2415;font:700 13px/1.4 system-ui;white-space:pre-wrap";
+      card.addEventListener("pointerdown", function (event) { event.stopPropagation(); });
+      card.addEventListener("click", function (event) { event.stopPropagation(); });
+      row.appendChild(card);
+    }
+    card.setAttribute("data-wr-message-summary", token);
+    card.setAttribute("data-wr-summary-chat", chat);
+    var text = loading ? value : L("Resumo", "Summary") + "\n" + value;
+    if (card.textContent !== text) card.textContent = text;
+  }
+
+  function paintSavedMessageSummaries() {
+    var main = document.getElementById("main");
+    var chat = openChatId();
+    if (!main || !main.querySelectorAll || !chat) {
+      inlineSummaryChat = "";
+      inlineSummaryCache = Object.create(null);
+      inlineSummaryRetryAt = 0;
+      inlineSummaryFailures = 0;
+      return;
+    }
+    if (inlineSummaryChat !== chat) {
+      inlineSummaryChat = chat;
+      inlineSummaryCache = Object.create(null);
+      inlineSummaryRetryAt = 0;
+      inlineSummaryFailures = 0;
+    }
+    var cache = inlineSummaryCache;
+    var rows = main.querySelectorAll("[data-id]");
+    var ids = [];
+    for (var i = 0; i < rows.length; i++) {
+      var id = attr(rows[i], "data-id");
+      var token = messageToken(id);
+      if (!token || id.length > 180) continue;
+      var children = rows[i].children || [];
+      for (var j = children.length - 1; j >= 0; j--) {
+        var savedToken = attr(children[j], "data-wr-message-summary");
+        if (savedToken && (savedToken !== token || attr(children[j], "data-wr-summary-chat") !== chat) && children[j].parentNode) children[j].parentNode.removeChild(children[j]);
+      }
+      var rowChat = normalizeChatId(id);
+      if (rowChat && rowChat !== chat) continue;
+      if (inlineSummaryPending[chat + "\n" + token]) continue;
+      if (typeof cache[token] === "string") paintInlineSummary(rows[i], chat, token, cache[token], false);
+      else if (!(token in cache) && ids.length < 200 && Date.now() >= inlineSummaryRetryAt) { cache[token] = null; ids.push(id); }
+    }
+    if (!ids.length) return;
+    invoke("message_summaries", { chatId: chat, ids: ids }).then(function (found) {
+      if (cache !== inlineSummaryCache || chat !== inlineSummaryChat) return;
+      inlineSummaryFailures = 0;
+      inlineSummaryRetryAt = 0;
+      Object.keys(found || {}).forEach(function (token) {
+        if (cache[token] === null && !inlineSummaryPending[chat + "\n" + token]) cache[token] = found[token];
+      });
+      schedule();
+    }).catch(function () {
+      if (cache !== inlineSummaryCache || chat !== inlineSummaryChat) return;
+      ids.forEach(function (id) { var token = messageToken(id); if (cache[token] === null) delete cache[token]; });
+      inlineSummaryFailures += 1;
+      var delay = Math.min(30000, 5000 * inlineSummaryFailures);
+      inlineSummaryRetryAt = Date.now() + delay;
+      if (inlineSummaryFailures <= 3) setTimeout(schedule, delay);
+    });
+  }
+  function showMessageSummary(text, settings) {
+    if (!messageSummaryCard) {
+      messageSummaryCard = el("div");
+      messageSummaryCard.id = "__whatrust_message_summary";
+      messageSummaryCard.setAttribute("role", "region");
+      messageSummaryCard.setAttribute("aria-label", L("Resumo da mensagem", "Message summary"));
+      messageSummaryCard.setAttribute("dir", "auto");
+      messageSummaryCard.style.cssText = "position:fixed;top:72px;right:16px;z-index:100005;width:min(380px,calc(100vw - 32px));max-height:60vh;overflow:auto;box-sizing:border-box;padding:16px;border-radius:14px;background:var(--panel-background,#fff);color:var(--primary,#111);box-shadow:0 12px 28px #0006;font:14px/1.5 system-ui";
+      document.documentElement.appendChild(messageSummaryCard);
+    }
+    messageSummaryCard.replaceChildren();
+    messageSummaryCard.style.display = "block";
+    var palette = themePalette(themeDark());
+    messageSummaryCard.style.background = palette.popup.bg;
+    messageSummaryCard.style.color = palette.popup.fg;
+    messageSummaryCard.style.border = palette.popup.border;
+    messageSummaryCard.style.colorScheme = themeDark() ? "dark" : "light";
+    var body = el("div", text);
+    body.setAttribute("role", "status");
+    body.style.whiteSpace = "pre-wrap";
+    messageSummaryCard.appendChild(body);
+    var row = el("div");
+    row.style.cssText = "display:flex;gap:8px;margin-top:12px";
+    if (settings) {
+      var open = el("button", L("Abrir configurações", "Open settings"));
+      open.type = "button";
+      open.style.cssText = "padding:6px 10px;border-radius:6px;cursor:pointer;font:inherit";
+      open.addEventListener("click", function () { invoke("open_app_panel").catch(saveFailed); });
+      row.appendChild(open);
+    }
+    var close = el("button", L("Fechar", "Close"));
+    close.type = "button";
+    close.style.cssText = "padding:6px 10px;border-radius:6px;cursor:pointer;font:inherit";
+    close.addEventListener("click", function () { messageSummaryRun++; messageSummaryCard.style.display = "none"; });
+    row.appendChild(close);
+    messageSummaryCard.appendChild(row);
+  }
+
+  function summarizeMessage(extract) {
+    var run = ++messageSummaryRun;
+    var pendingKey = "";
+    if (messageSummaryCard) messageSummaryCard.style.display = "none";
+    invoke("voice_prefs").then(function (prefs) {
+      if (run !== messageSummaryRun) return null;
+      var selectedChat = chatForMark(extract.chat_id, "");
+      var activeChat = openChatId();
+      if (selectedChat && activeChat && selectedChat !== activeChat) return null;
+      if (extract.kind === "voice" && !prefs.enabled) {
+        showMessageSummary(L("Ative a transcrição de voz e configure um provedor de IA em Configurações → Transcrição para resumir esta mensagem.", "Enable voice transcription and configure an AI provider in Settings → Transcription to summarize this message."), true);
+        return null;
+      }
+      if (!prefs.summary_configured) {
+        showMessageSummary(L("Configure um provedor de IA em Configurações → Transcrição para resumir mensagens.", "Set up an AI provider in Settings → Transcription to summarize messages."), true);
+        return null;
+      }
+      if (extract.kind === "voice") {
+        if (typeof root.__whatrustVoiceSummarize !== "function") throw new Error("no_transcript");
+        return root.__whatrustVoiceSummarize(extract.msg_id, extract.summary_row);
+      }
+      var text = extract.summary_text || extract.snippet || "";
+      if (!text.trim()) throw new Error("no_text");
+      var chat = chatForMark(extract.chat_id, "");
+      if (!chat) throw new Error("no_chat");
+      pendingKey = chat + "\n" + extract.msg_token;
+      if (inlineSummaryPending[pendingKey]) { pendingKey = ""; return null; }
+      inlineSummaryPending[pendingKey] = true;
+      paintInlineSummary(extract.summary_row, chat, extract.msg_token, L("Resumindo…", "Summarizing…"), true);
+      return invoke("summarize_message", { chatId: chat, id: extract.msg_id, text: text });
+    }).then(function (summary) {
+      if (pendingKey) delete inlineSummaryPending[pendingKey];
+      if (summary == null || extract.kind === "voice") return;
+      if (inlineSummaryChat === chatForMark(extract.chat_id, "")) inlineSummaryCache[extract.msg_token] = summary;
+      paintInlineSummary(extract.summary_row, chatForMark(extract.chat_id, ""), extract.msg_token, summary, false);
+      schedule();
+    }).catch(function (err) {
+      if (pendingKey) delete inlineSummaryPending[pendingKey];
+      if (run !== messageSummaryRun && !pendingKey) return;
+      var reason = String(err && err.message || err);
+      var failedChat = chatForMark(extract.chat_id, "");
+      var message = reason.indexOf("no_text") !== -1 ? L("Não foi possível encontrar o texto desta mensagem.", "Could not find the text of this message.") : L("Não foi possível resumir esta mensagem. Verifique a transcrição e o provedor de IA.", "Could not summarize this message. Check transcription and your AI provider.");
+      if (extract.kind !== "voice" && failedChat) {
+        if (pendingKey && inlineSummaryChat === failedChat) inlineSummaryCache[extract.msg_token] = null;
+        paintInlineSummary(extract.summary_row, failedChat, extract.msg_token, message, true);
+      }
+      if (reason.indexOf("no_key") !== -1 || reason.indexOf("cli_missing") !== -1) {
+        var activeChat = openChatId();
+        if (run === messageSummaryRun && (!failedChat || !activeChat || failedChat === activeChat)) {
+          showMessageSummary(L("Configure um provedor de IA em Configurações → Transcrição para resumir mensagens.", "Set up an AI provider in Settings → Transcription to summarize messages."), true);
+        }
+      } else if (extract.kind === "voice" || !failedChat) {
+        var currentChat = openChatId();
+        if (!failedChat || !currentChat || failedChat === currentChat) showMessageSummary(message);
+      }
+    });
   }
 
   function completeItem(id) {
@@ -3594,19 +3818,19 @@
   // whenever the menu is tall or close to the top or bottom of the window.
   function placeBesideMenu(rect, prefWidth, height, viewW, viewH) {
     var gap = 8;
-    var margin = 8;
+    viewW = Math.max(1, +viewW || 800);
+    viewH = Math.max(1, +viewH || 800);
+    var margin = Math.min(8, Math.floor((Math.min(viewW, viewH) - 1) / 2));
     var minWidth = 140;
-    viewW = viewW || 800;
-    viewH = viewH || 800;
     var leftEdge = +rect.left || 0;
     var topEdge = +rect.top || 0;
     var rightEdge = rect.right != null ? +rect.right : leftEdge + (+rect.width || 0);
     var bottomEdge = rect.bottom != null ? +rect.bottom : topEdge + (+rect.height || 0);
     var spaceLeft = leftEdge - gap - margin;
     var spaceRight = viewW - margin - (rightEdge + gap);
-    var maxHeight = Math.max(48, viewH - margin * 2);
+    var maxHeight = Math.max(1, viewH - margin * 2);
     height = Math.min(Math.max(+height || 48, 1), maxHeight);
-    prefWidth = Math.min(Math.max(+prefWidth || 240, minWidth), Math.max(minWidth, viewW - margin * 2));
+    prefWidth = Math.min(Math.max(+prefWidth || 240, 1), Math.max(1, viewW - margin * 2));
     var sides = spaceRight >= spaceLeft
       ? [{ side: "right", room: spaceRight }, { side: "left", room: spaceLeft }]
       : [{ side: "left", room: spaceLeft }, { side: "right", room: spaceRight }];
@@ -3646,9 +3870,19 @@
     }
     if (!chosen) {
       var room = Math.max(0, sides[0].room);
-      var slim = Math.min(prefWidth, room);
-      chosen = boxFor(sides[0].side, slim > 0 ? slim : 1);
+      if (room >= 1) {
+        chosen = boxFor(sides[0].side, Math.min(prefWidth, room));
+      } else {
+        // When the native menu fills the window, keep the actions usable even
+        // though some overlap is unavoidable.
+        chosen = { left: Math.max(margin, Math.min(leftEdge, viewW - margin - prefWidth)),
+          top: Math.max(margin, Math.min(topEdge, viewH - margin - height)),
+          width: prefWidth, height: height, side: "overlap" };
+      }
     }
+    // The anchor itself may already be outside the viewport after a resize.
+    chosen.left = Math.max(margin, Math.min(chosen.left, viewW - margin - chosen.width));
+    chosen.top = Math.max(margin, Math.min(chosen.top, viewH - margin - chosen.height));
     return {
       left: Math.round(chosen.left),
       top: Math.round(chosen.top),
@@ -3662,7 +3896,7 @@
     var viewW = root.innerWidth || 800;
     var viewH = root.innerHeight || 800;
     var pref = 280;
-    companion.style.maxHeight = Math.max(48, viewH - 16) + "px";
+    companion.style.maxHeight = Math.max(1, viewH - 16) + "px";
     companion.style.overflowY = "auto";
     companion.style.width = pref + "px";
     presentCompanion();
@@ -3747,12 +3981,14 @@
     }
     var viewW = root.innerWidth || 800;
     var viewH = root.innerHeight || 800;
-    companion.style.width = "240px";
-    companion.style.maxHeight = Math.max(48, viewH - 16) + "px";
+    var margin = Math.min(8, Math.floor((Math.min(viewW, viewH) - 1) / 2));
+    var width = Math.min(240, Math.max(1, viewW - margin * 2));
+    companion.style.width = width + "px";
+    companion.style.maxHeight = Math.max(1, viewH - margin * 2) + "px";
     presentCompanion();
-    var height = companion.offsetHeight || 88;
-    companion.style.left = Math.max(8, Math.min(pending.x, viewW - 248)) + "px";
-    companion.style.top = Math.max(8, Math.min(pending.y, viewH - height - 8)) + "px";
+    var height = Math.min(companion.offsetHeight || 88, Math.max(1, viewH - margin * 2));
+    companion.style.left = Math.max(margin, Math.min(pending.x, viewW - width - margin)) + "px";
+    companion.style.top = Math.max(margin, Math.min(pending.y, viewH - height - margin)) + "px";
     companion.style.borderRadius = "12px";
     paintCompanion(null);
   }
@@ -3762,7 +3998,7 @@
     var menu = locateMenu();
     if (!menu) {
       var companionOpen = companion && companion.style.display !== "none";
-      if (pending.fallback && !menuFound && !companionOpen && Date.now() - pending.at > 350) showCompanionAtPoint();
+      if (pending.fallback && !menuFound && (companionOpen || Date.now() - pending.at > 350)) showCompanionAtPoint();
       return;
     }
     if (!menuFound && !menuFoundLogged) {
@@ -4235,6 +4471,7 @@
   }, true);
 
   document.addEventListener("contextmenu", function (event) {
+    if (event.__whatrustQuickReply) return;
     if (isOurControl(event.target)) return;
     var row = rowOf(event.target);
     if (!row || !inMain(row)) return;
@@ -4291,6 +4528,7 @@
       bindThemeApp();
       mountRail();
       paintMarkers();
+      paintSavedMessageSummaries();
       if (open) placePanel();
     }, 200);
   }

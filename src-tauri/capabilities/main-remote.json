@@ -35,6 +35,8 @@
     "allow-transcribe-voice",
     "allow-transcribe-video",
     "allow-summarize-voice",
+    "allow-summarize-message",
+    "allow-message-summaries",
     "allow-voice-transcripts",
     "allow-search-transcripts",
     "allow-chat-summary-consent",

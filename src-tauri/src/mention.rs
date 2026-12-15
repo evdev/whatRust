@@ -1121,6 +1121,7 @@ pub async fn mention_transcript(
             id: msg_id,
             status: "disabled".into(),
             text: String::new(),
+            summary: None,
             translation: None,
             translation_key: None,
             notice: None,

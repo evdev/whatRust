@@ -346,6 +346,11 @@ icon.setAttribute("data-icon", "audio-play");
 bare.appendChild(icon);
 assert(api.extractDom(bare).kind === "voice", "a play icon marks a voice note");
 assert(api.extractDom(bare).msg_id === web, "a bare data-id is stored whole");
+globalThis.__whatrustVoiceMessageId = () => "false_15551212@c.us_" + web;
+assert(api.extractDom(bare).msg_id === "false_15551212@c.us_" + web, "a bare row uses the matching full message key when available");
+globalThis.__whatrustVoiceMessageId = () => "false_15551212@c.us_DIFFERENT";
+assert(api.extractDom(bare).msg_id === web, "a full key for a different message is ignored");
+delete globalThis.__whatrustVoiceMessageId;
 assert(api.extractDom(bare).chat_id === "", "a bare data-id has no chat of its own");
 assert(api.extractDom(bare).from_me === false, "a bare id without a bubble class is not treated as yours");
 

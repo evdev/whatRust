@@ -38,6 +38,8 @@ const PAGE_COMMANDS: &[&str] = &[
     "transcribe_voice",
     "transcribe_video",
     "summarize_voice",
+    "summarize_message",
+    "message_summaries",
     "voice_transcripts",
     "search_transcripts",
     "chat_summary_consent",

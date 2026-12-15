@@ -84,7 +84,7 @@ For a local Windows ARM64 build, `%APPDATA%\com.karem.whatrust\cohere-asr.json` 
 
 The x64 setup downloads the pinned [Whisperian ONNX exports](https://huggingface.co/whisperian/cohere-transcribe-2.0-onnx) and an isolated Python runtime. DirectML can place unsupported operations on the CPU. Transcription settings show which model and device are configured.
 
-Under **Settings → Transcription → AI provider**, choose Claude Code, Codex, or Antigravity CLI to translate transcripts and summarize transcripts or chats using your CLI sign-in. Sign in through the CLI first. These options require a native install. You can also select OpenRouter API, Gemini API, or Anthropic API and save an API key. You can choose separate models for translation and summaries. When you change the translation language, provider, or model, whatRust refreshes translations already on screen. Once you summarize a transcript, you can turn it into a to-do.
+Under **Settings → Transcription → AI provider**, choose Claude Code, Codex, or Antigravity CLI to translate transcripts and summarize messages, voice notes, or chats using your CLI sign-in. Sign in through the CLI first. These options require a native install. You can also select OpenRouter API, Gemini API, or Anthropic API and save an API key. You can choose separate models for translation and summaries. When you change the translation language, provider, or model, whatRust refreshes translations already on screen. To summarize a message or voice note, open its message menu and choose **Summarize** in the whatRust menu beside it. The summary appears beneath the message and is saved on this computer. Voice notes also require voice transcription to be enabled. Once you summarize a transcript, you can turn it into a to-do.
 
 On Windows, whatRust can find the CLI bundled with the installed Codex desktop app if it cannot find a standalone Codex CLI. The same discovery works for a Codex stand-in.
 
@@ -135,7 +135,7 @@ Transcription audio is processed locally. The resulting transcripts, saved summa
 
 Message actions read text locally. When you open an address or start a call, email, or calendar event, whatRust passes the corresponding details to the selected app or service. Calendar exports contain the reviewed title and times, without the chat transcript or invitees.
 
-Translation sends the transcript text to your chosen provider. Summarizing a chat sends the text for the selected range, including other people's messages and any available transcripts in that range. The stand-in sends the context it uses to the backend you choose. A signed-in CLI uses its own account, and a connected agent may retain chat context or use tools according to its settings. Only enable these features in chats whose content you're comfortable sharing with that service.
+Translation sends the transcript text to your chosen provider. Summarizing a message or voice note sends its text or transcript to that provider. Summarizing a chat sends the text for the selected range, including other people's messages and any available transcripts in that range. The stand-in sends the context it uses to the backend you choose. A signed-in CLI uses its own account, and a connected agent may retain chat context or use tools according to its settings. Only enable these features in chats whose content you're comfortable sharing with that service.
 
 ## Desktop features and platform notes
 

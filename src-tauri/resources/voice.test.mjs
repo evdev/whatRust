@@ -143,7 +143,9 @@ api.renderBox(row, view, { translate: false });
 assert(!box.children.some((child) => child.textContent === "hello"), "translation hides when the setting is off");
 assert(row.querySelectorAll("[data-wr-voice]").length === 1, "updating the box does not duplicate it");
 const earlyButtons = box.children.filter((child) => child.tagName === "button");
-assert(earlyButtons.length === 1, "a transcript offers Summarize only");
+assert(earlyButtons.length === 0, "a transcript no longer has a Summarize button");
+api.renderBox(row, { ...view, media: "video" }, { translate: false });
+assert(box.children.some((child) => child.tagName === "button" && child.textContent === "Resumir"), "video transcripts retain their Summarize button");
 assert(box.style.cssText.includes("rgba(255,255,255,0.62)"), "a received note uses a translucent white panel");
 const sent = "true_123@c.us_ABC";
 assert(api.panelStyle(sent, null).includes("rgba(217,253,211,0.62)"), "a sent note falls back to translucent green");
@@ -268,6 +270,8 @@ const calls = [];
 const savedId = "false_123@c.us_SAVED";
 const newId = "false_456@c.us_NEW";
 const sentId = "true_456@c.us_SENT";
+let finishSummary;
+const summaryResult = new Promise(resolve => { finishSummary = resolve; });
 const live = {
   location: { origin: "https://web.whatsapp.com" },
   WPP: { isReady: true, on: (event, fn) => { listeners[event] = fn; }, chat: {
@@ -279,6 +283,7 @@ const live = {
     if (cmd === "voice_prefs") return { enabled: true };
     if (cmd === "voice_lookup") return args.id === savedId ? { id: args.id, status: "ready", text: "saved" } : { status: "missing" };
     if (cmd === "transcribe_voice") return { id: newId, status: "ready", text: "new" };
+    if (cmd === "summarize_voice") return summaryResult;
   } } },
   setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
   Blob, Uint8Array, TextEncoder, Promise,
@@ -296,6 +301,12 @@ assert(!calls.some(([cmd, noteId]) => cmd === "download" && noteId === savedId),
 assert(calls.filter(([cmd, noteId]) => cmd === "download" && noteId === newId).length === 1, "a new note is downloaded once without opening its chat");
 assert(calls.some(([cmd, noteId]) => cmd === "download" && noteId === sentId), "an outgoing note is downloaded without opening its chat");
 assert(calls.filter(([cmd]) => cmd === "transcribe_voice").length === 2, "incoming and outgoing notes are sent for transcription");
+const firstSummary = live.__whatrustVoiceSummarize(savedId);
+const secondSummary = live.__whatrustVoiceSummarize(savedId);
+assert(firstSummary === secondSummary, "repeated requests share the same voice summary operation");
+assert(calls.filter(([cmd]) => cmd === "summarize_voice").length === 1, "only one summary request reaches the backend");
+finishSummary({ summary: "saved point" });
+assert(await firstSummary === "saved point", "the live voice summary returns its result");
 live.__whatrustVoicePrefs({ enabled: false });
 listeners["chat.new_message"]({ id: "false_456@c.us_DISABLED", type: "ptt" });
 await new Promise((resolve) => setImmediate(resolve));
@@ -382,6 +393,40 @@ stalledListeners["chat.new_message"]({ id: "false_456@c.us_DISABLED", type: "ptt
 await new Promise((resolve) => setImmediate(resolve));
 assert(stalledRequests === 2, "a stalled preferences request is retried");
 assert(!stalledCalls.includes("voice_lookup"), "a late response cannot re-enable transcription after settings say it is disabled");
+// A lookup can fail while WhatsApp is still hydrating the selected message.
+// The menu request should retry rather than wait indefinitely.
+let retryClock = 0;
+let retryLookups = 0;
+const retryTimers = [];
+const retryId = "false_789@c.us_RETRY";
+const retryLive = {
+  location: { origin: "https://web.whatsapp.com" },
+  WPP: { isReady: true, on() {}, chat: {
+    getMessageById() { if (++retryLookups === 1) throw new Error("not ready"); return Promise.resolve({ id: retryId, type: "ptt" }); },
+    downloadMedia() { throw new Error("saved transcript should be reused"); },
+  } },
+  __TAURI__: { core: { invoke: async (cmd) => {
+    if (cmd === "voice_prefs") return { enabled: true };
+    if (cmd === "voice_lookup") return { id: retryId, status: "ready", text: "saved" };
+    if (cmd === "summarize_voice") return { summary: "recovered" };
+  } } },
+  Date: class extends Date { static now() { return retryClock; } },
+  setInterval: () => 1, clearInterval() {}, clearTimeout() {}, setTimeout(fn) { retryTimers.push(fn); return retryTimers.length; },
+  Blob, Uint8Array, TextEncoder, Promise,
+};
+retryLive.window = retryLive;
+runInNewContext(source, retryLive);
+await new Promise(resolve => setImmediate(resolve));
+const retriedSummary = retryLive.__whatrustVoiceSummarize(retryId);
+let retryResult;
+retriedSummary.then(value => { retryResult = value; });
+await new Promise(resolve => setImmediate(resolve));
+retryClock = 5001;
+for (let n = 0; n < 10 && retryResult === undefined && retryTimers.length; n++) {
+  retryTimers.shift()();
+  await new Promise(resolve => setImmediate(resolve));
+}
+assert(retryResult === "recovered" && retryLookups === 2, "a transient synchronous lookup failure is retried and summarized");
 
 if (failures) {
   console.error(`\n${failures} failed`);

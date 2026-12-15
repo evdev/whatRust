@@ -349,6 +349,8 @@ pub fn run() {
             voice::transcribe_voice,
             voice::transcribe_video,
             voice::summarize_voice,
+            voice::summarize_message,
+            voice::message_summaries,
             voice::voice_transcripts,
             voice::search_transcripts,
             chat_summary::chat_summary_consent,

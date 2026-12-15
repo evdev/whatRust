@@ -571,6 +571,7 @@
       ? view.translation : "";
     var signature = [
       view.status || "",
+      view.media || "",
       view.text || "",
       translation || "",
       view.summary || "",
@@ -616,12 +617,12 @@
       if (translation) addText(translation, true);
       if (view.notice) addText(explain(view.notice), true);
       addSummary(view.summary);
-      addButton(
-        view.summaryStatus === "loading" ? L("Resumindo…", "Summarizing…") : L("Resumir", "Summarize"),
-        function () {
-          if (typeof root.__whatrustVoiceSummarize === "function") root.__whatrustVoiceSummarize(view.id);
-        }
-      );
+      if (view.summaryStatus === "loading") addText(L("Resumindo…", "Summarizing…"), true);
+      if (view.media === "video") {
+        addButton(L("Resumir", "Summarize"), function () {
+          if (typeof root.__whatrustVoiceSummarize === "function") root.__whatrustVoiceSummarize(view.id).catch(function () {});
+        });
+      }
       if (summaryPoints(view.summary).length) {
         addButton(L("Adicionar à lista de tarefas", "Add to To-Do"), function () {
           if (typeof root.__whatrustTodoFromVoice === "function") {
@@ -736,6 +737,7 @@
   var retryCount = Object.create(null);
   var retryToken = Object.create(null);
   var translationRequests = Object.create(null);
+  var summaryRequests = Object.create(null);
   var armed = false;
   var scheduled = false;
   function invoke(cmd, args) {
@@ -936,21 +938,54 @@
     paint(id);
   }
 
-  root.__whatrustVoiceSummarize = function (id) {
-    var view = known[id];
-    if (!view || view.status !== "ready" || view.summaryStatus === "loading") return;
-    view.summaryStatus = "loading";
-    paint(id);
-    invoke("summarize_voice", { id: id }).then(function (result) {
-      view.summary = result && result.summary ? result.summary : "";
-      view.summaryStatus = "ready";
-      view.notice = "";
-      paint(id);
-    }).catch(function (error) {
-      view.summaryStatus = "error";
-      view.notice = String(error && error.message ? error.message : error);
-      paint(id);
+  root.__whatrustVoiceMessageId = messageIdOf;
+  root.__whatrustVoiceSummarize = function (id, row) {
+    if (!isMessageId(id)) return Promise.reject(new Error("bad_id"));
+    if (row && row.isConnected !== false) anchors[id] = row;
+    if (summaryRequests[id]) return summaryRequests[id];
+    if (known[id] && known[id].status === "error" && prefs.enabled) {
+      delete known[id];
+      delete retryAt[id];
+      queue.forget(id);
+    }
+    var started = Date.now();
+    var request = new Promise(function (resolve, reject) {
+      function waitForTranscript() {
+        var view = known[id];
+        if (view && (view.status === "error" || view.skip)) {
+          reject(new Error(view.notice || "no_transcript"));
+          return;
+        }
+        if (!view || view.status !== "ready") {
+          var elapsed = Date.now() - started;
+          if ((!view && elapsed > 30000) || elapsed > 11100000) {
+            reject(new Error("no_transcript"));
+            return;
+          }
+          if (!view && prefs.enabled && chatApiReady(root.WPP) && !checking[id] && !(retryAt[id] > Date.now())) consider(id);
+          setTimeout(waitForTranscript, 500);
+          return;
+        }
+        view.summaryStatus = "loading";
+        paint(id);
+        invoke("summarize_voice", { id: id }).then(function (result) {
+          view.summary = result && result.summary ? result.summary : "";
+          view.summaryStatus = "ready";
+          view.notice = "";
+          paint(id);
+          resolve(view.summary);
+        }).catch(function (error) {
+          view.summaryStatus = "error";
+          view.notice = String(error && error.message ? error.message : error);
+          paint(id);
+          reject(error);
+        });
+      }
+      waitForTranscript();
     });
+    summaryRequests[id] = request;
+    request.then(function () { delete summaryRequests[id]; }, function () { delete summaryRequests[id]; });
+    return request;
   };
 
   function messageTime(msg) {
@@ -1004,7 +1039,9 @@
     }
     checking[id] = true;
     var at = 0;
-    var message = incoming ? Promise.resolve(incoming) : root.WPP.chat.getMessageById(id);
+    var message = incoming ? Promise.resolve(incoming) : Promise.resolve().then(function () {
+      return root.WPP.chat.getMessageById(id);
+    });
     message.then(function (msg) {
       at = messageTime(msg);
       if (isVideoMessage(msg)) {
@@ -1111,7 +1148,7 @@
       }
       var state = queue.state(id);
       var video = videoQueue.state(id);
-      if (state === "queued" || state === "run" || video === "queued" || video === "run") busy[id] = true;
+      if (state === "queued" || state === "run" || video === "queued" || video === "run" || summaryRequests[id]) busy[id] = true;
     });
     retainVisible(known, anchors, connected, busy, released);
     // `checking` means a fetch is in flight. Dropping it would start a second
