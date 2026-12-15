@@ -336,6 +336,7 @@ macro_rules! account_webview {
             ))
             .initialization_script(include_str!("../resources/calendar-chrono.js"))
             .initialization_script(include_str!("../resources/calendar-actions.js"))
+            .initialization_script(include_str!("../resources/context-menu-bounds.js"))
             .initialization_script(include_str!("../resources/message-actions.js"))
             .initialization_script(include_str!("../resources/quick-reply.js"))
             // To-do list: a button under the account switcher, message capture,

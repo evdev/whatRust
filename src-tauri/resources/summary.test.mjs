@@ -217,6 +217,19 @@ function coversMenu(place, rect) {
 function onScreen(place, viewW, viewH) {
   return place.left >= 8 && place.top >= 8 && place.left + place.width <= viewW - 8 && place.top + place.height <= viewH - 8;
 }
+// Large or displaced native menus and very small windows must never push the
+// companion outside the viewport, including after the window is resized.
+for (const [rect, width, height] of [
+  [{ left: 0, top: 0, right: 300, bottom: 320 }, 300, 320],
+  [{ left: -400, top: -200, right: -100, bottom: 400 }, 300, 200],
+  [{ left: 500, top: 500, right: 800, bottom: 800 }, 100, 70],
+  [{ left: 0, top: 0, right: 20, bottom: 20 }, 12, 10],
+]) {
+  const place = api.placeBesideMenu(rect, 280, 220, width, height);
+  assert(place.left >= 0 && place.top >= 0 && place.left + place.width <= width && place.top + place.height <= height,
+    "companion remains inside the viewport for " + JSON.stringify({ rect, width, height, place }));
+  assert(place.width > 1, "the companion remains usable when there is no space beside the menu");
+}
 const rightMenu = { left: 900, top: 48, right: 1160, bottom: 760, width: 260, height: 712 };
 const besideRight = api.placeBesideMenu(rightMenu, 280, 220, 1280, 800);
 assert(besideRight.side === "left", "a header menu on the right opens the summary to its left");

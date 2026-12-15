@@ -699,19 +699,19 @@
   // whenever the menu is tall or close to the top or bottom of the window.
   function placeBesideMenu(rect, prefWidth, height, viewW, viewH) {
     var gap = 8;
-    var margin = 8;
+    viewW = Math.max(1, +viewW || 800);
+    viewH = Math.max(1, +viewH || 800);
+    var margin = Math.min(8, Math.floor((Math.min(viewW, viewH) - 1) / 2));
     var minWidth = 140;
-    viewW = viewW || 800;
-    viewH = viewH || 800;
     var leftEdge = +rect.left || 0;
     var topEdge = +rect.top || 0;
     var rightEdge = rect.right != null ? +rect.right : leftEdge + (+rect.width || 0);
     var bottomEdge = rect.bottom != null ? +rect.bottom : topEdge + (+rect.height || 0);
     var spaceLeft = leftEdge - gap - margin;
     var spaceRight = viewW - margin - (rightEdge + gap);
-    var maxHeight = Math.max(48, viewH - margin * 2);
+    var maxHeight = Math.max(1, viewH - margin * 2);
     height = Math.min(Math.max(+height || 48, 1), maxHeight);
-    prefWidth = Math.min(Math.max(+prefWidth || 240, minWidth), Math.max(minWidth, viewW - margin * 2));
+    prefWidth = Math.min(Math.max(+prefWidth || 240, 1), Math.max(1, viewW - margin * 2));
     var sides = spaceRight >= spaceLeft
       ? [{ side: "right", room: spaceRight }, { side: "left", room: spaceLeft }]
       : [{ side: "left", room: spaceLeft }, { side: "right", room: spaceRight }];
@@ -751,9 +751,19 @@
     }
     if (!chosen) {
       var room = Math.max(0, sides[0].room);
-      var slim = Math.min(prefWidth, room);
-      chosen = boxFor(sides[0].side, slim > 0 ? slim : 1);
+      if (room >= Math.min(80, prefWidth)) {
+        chosen = boxFor(sides[0].side, Math.min(prefWidth, room));
+      } else {
+        // When the native menu fills the window, keep the actions usable even
+        // though some overlap is unavoidable.
+        chosen = { left: Math.max(margin, Math.min(leftEdge, viewW - margin - prefWidth)),
+          top: Math.max(margin, Math.min(topEdge, viewH - margin - height)),
+          width: prefWidth, height: height, side: "overlap" };
+      }
     }
+    // The anchor itself may already be outside the viewport after a resize.
+    chosen.left = Math.max(margin, Math.min(chosen.left, viewW - margin - chosen.width));
+    chosen.top = Math.max(margin, Math.min(chosen.top, viewH - margin - chosen.height));
     return {
       left: Math.round(chosen.left),
       top: Math.round(chosen.top),
@@ -767,7 +777,7 @@
     var viewW = root.innerWidth || 800;
     var viewH = root.innerHeight || 800;
     var pref = 280;
-    companion.style.maxHeight = Math.max(48, viewH - 16) + "px";
+    companion.style.maxHeight = Math.max(1, viewH - 16) + "px";
     companion.style.overflowY = "auto";
     companion.style.width = pref + "px";
     companion.style.display = "block";
@@ -888,7 +898,7 @@
     }
     if (!pending.pinned) return;
     var mode = companion.getAttribute("data-mode");
-    var pinKey = [pending.pinned.left, pending.pinned.top, pending.pinned.bottom, pending.pinned.width].join(":");
+    var pinKey = [pending.pinned.left, pending.pinned.top, pending.pinned.bottom, pending.pinned.width, root.innerWidth, root.innerHeight].join(":");
     if (pending.placed && mode === pending.mode && pending.pinKey === pinKey) return;
     if (mode !== pending.mode) {
       fillCompanion(pending.mode);

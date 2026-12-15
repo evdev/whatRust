@@ -3870,7 +3870,7 @@
     }
     if (!chosen) {
       var room = Math.max(0, sides[0].room);
-      if (room >= 1) {
+      if (room >= Math.min(80, prefWidth)) {
         chosen = boxFor(sides[0].side, Math.min(prefWidth, room));
       } else {
         // When the native menu fills the window, keep the actions usable even

@@ -99,6 +99,8 @@ activeMenu.closest = () => null;
 scheduled.shift()();
 scheduled.shift()();
 assert.equal(panel.children.length, 1);
+assert.equal(panel.style.maxWidth, "calc(100vw - 16px)", "message actions are constrained to the viewport width");
+assert.equal(panel.style.maxHeight, "calc(100vh - 16px)", "message actions are constrained to the viewport height");
 assert.deepEqual(panel.children.map(child => child.textContent), ["Open dialer"]);
 panel.children[0].handlers.pointerdown({ type: "pointerdown", button: 0, preventDefault() {}, stopPropagation() {} });
 assert.deepEqual(opened, ["tel:+13035550123"]);

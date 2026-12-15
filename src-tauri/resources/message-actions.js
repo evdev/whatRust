@@ -355,7 +355,7 @@
     panel.id = "__whatrust_message_actions";
     panel.setAttribute("role", "group");
     panel.setAttribute("aria-label", label("Ações de mensagem", "Message actions"));
-    Object.assign(panel.style, { position: "fixed", zIndex: "2147483647", display: "flex", gap: "4px", padding: "6px", borderRadius: "8px", background: "#233138", boxShadow: "0 2px 8px #0007" });
+    Object.assign(panel.style, { position: "fixed", zIndex: "2147483647", display: "flex", gap: "4px", padding: "6px", borderRadius: "8px", background: "#233138", boxShadow: "0 2px 8px #0007", boxSizing: "border-box", maxWidth: "calc(100vw - 16px)", maxHeight: "calc(100vh - 16px)", overflow: "auto" });
     function button(text, action) {
       var element = document.createElement("button");
       element.type = "button";
@@ -455,6 +455,7 @@
     timer = setTimeout(findMenu, 50);
   }, true);
   document.addEventListener("scroll", function () { if (panel) close(); }, true);
+  if (window.addEventListener) window.addEventListener("resize", function () { if (panel) close(); });
   document.addEventListener("keydown", function (event) { if (event.key === "Escape") close(); }, true);
   new MutationObserver(function (changes) {
     if (anchor && (!anchor.isConnected || !anchor.getClientRects().length || window.__whatrustLocked || document.documentElement.getAttribute("data-wr-privacy") === "on")) close();
