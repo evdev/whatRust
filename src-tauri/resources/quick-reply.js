@@ -2,7 +2,7 @@
 (function () {
   "use strict";
   if (location.origin !== "https://web.whatsapp.com") return;
-  var button = null, row = null, message = null, reactionControl = null, messageId = "", hideTimer = 0, probeTimer = 0;
+  var button = null, row = null, message = null, reactionControl = null, forwardControl = null, messageId = "", hideTimer = 0, probeTimer = 0;
   var reactionSelector = '[aria-label], [title], [data-icon]';
   var reactionLabel = /^(?:react(?: to message)?|reagir(?: (?:à|a|ao) mensagem)?)$/i;
 
@@ -36,7 +36,7 @@
   function hide() {
     clearTimeout(hideTimer); clearTimeout(probeTimer);
     if (button) button.style.display = "none";
-    row = null; message = null; reactionControl = null; messageId = "";
+    row = null; message = null; reactionControl = null; forwardControl = null; messageId = "";
   }
   function createButton() {
     if (button) return;
@@ -99,6 +99,28 @@
     var b = body.getBoundingClientRect(), r = reaction.getBoundingClientRect();
     return (r.left + r.right) / 2 < (b.left + b.right) / 2;
   }
+  function avoidForwardButton(left, top, direction) {
+    var main = document.getElementById("main");
+    if (!main) return { left: left, top: top };
+    var nodes = main.querySelectorAll(reactionSelector);
+    for (var i = 0; i < nodes.length; i++) {
+      var node = nodes[i];
+      var label = text(node, "aria-label") + " " + text(node, "title");
+      var icon = text(node, "data-icon");
+      if (!/\bforward(?: media| message)?\b|\bencaminhar\b/.test(label) && !/forward/.test(icon)) continue;
+      var control = node.closest('button, [role="button"]') || node;
+      var rect = control.getBoundingClientRect();
+      var style = window.getComputedStyle(control);
+      if (!rect.width || !rect.height || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") continue;
+      if (left < rect.right && left + 32 > rect.left && top < rect.bottom && top + 32 > rect.top) {
+        forwardControl = control;
+        var shifted = direction < 0 ? rect.left - 36 : rect.right + 4;
+        if (shifted >= 0 && shifted + 32 <= window.innerWidth) left = shifted;
+        else top = rect.top >= 36 ? rect.top - 36 : rect.bottom + 4;
+      }
+    }
+    return { left: left, top: top };
+  }
   function position(container, msg, attempts) {
     if (row !== container || message !== msg) return;
     if (blocked() || !container.isConnected || !msg.isConnected || msg.getAttribute("data-id") !== messageId) { hide(); return; }
@@ -110,9 +132,12 @@
     createButton();
     reactionControl = reaction;
     colorButton(reaction);
+    forwardControl = null;
     var rect = reaction.getBoundingClientRect();
-    button.style.left = (outgoing(container, msg, reaction) ? rect.left - 36 : rect.right + 4) + "px";
-    button.style.top = (rect.top + (rect.height - 32) / 2) + "px";
+    var direction = outgoing(container, msg, reaction) ? -1 : 1;
+    var location = avoidForwardButton(direction < 0 ? rect.left - 36 : rect.right + 4, rect.top + (rect.height - 32) / 2, direction);
+    button.style.left = location.left + "px";
+    button.style.top = location.top + "px";
     button.style.display = "flex";
   }
   function openReply(msg) {
@@ -126,6 +151,7 @@
   }
   function inHoverArea(target) {
     return !!target && ((row && row.contains(target)) || (reactionControl && reactionControl.contains(target))
+      || (forwardControl && forwardControl.contains(target))
       || (button && button.contains(target)));
   }
   function scheduleHide() {
@@ -135,7 +161,8 @@
   document.addEventListener("mouseover", function (event) {
     var target = event.target;
     if (!target || !target.closest || blocked()) { hide(); return; }
-    if ((button && button.contains(target)) || (reactionControl && reactionControl.contains(target))) {
+    if ((button && button.contains(target)) || (reactionControl && reactionControl.contains(target))
+        || (forwardControl && forwardControl.contains(target))) {
       clearTimeout(hideTimer); return;
     }
     if (!target.closest('#main')) return;
