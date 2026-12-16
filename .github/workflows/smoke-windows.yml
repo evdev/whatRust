@@ -13,12 +13,34 @@ on:
         description: "Release to test, e.g. v0.6.5 (empty = latest)"
         required: false
         default: ""
+      defender_only:
+        description: "Scan all four Windows release packages with Defender without installing"
+        type: boolean
+        default: false
   push:
     paths:
       - .github/workflows/smoke-windows.yml
 
 jobs:
+  defender:
+    if: inputs.defender_only
+    # GitHub's Windows 11 image keeps Defender enabled. Scanning does not
+    # require executing either architecture's binaries.
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Scan published Windows installers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.version }}
+        run: scripts/Test-WindowsReleaseDefender.ps1
+
   smoke:
+    if: "!inputs.defender_only"
     # ARM64 is on-demand only. The condition is on each step: a job-level `if`
     # cannot read `matrix`, and that rejected the whole workflow before it ran.
     # A push of this file still smokes the x64 release. The ARM64 installer is
