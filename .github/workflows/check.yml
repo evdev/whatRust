@@ -111,7 +111,7 @@ jobs:
 
       - name: quick reply tests
         if: matrix.js
-        run: node src-tauri/resources/quick-reply.test.mjs
+        run: node --test src-tauri/resources/quick-reply.test.mjs src-tauri/resources/quick-reply.browser.test.mjs
 
       - name: todo.js tests — message capture, rail, filters
         if: matrix.js

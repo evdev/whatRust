@@ -45,8 +45,16 @@
     button.id = "__whatrust_quick_reply";
     button.title = window.__WR_LANG === "en" ? "Reply" : "Responder";
     button.setAttribute("aria-label", button.title);
-    button.innerHTML = '<svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" fill="currentColor"><path d="M10 9V5l-7 7 7 7v-4c5 0 8.5 1.6 11 5-1-5-4-10-11-11z"/></svg>';
-    button.style.cssText = "position:fixed;z-index:9999;display:none;align-items:center;justify-content:center;width:32px;height:32px;padding:6px;border:0;border-radius:50%;background:var(--panel-background, #fff);color:var(--icon, #54656f);cursor:pointer;box-shadow:0 1px 3px #0003";
+    var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.style.cssText = "display:block;width:20px;height:20px;flex:none";
+    var path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+    path.setAttribute("d", "M10 9V5l-7 7 7 7v-4c5 0 8.5 1.6 11 5-1-5-4-10-11-11z");
+    path.style.cssText = "fill:currentColor !important";
+    svg.appendChild(path);
+    button.appendChild(svg);
+    button.style.cssText = "position:fixed;z-index:9999;display:none;align-items:center;justify-content:center;width:32px;height:32px;padding:6px;border:0;border-radius:50%;background:#fff;color:#54656f;cursor:pointer;box-shadow:0 1px 3px #0003";
     button.addEventListener("mouseenter", function () { clearTimeout(hideTimer); });
     button.addEventListener("mouseleave", function (event) {
       if (!inHoverArea(event.relatedTarget)) scheduleHide();
@@ -59,6 +67,26 @@
       hide();
     });
     document.documentElement.appendChild(button);
+    if (typeof MutationObserver === "function") {
+      var themeObserver = new MutationObserver(function () { if (reactionControl) colorButton(reactionControl); });
+      [document.documentElement, document.body, document.getElementById("app")].forEach(function (node) {
+        if (node) themeObserver.observe(node, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
+      });
+    }
+  }
+  function colorButton(reaction) {
+    // Resolve WhatsApp's theme variables where they are defined, rather than
+    // on the document root where the fixed-position shortcut is mounted.
+    var style = window.getComputedStyle(reaction);
+    var background = style.getPropertyValue("--panel-background").trim();
+    var icon = style.getPropertyValue("--icon").trim();
+    var header = document.querySelector("#main header");
+    var rgb = header && (window.getComputedStyle(header).backgroundColor || "").match(/[\d.]+/g);
+    if (rgb && rgb.length > 3 && +rgb[3] === 0) rgb = null;
+    var dark = rgb && rgb.length >= 3 && (+rgb[0] + +rgb[1] + +rgb[2]) < 450;
+    if (!rgb && window.matchMedia) dark = window.matchMedia("(prefers-color-scheme: dark)").matches;
+    button.style.background = background || (dark ? "#202c33" : "#fff");
+    button.style.color = icon || (dark ? "#aebac1" : "#54656f");
   }
   function outgoing(container, msg, reaction) {
     if (container.matches('.message-out') || container.querySelector('.message-out') || msg.closest('.message-out')) return true;
@@ -81,6 +109,7 @@
     }
     createButton();
     reactionControl = reaction;
+    colorButton(reaction);
     var rect = reaction.getBoundingClientRect();
     button.style.left = (outgoing(container, msg, reaction) ? rect.left - 36 : rect.right + 4) + "px";
     button.style.top = (rect.top + (rect.height - 32) / 2) + "px";

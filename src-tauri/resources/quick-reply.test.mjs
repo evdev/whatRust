@@ -54,12 +54,14 @@ function element(attributes = {}, rect = {}) {
 const document = {
   documentElement: element(),
   createElement(tag) { return shortcut = element({ tag }); },
+  createElementNS(_namespace, tag) { return element({ tag }); },
+  querySelector() { return null; },
   getElementById(id) { return this.documentElement.querySelector("#" + id); },
   addEventListener(type, fn) { listeners[type] = fn; }
 };
 const window = {
   __WR_LANG: "en",
-  getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+  getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", getPropertyValue: () => "" }),
   addEventListener() {}
 };
 vm.runInNewContext(source, {
@@ -106,6 +108,8 @@ incoming.wrapper.appendChild(incoming.reaction);
 move(null, incoming.text);
 runTimers();
 assert.equal(shortcut.style.display, "flex", "finds a reaction outside the accessible row");
+assert.match(shortcut.children[0].children[0].style.cssText, /fill:currentColor/, "the reply icon follows the theme color");
+assert.match(shortcut.style.cssText, /background:#fff/, "the icon has a contrasting background");
 assert.equal(shortcut.style.left, "136px", "incoming Reply sits to the right of React");
 assert.equal(shortcut.style.top, "40px");
 move(incoming.text, incoming.reaction);
