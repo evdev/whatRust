@@ -34,6 +34,17 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+      - name: Enable Defender cloud lookups on the runner
+        shell: pwsh
+        run: |
+          try {
+            Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent NeverSend -ErrorAction Stop
+            if ((Get-MpPreference).MAPSReporting -ne 2) {
+              Write-Warning 'The runner did not enable Defender cloud lookups'
+            }
+          } catch {
+            Write-Warning "The runner could not enable Defender cloud lookups: $_"
+          }
       - name: Download published Windows installers
         id: download
         shell: pwsh
