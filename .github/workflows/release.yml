@@ -239,8 +239,6 @@ jobs:
     if: needs.prepare.outputs.tag != ''
     needs: [prepare, build, flatpak]
     runs-on: ubuntu-24.04
-    outputs:
-      release-id: ${{ steps.assets.outputs.release-id }}
     permissions:
       contents: write
     steps:
@@ -255,7 +253,6 @@ jobs:
       # download is exactly what was hashed, and upload it BEFORE publishing:
       # `releases/latest` must never point at a release without SHA256SUMS.
       - name: Upload Flatpaks and SHA256SUMS to the draft
-        id: assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -298,22 +295,35 @@ jobs:
           (cd release-assets && sha256sum -- * > SHA256SUMS)
           echo "--- SHA256SUMS ---"; cat release-assets/SHA256SUMS
           gh release upload "$RELEASE_TAG" release-assets/SHA256SUMS --clobber
-          echo "release-id=$rid" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-release-assets
+          path: |
+            release-assets/SHA256SUMS
+            release-assets/*-setup.exe
+            release-assets/*.msi
+          if-no-files-found: error
+          retention-days: 1
 
   scan-windows-release:
     name: Scan Windows release assets with Defender
-    needs: stage-release-assets
+    needs: [prepare, stage-release-assets]
     runs-on: windows-11-arm
     timeout-minutes: 15
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-release-assets
+          path: windows-release-assets
       - shell: pwsh
         env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_ID: ${{ needs.stage-release-assets.outputs.release-id }}
-        run: scripts/Test-WindowsReleaseDefender.ps1
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: scripts/Test-WindowsReleaseDefender.ps1 -AssetDirectory windows-release-assets
 
   publish-release:
     needs: [prepare, scan-windows-release]

@@ -1,13 +1,22 @@
+param([string]$AssetDirectory)
+
 $ErrorActionPreference = 'Stop'
 
 $repo = $env:GITHUB_REPOSITORY
-$releasePath = if ($env:RELEASE_ID) { $env:RELEASE_ID }
-    elseif ($env:RELEASE_TAG) { "tags/$($env:RELEASE_TAG)" }
-    else { 'latest' }
-$response = gh api "repos/$repo/releases/$releasePath"
-if ($LASTEXITCODE -ne 0) { throw "Could not resolve release $releasePath" }
-$release = $response | ConvertFrom-Json
-$version = $release.tag_name.TrimStart('v')
+$tag = $env:RELEASE_TAG
+if ($AssetDirectory) {
+    if (-not $tag) { throw 'A release tag is required when scanning staged assets' }
+    $directory = (Resolve-Path -LiteralPath $AssetDirectory).Path
+} else {
+    $releasePath = if ($tag) { "tags/$tag" } else { 'latest' }
+    $response = gh api "repos/$repo/releases/$releasePath"
+    if ($LASTEXITCODE -ne 0) { throw "Could not resolve release $releasePath" }
+    $release = $response | ConvertFrom-Json
+    $tag = $release.tag_name
+    $directory = Join-Path $env:RUNNER_TEMP 'whatrust-defender'
+    $null = New-Item -ItemType Directory -Path $directory
+}
+$version = $tag.TrimStart('v')
 
 $status = Get-MpComputerStatus
 if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or $status.AMRunningMode -ne 'Normal') {
@@ -26,14 +35,15 @@ $scanner = Get-ChildItem $platform -Directory -ErrorAction SilentlyContinue |
     Select-Object -First 1
 if (-not $scanner) { $scanner = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe' }
 
-$directory = Join-Path $env:RUNNER_TEMP 'whatrust-defender'
-$null = New-Item -ItemType Directory -Path $directory
-$started = Get-Date
+# The workflow can download staged assets before this script starts.
+$started = (Get-Date).AddMinutes(-15)
 
 function Get-ReleaseAsset($name) {
+    $path = Join-Path $directory $name
+    if ($AssetDirectory) { return $path }
+
     $asset = @($release.assets | Where-Object name -ceq $name)
     if ($asset.Count -ne 1) { throw "Expected one release asset named $name" }
-    $path = Join-Path $directory $name
     gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$($asset[0].id)" > $path
     if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $path).Length -ne $asset[0].size) {
         throw "Incomplete download of $name"
@@ -69,6 +79,6 @@ try {
     $detections = $events | Where-Object { $_.Message -like "*$directory*" }
     if ($detections) {
         $detections | Select-Object TimeCreated, Id, Message | Format-List
-        throw 'Real-time Defender reported a detection in the release download directory'
+        throw 'Real-time Defender reported a detection in the release asset directory'
     }
 }
