@@ -1,17 +1,22 @@
 $ErrorActionPreference = 'Stop'
 
-$tag = $env:RELEASE_TAG
-if (-not $tag) {
-    $tag = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
-    if ($LASTEXITCODE -ne 0 -or -not $tag) { throw 'Could not resolve the latest release' }
-}
+$repo = $env:GITHUB_REPOSITORY
+$releasePath = if ($env:RELEASE_ID) { $env:RELEASE_ID }
+    elseif ($env:RELEASE_TAG) { "tags/$($env:RELEASE_TAG)" }
+    else { 'latest' }
+$response = gh api "repos/$repo/releases/$releasePath"
+if ($LASTEXITCODE -ne 0) { throw "Could not resolve release $releasePath" }
+$release = $response | ConvertFrom-Json
+$version = $release.tag_name.TrimStart('v')
 
 $status = Get-MpComputerStatus
-$status | Select-Object AMRunningMode, AntivirusEnabled, RealTimeProtectionEnabled,
-    AMEngineVersion, AntivirusSignatureVersion | Format-List
-if (-not $status.AntivirusEnabled -or $status.AMRunningMode -ne 'Normal') {
-    throw 'Microsoft Defender Antivirus is not active on this runner'
+if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or $status.AMRunningMode -ne 'Normal') {
+    throw 'Microsoft Defender Antivirus and real-time protection must be active'
 }
+Update-MpSignature
+Get-MpComputerStatus | Select-Object AMEngineVersion, AntivirusSignatureVersion | Format-List
+Get-MpPreference | Select-Object MAPSReporting, CloudBlockLevel | Format-List
+
 $platform = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
 $scanner = Get-ChildItem $platform -Directory -ErrorAction SilentlyContinue |
     Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+(-\d+)?$' } |
@@ -22,17 +27,26 @@ $scanner = Get-ChildItem $platform -Directory -ErrorAction SilentlyContinue |
 if (-not $scanner) { $scanner = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe' }
 
 $directory = Join-Path $env:RUNNER_TEMP 'whatrust-defender'
+$null = New-Item -ItemType Directory -Path $directory
 $started = Get-Date
-try {
-    gh release download $tag --repo $env:GITHUB_REPOSITORY --dir $directory `
-        --pattern SHA256SUMS --pattern '*-setup.exe' --pattern '*.msi'
-    if ($LASTEXITCODE -ne 0) { throw "Could not download the Windows packages for $tag" }
 
-    $checksums = Get-Content (Join-Path $directory 'SHA256SUMS')
+function Get-ReleaseAsset($name) {
+    $asset = @($release.assets | Where-Object name -ceq $name)
+    if ($asset.Count -ne 1) { throw "Expected one release asset named $name" }
+    $path = Join-Path $directory $name
+    gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$($asset[0].id)" > $path
+    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $path).Length -ne $asset[0].size) {
+        throw "Incomplete download of $name"
+    }
+    $path
+}
+
+try {
+    $checksums = Get-Content (Get-ReleaseAsset 'SHA256SUMS')
     $failed = @()
     foreach ($suffix in 'x64-setup.exe', 'arm64-setup.exe', 'x64_en-US.msi', 'arm64_en-US.msi') {
-        $name = "whatRust_$($tag.TrimStart('v'))_$suffix"
-        $path = Join-Path $directory $name
+        $name = "whatRust_${version}_$suffix"
+        $path = Get-ReleaseAsset $name
         $entry = $checksums | Where-Object { $_ -match "^([a-fA-F0-9]{64})  $([regex]::Escape($name))$" }
         $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
         if (@($entry).Count -ne 1 -or $hash -ne $entry.Substring(0, 64)) {
