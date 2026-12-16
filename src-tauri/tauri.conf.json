@@ -25,6 +25,7 @@
   },
   "bundle": {
     "active": true,
+    "publisher": "Efraim Vaynman",
     "resources": ["resources/schedule-pdf-vendor.LICENSE"],
     "targets": [
       "deb",
