@@ -13,12 +13,62 @@ on:
         description: "Release to test, e.g. v0.6.5 (empty = latest)"
         required: false
         default: ""
+      defender_only:
+        description: "Scan all four Windows release packages with Defender without installing"
+        type: boolean
+        default: false
   push:
     paths:
       - .github/workflows/smoke-windows.yml
 
 jobs:
+  defender:
+    if: inputs.defender_only
+    # GitHub's Windows 11 image keeps Defender enabled. Scanning does not
+    # require executing either architecture's binaries.
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Enable Defender cloud lookups on the runner
+        shell: pwsh
+        run: |
+          try {
+            Set-MpPreference -MAPSReporting Advanced -SubmitSamplesConsent NeverSend -ErrorAction Stop
+            if ((Get-MpPreference).MAPSReporting -ne 2) {
+              Write-Warning 'The runner did not enable Defender cloud lookups'
+            }
+          } catch {
+            Write-Warning "The runner could not enable Defender cloud lookups: $_"
+          }
+      - name: Download published Windows installers
+        id: download
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.version }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          if (-not $tag) {
+            $tag = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
+            if ($LASTEXITCODE -ne 0 -or -not $tag) { throw 'Could not resolve the latest release' }
+          }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --dir windows-release-assets `
+            --pattern SHA256SUMS --pattern '*-setup.exe' --pattern '*.msi'
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the Windows installers for $tag" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Scan published Windows installers
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.download.outputs.tag }}
+        run: scripts/Test-WindowsReleaseDefender.ps1 -AssetDirectory windows-release-assets
+
   smoke:
+    if: "!inputs.defender_only"
     # ARM64 is on-demand only. The condition is on each step: a job-level `if`
     # cannot read `matrix`, and that rejected the whole workflow before it ran.
     # A push of this file still smokes the x64 release. The ARM64 installer is

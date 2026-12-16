@@ -128,7 +128,7 @@ jobs:
         with:
           # Only create a release for a version tag (pushed, or given to a manual
           # run); otherwise tagName is empty so it just builds (no release
-          # named after the branch). The draft is published by publish-flatpak.
+          # named after the branch). A draft must pass the release checks before publication.
           tagName: ${{ env.RELEASE_TAG }}
           releaseName: ${{ env.RELEASE_TAG != '' && format('whatRust {0}', env.RELEASE_TAG) || '' }}
           releaseBody: ${{ steps.notes.outputs.body }}
@@ -234,8 +234,8 @@ jobs:
           arch: ${{ matrix.variant.arch }}
           verbose: true
 
-  publish-flatpak:
-    name: Attach Flatpaks to release
+  stage-release-assets:
+    name: Stage and checksum release assets
     if: needs.prepare.outputs.tag != ''
     needs: [prepare, build, flatpak]
     runs-on: ubuntu-24.04
@@ -252,7 +252,7 @@ jobs:
       # (every platform's bundles plus the Flatpaks uploaded above), so what users
       # download is exactly what was hashed, and upload it BEFORE publishing:
       # `releases/latest` must never point at a release without SHA256SUMS.
-      - name: Upload Flatpak bundles, write SHA256SUMS and publish release
+      - name: Upload Flatpaks and SHA256SUMS to the draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -295,12 +295,51 @@ jobs:
           (cd release-assets && sha256sum -- * > SHA256SUMS)
           echo "--- SHA256SUMS ---"; cat release-assets/SHA256SUMS
           gh release upload "$RELEASE_TAG" release-assets/SHA256SUMS --clobber
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: windows-release-assets
+          path: |
+            release-assets/SHA256SUMS
+            release-assets/*-setup.exe
+            release-assets/*.msi
+          if-no-files-found: error
+          retention-days: 1
 
-          # Publishing also creates the tag when a manual run cut the release.
-          gh release edit "$RELEASE_TAG" --draft=false --latest
+  scan-windows-release:
+    name: Scan Windows release assets with Defender
+    needs: [prepare, stage-release-assets]
+    runs-on: windows-11-arm
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: windows-release-assets
+          path: windows-release-assets
+      - shell: pwsh
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: scripts/Test-WindowsReleaseDefender.ps1 -AssetDirectory windows-release-assets
+
+  publish-release:
+    needs: [prepare, scan-windows-release]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      # Publishing also creates the tag when a manual run cut the release.
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: gh release edit "$RELEASE_TAG" --draft=false --latest
 
   sync-release-installers:
-    needs: [prepare, publish-flatpak]
+    needs: [prepare, publish-release]
     if: needs.prepare.outputs.tag != ''
     uses: ./.github/workflows/sync-release-installers.yml
     permissions:
