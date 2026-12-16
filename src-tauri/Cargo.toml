@@ -76,6 +76,7 @@ windows = { version = "0.62", features = [
   "Win32_Globalization",
   "Win32_Media_Audio",
   "Win32_Graphics_Dwm",
+  "Win32_Graphics_Dxgi",
   "Win32_UI_Input_KeyboardAndMouse",
   "Media_Core",
   "Media_Playback",
@@ -87,6 +88,9 @@ windows-future = "0.3"
 # WinRT toasts raised directly so their result can be logged (notify.rs). Same
 # version the notification plugin already pulls in, so no new crate is vendored.
 tauri-winrt-notification = "0.8"
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+zip = { version = "9.4.1", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # macOS < 14 guard for data_store_identifier (per-account isolation). Already at

@@ -78,13 +78,6 @@ Var UpdateMode
 Var NoShortcutMode
 Var WixMode
 Var OldMainBinaryName
-Var WantTranscription
-Var TranscriptionCheckbox
-Var TranscriptionPageVisited
-Var WantFullModel
-Var FullModelCheckbox
-Var ReplaceCohere
-Var ReplaceCohereCheckbox
 
 Name "${PRODUCTNAME}"
 BrandingText "${COPYRIGHT}"
@@ -420,74 +413,6 @@ Var AppStartMenuFolder
 !endif
 !insertmacro MUI_PAGE_STARTMENU Application $AppStartMenuFolder
 
-; Optional transcription dependencies. Silent/passive installs never download
-; them unless /TRANSCRIBE is explicitly supplied on the command line.
-Page custom TranscriptionPage TranscriptionPageLeave
-Function TranscriptionPage
-  ${If} ${Silent}
-  ${OrIf} $PassiveMode = 1
-  ${OrIf} $UpdateMode = 1
-    Abort
-  ${EndIf}
-  !insertmacro MUI_HEADER_TEXT "$(wrTranscriptionTitle)" "$(wrTranscriptionSubtitle)"
-  nsDialogs::Create 1018
-  Pop $0
-  ${If} $0 == error
-    Abort
-  ${EndIf}
-  ${NSD_CreateLabel} 0 0 100% 58u "$(wrTranscriptionDescription)"
-  Pop $0
-  ${NSD_CreateCheckbox} 0 66u 100% 18u "$(wrTranscriptionCheckbox)"
-  Pop $TranscriptionCheckbox
-  ${If} $TranscriptionPageVisited != 1
-  ${OrIf} $WantTranscription = 1
-    ${NSD_Check} $TranscriptionCheckbox
-  ${EndIf}
-  StrCpy $TranscriptionPageVisited 1
-  ${NSD_OnClick} $TranscriptionCheckbox TranscriptionCheckboxChanged
-!if "${ARCH}" == "x64"
-  StrCpy $FullModelCheckbox ""
-  ${NSD_CreateCheckbox} 0 125u 100% 30u "$(wrTranscriptionReplace)"
-  Pop $ReplaceCohereCheckbox
-  ${If} $ReplaceCohere = 1
-    ${NSD_Check} $ReplaceCohereCheckbox
-  ${EndIf}
-  ; GetPhysicallyInstalledSystemMemory returns installed KiB, including memory
-  ; reserved by the GPU. Recheck this limit inside the setup helper as well.
-  System::Call 'kernel32::GetPhysicallyInstalledSystemMemory(*l .r1) i .r2'
-  ${If} $2 != 0
-    System::Int64Op $1 < 25165824
-    Pop $3
-    ${If} $3 == 0
-      ${NSD_CreateCheckbox} 0 90u 100% 30u "$(wrTranscriptionFullModel)"
-      Pop $FullModelCheckbox
-      ${If} $WantFullModel = 1
-        ${NSD_Check} $FullModelCheckbox
-      ${EndIf}
-    ${Else}
-      StrCpy $WantFullModel 0
-    ${EndIf}
-  ${Else}
-    StrCpy $WantFullModel 0
-  ${EndIf}
-!endif
-  nsDialogs::Show
-FunctionEnd
-Function TranscriptionCheckboxChanged
-  Pop $0
-  ${NSD_GetState} $TranscriptionCheckbox $WantTranscription
-FunctionEnd
-Function TranscriptionPageLeave
-  ${NSD_GetState} $TranscriptionCheckbox $WantTranscription
-!if "${ARCH}" == "x64"
-  ${If} $FullModelCheckbox != ""
-    ${NSD_GetState} $FullModelCheckbox $WantFullModel
-  ${EndIf}
-  ${NSD_GetState} $ReplaceCohereCheckbox $ReplaceCohere
-!endif
-  StrCpy $TranscriptionPageVisited 1
-FunctionEnd
-
 ; 7. Installation page
 !insertmacro MUI_PAGE_INSTFILES
 
@@ -559,45 +484,12 @@ FunctionEnd
 {{#each languages}}
 !insertmacro MUI_LANGUAGE "{{this}}"
 {{/each}}
-LangString wrTranscriptionTitle ${LANG_ENGLISH} "Transcription tools"
-LangString wrTranscriptionSubtitle ${LANG_ENGLISH} "Optional local voice and video transcription"
-LangString wrTranscriptionCheckbox ${LANG_ENGLISH} "Install transcription tools"
-LangString wrTranscriptionFailed ${LANG_ENGLISH} "whatRust was installed, but transcription setup did not finish. Check the installation details and run this installer again to retry."
-  LangString wrNpuTestFailed ${LANG_ENGLISH} "whatRust was installed, but the transcription test failed. Windows may have blocked GenieX, or the NPU or model may be unavailable. If Smart App Control blocked GenieX, use a fully signed GenieX release when available. Turning Smart App Control off reduces protection for the whole PC, and on some Windows versions re-enabling it may require a reset. After addressing the problem, retry Test NPU in whatRust Settings > Transcription.$\r$\n$\r$\nOpen Smart App Control settings?"
-  LangString wrOpenSecurityFailed ${LANG_ENGLISH} "Windows could not open that page. Open Windows Security > App & browser control > Smart App Control settings."
-LangString wrFluidVoiceNext ${LANG_ENGLISH} "Open FluidVoice, complete its model setup, and enable its local API before using transcription in whatRust."
-LangString wrTranscriptionTitle ${LANG_PORTUGUESEBR} "Ferramentas de transcrição"
-LangString wrTranscriptionSubtitle ${LANG_PORTUGUESEBR} "Transcrição local opcional de áudio e vídeo"
-LangString wrTranscriptionCheckbox ${LANG_PORTUGUESEBR} "Instalar ferramentas de transcrição"
-LangString wrTranscriptionFailed ${LANG_PORTUGUESEBR} "O whatRust foi instalado, mas a configuração da transcrição não terminou. Consulte os detalhes e execute este instalador novamente para tentar outra vez."
-  LangString wrNpuTestFailed ${LANG_PORTUGUESEBR} "O whatRust foi instalado, mas o teste de transcrição falhou. O Windows pode ter bloqueado o GenieX, ou a NPU ou o modelo podem estar indisponíveis. Se o Controle Inteligente de Aplicativos bloqueou o GenieX, use uma versão totalmente assinada quando estiver disponível. Desativar essa proteção reduz a segurança de todo o PC e, em algumas versões do Windows, reativá-la pode exigir uma redefinição. Depois tente Testar NPU em Configurações > Transcrição.$\r$\n$\r$\nAbrir as configurações do Controle Inteligente de Aplicativos?"
-  LangString wrOpenSecurityFailed ${LANG_PORTUGUESEBR} "O Windows não conseguiu abrir essa página. Abra Segurança do Windows > Controle de aplicativos e navegador > Configurações do Controle Inteligente de Aplicativos."
-LangString wrFluidVoiceNext ${LANG_PORTUGUESEBR} "Abra o FluidVoice, configure seu modelo e ative a API local antes de usar a transcrição no whatRust."
-!if "${ARCH}" == "arm64"
-  LangString wrTranscriptionDescription ${LANG_ENGLISH} "Installs Qualcomm GenieX CLI and Qwen3-ASR 0.6B Q8. Requires a supported Snapdragon NPU, an internet connection, and about 1.2 GiB of downloads. Existing installations and models are kept. You can also set this up later in Settings."
-  LangString wrTranscriptionDescription ${LANG_PORTUGUESEBR} "Instala o Qualcomm GenieX CLI e o Qwen3-ASR 0.6B Q8. Requer uma NPU Snapdragon compatível, internet e cerca de 1,2 GiB de downloads. Instalações e modelos existentes são mantidos. Também pode configurar depois."
-!else
-  LangString wrTranscriptionDescription ${LANG_ENGLISH} "Downloads and configures Cohere Transcribe 2 Nano for local transcription on the CPU (about 0.4 GB download). Requires internet and free disk space. Existing configurations are kept."
-  LangString wrTranscriptionDescription ${LANG_PORTUGUESEBR} "Baixa e configura o Cohere Transcribe 2 Nano para transcrição local na CPU (cerca de 0,4 GB). Requer internet e espaço livre. Configurações existentes são mantidas."
-  LangString wrTranscriptionFullModel ${LANG_ENGLISH} "Use the larger 2B model instead (requires a supported GPU; about 2.4 GB download)"
-  LangString wrTranscriptionFullModel ${LANG_PORTUGUESEBR} "Usar o modelo maior 2B (requer GPU compatível; download de cerca de 2,4 GB)"
-  LangString wrTranscriptionReplace ${LANG_ENGLISH} "Repair or replace existing transcription setup (downloads a new model and tests CUDA)"
-  LangString wrTranscriptionReplace ${LANG_PORTUGUESEBR} "Reparar ou substituir a configuração existente (baixa um novo modelo e testa CUDA)"
-!endif
 !insertmacro MUI_RESERVEFILE_LANGDLL
 {{#each language_files}}
   !include "{{this}}"
 {{/each}}
 
 Function .onInit
-  StrCpy $WantTranscription 0
-  StrCpy $WantFullModel 0
-  StrCpy $ReplaceCohere 0
-  StrCpy $FullModelCheckbox ""
-  ${GetOptions} $CMDLINE "/TRANSCRIBE" $R0
-  ${IfNot} ${Errors}
-    StrCpy $WantTranscription 1
-  ${EndIf}
   ${GetOptions} $CMDLINE "/P" $PassiveMode
   ${IfNot} ${Errors}
     StrCpy $PassiveMode 1
@@ -904,51 +796,6 @@ Section Install
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
     Call CreateOrUpdateDesktopShortcut
-  ${EndIf}
-
-  ${If} $WantTranscription = 1
-    DetailPrint "$(wrTranscriptionTitle)..."
-    SetDetailsView show
-    InitPluginsDir
-    File "/oname=$PLUGINSDIR\whatrust-transcription-setup.ps1" "${TRANSCRIPTION_SETUP_SOURCE}"
-    !if "${ARCH}" == "x64"
-      File "/oname=$PLUGINSDIR\cohere-setup.py" "${COHERE_SETUP_SOURCE}"
-      File "/oname=$PLUGINSDIR\cohere-packages.json" "${COHERE_PACKAGES_SOURCE}"
-      File "/oname=$PLUGINSDIR\cohere-asr-pilot.py" "${COHERE_WORKER_SOURCE}"
-      File "/oname=$PLUGINSDIR\prepare-cohere-directml-encoder.py" "${COHERE_PREPARE_SOURCE}"
-    !endif
-    StrCpy $1 "nano"
-    ${If} $WantFullModel = 1
-      StrCpy $1 "full"
-    ${EndIf}
-    StrCpy $2 ""
-    ${If} $ReplaceCohere = 1
-      StrCpy $2 "-ReplaceCohere"
-    ${EndIf}
-    nsExec::ExecToLog '"$SYSDIR\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$PLUGINSDIR\whatrust-transcription-setup.ps1" -Architecture "${ARCH}" -HelperDir "$PLUGINSDIR" -ModelPreference "$1" $2'
-    Pop $0
-    ${If} $0 != 0
-      ${If} $0 == 2
-        DetailPrint "$(wrNpuTestFailed)"
-      ${Else}
-        DetailPrint "$(wrTranscriptionFailed)"
-      ${EndIf}
-      ${If} ${Silent}
-      ${OrIf} $PassiveMode = 1
-        SetErrorLevel 1
-      ${Else}
-        ${If} $0 == 2
-          MessageBox MB_YESNO|MB_ICONEXCLAMATION "$(wrNpuTestFailed)" IDNO npu_security_done
-          ClearErrors
-          ExecShell "open" "windowsdefender://smartapp/"
-          IfErrors 0 npu_security_done
-          MessageBox MB_OK|MB_ICONEXCLAMATION "$(wrOpenSecurityFailed)"
-          npu_security_done:
-        ${Else}
-          MessageBox MB_OK|MB_ICONEXCLAMATION "$(wrTranscriptionFailed)"
-        ${EndIf}
-      ${EndIf}
-    ${EndIf}
   ${EndIf}
 
   !ifmacrodef NSIS_HOOK_POSTINSTALL

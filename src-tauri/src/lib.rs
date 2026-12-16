@@ -61,6 +61,8 @@ mod sync_status;
 mod theme;
 mod todo;
 mod transcript_store;
+#[cfg(windows)]
+mod transcription_setup;
 mod tray;
 mod ui_health;
 mod unread;
@@ -362,6 +364,9 @@ pub fn run() {
             voice::fluidvoice_status,
             voice::open_fluidvoice_windows,
             voice::geniex_download,
+            voice::setup_transcription,
+            voice::claim_transcription_offer,
+            voice::complete_transcription_offer,
             voice::geniex_test,
             voice::set_ai_key,
             voice::list_ai_models,
@@ -588,6 +593,10 @@ pub fn run() {
             // avoids waiting on the Windows UI loop while it is being created.
             let startup_handle = handle.clone();
             let open_settings = !start_hidden && args.iter().any(|a| a == "--settings");
+            #[cfg(windows)]
+            if !start_hidden && !lock_on_launch && !smoke_mode {
+                crate::transcription_setup::schedule_offer(handle);
+            }
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 let ui_handle = startup_handle.clone();

@@ -322,6 +322,9 @@ async function load() {
   document.getElementById("fluidvoice_port_row").hidden = hostGeniex || hostCohere;
   document.getElementById("geniex_install_row").hidden = !hostGeniex || hostCohere;
   document.getElementById("geniex_model_row").hidden = !hostGeniex || hostCohere;
+  document.getElementById("transcription_setup_row").hidden = s.platform !== "windows" || (!hostGeniex && !hostCohere) || (hostGeniex && hostCohere);
+  document.getElementById("transcription_model_choice_row").hidden = !hostCohere || hostGeniex;
+  document.getElementById("transcription_repair_row").hidden = !hostCohere || hostGeniex;
   // Title bar (Linux): auto hides it on tiling window managers like Hyprland.
   document.getElementById("theme").value = ["light", "dark"].includes(s.theme) ? s.theme : "system";
   document.getElementById("title_bar_row").hidden = s.platform !== "linux";
@@ -995,7 +998,7 @@ window.addEventListener("DOMContentLoaded", () => {
   }
   document.getElementById("mention_alert_sound").addEventListener("change", syncMentionAlert);
   document.getElementById("mention_alert_popup").addEventListener("change", syncMentionAlert);
-  load();
+  load().then(offerTranscriptionSetup).catch(e => flash(String(e), 6000));
   loadAccounts();
   loadLock();
   wireLock();
@@ -1138,6 +1141,7 @@ window.addEventListener("DOMContentLoaded", () => {
   aiBin.addEventListener("change", () => refreshCliModelCatalog(shownCli));
   standinBin.addEventListener("change", () => refreshCliModelCatalog(standinShown));
   document.getElementById("test_fluidvoice").addEventListener("click", testFluidVoice);
+  document.getElementById("setup_transcription").addEventListener("click", setupTranscription);
   document.getElementById("install_fluidvoice").addEventListener("click", () => {
     offerFluidVoiceInstall(false);
   });
@@ -1583,6 +1587,43 @@ async function testFluidVoice() {
     return;
   }
   await refreshTranscriptionStatus();
+}
+
+let transcriptionOfferPending = false;
+async function offerTranscriptionSetup() {
+  if (hostPlatform !== "windows" || transcriptionOfferPending) return;
+  transcriptionOfferPending = true;
+  try {
+    if (!await invoke("claim_transcription_offer")) return;
+    const accepted = await Dlg.confirm(
+      "Set up local transcription for voice notes and videos? This downloads the required tools and model. You can also do this later in Settings.",
+      { title: "Set up transcription", okLabel: "Open setup", cancelLabel: "Not now" }
+    );
+    await invoke("complete_transcription_offer");
+    if (accepted) document.querySelector('a[href="#sec-voz"]').click();
+  } catch (e) { flash(errorText(e), 6000); }
+  finally { transcriptionOfferPending = false; }
+}
+
+async function setupTranscription() {
+  const button = document.getElementById("setup_transcription");
+  const status = document.getElementById("fluidvoice_status");
+  const model = document.getElementById("transcription_model_choice").value;
+  const replace = document.getElementById("transcription_repair").checked;
+  const detail = hostGeniex && !hostCohere
+    ? "This installs Qualcomm GenieX if needed and downloads the Qwen model (about 1.2 GiB)."
+    : "This downloads and tests the Cohere runtime and model. The larger model needs several gigabytes of storage.";
+  if (!await Dlg.confirm(detail, { title: "Set up transcription", okLabel: "Start setup", cancelLabel: "Not now" })) return;
+  button.disabled = true;
+  status.textContent = "Setting up transcription. Downloads and model tests may take several minutes…";
+  let unlisten;
+  try {
+    unlisten = await window.__TAURI__.event.listen("transcription-setup-progress", event => { status.textContent = event.payload; });
+    await invoke("setup_transcription", { model, replace });
+    await refreshTranscriptionStatus();
+  } catch (e) {
+    status.textContent = t("Transcription setup failed. Check the connection and available storage, then retry: {0}", [errorText(e)]);
+  } finally { if (unlisten) unlisten(); button.disabled = false; }
 }
 
 async function refreshTranscriptionStatus() {

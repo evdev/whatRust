@@ -227,6 +227,8 @@ fn unlock_on_main(app: &AppHandle) {
     state.prompt_requested.store(false, Ordering::SeqCst);
     crate::notify::on_unlock(app);
     *guard(&state.unlocked) = true;
+    #[cfg(windows)]
+    crate::transcription_setup::schedule_offer(app);
     sync_scheduled_lock(app, false);
     crate::todo::on_unlock(app);
     crate::voice::push_prefs(app, &crate::settings::load(app));

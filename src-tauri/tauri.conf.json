@@ -70,8 +70,7 @@
         ],
         "installMode": "currentUser",
         "startMenuFolder": "whatRust",
-        "template": "windows/installer.nsi",
-        "installerHooks": "windows/transcription-hooks.nsh"
+        "template": "windows/installer.nsi"
       }
     }
   }

@@ -133,7 +133,11 @@ pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
     let Ok(config) = load_config(app) else {
         return (
             false,
-            "Cohere Transcribe 2 is not configured. Rerun the installer and select transcription tools; select repair or replace if a setup already exists.",
+            if cfg!(target_arch = "aarch64") && configured(app) {
+                "The existing Cohere configuration is invalid. Restore the previous configuration."
+            } else {
+                "Cohere Transcribe 2 is not configured. Set it up in Settings > Transcription."
+            },
         );
     };
     if python_executable(&config.bundle_dir).is_none()
@@ -142,7 +146,11 @@ pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
     {
         return (
             false,
-            "The Cohere model or runtime is missing. Rerun the installer and select repair or replace transcription setup.",
+            if cfg!(target_arch = "aarch64") {
+                "The existing Cohere model or runtime is missing. Restore the previous installation."
+            } else {
+                "The Cohere model or runtime is missing. Choose repair in Settings > Transcription."
+            },
         );
     }
     let detail = match ENGINE.try_lock() {
