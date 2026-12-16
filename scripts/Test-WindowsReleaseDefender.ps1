@@ -1,22 +1,10 @@
-param([string]$AssetDirectory)
+param([Parameter(Mandatory)][string]$AssetDirectory)
 
 $ErrorActionPreference = 'Stop'
 
-$repo = $env:GITHUB_REPOSITORY
-$tag = $env:RELEASE_TAG
-if ($AssetDirectory) {
-    if (-not $tag) { throw 'A release tag is required when scanning staged assets' }
-    $directory = (Resolve-Path -LiteralPath $AssetDirectory).Path
-} else {
-    $releasePath = if ($tag) { "tags/$tag" } else { 'latest' }
-    $response = gh api "repos/$repo/releases/$releasePath"
-    if ($LASTEXITCODE -ne 0) { throw "Could not resolve release $releasePath" }
-    $release = $response | ConvertFrom-Json
-    $tag = $release.tag_name
-    $directory = Join-Path $env:RUNNER_TEMP 'whatrust-defender'
-    $null = New-Item -ItemType Directory -Path $directory
-}
-$version = $tag.TrimStart('v')
+if ($env:RELEASE_TAG -notmatch '^v(\d+\.\d+\.\d+)$') { throw 'Expected a stable release tag such as v0.7.8' }
+$version = $Matches[1]
+$directory = (Resolve-Path -LiteralPath $AssetDirectory).Path
 
 $status = Get-MpComputerStatus
 if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or $status.AMRunningMode -ne 'Normal') {
@@ -38,25 +26,12 @@ if (-not $scanner) { $scanner = Join-Path $env:ProgramFiles 'Windows Defender\Mp
 # The workflow can download staged assets before this script starts.
 $started = (Get-Date).AddMinutes(-15)
 
-function Get-ReleaseAsset($name) {
-    $path = Join-Path $directory $name
-    if ($AssetDirectory) { return $path }
-
-    $asset = @($release.assets | Where-Object name -ceq $name)
-    if ($asset.Count -ne 1) { throw "Expected one release asset named $name" }
-    gh api -H 'Accept: application/octet-stream' "repos/$repo/releases/assets/$($asset[0].id)" > $path
-    if ($LASTEXITCODE -ne 0 -or (Get-Item -LiteralPath $path).Length -ne $asset[0].size) {
-        throw "Incomplete download of $name"
-    }
-    $path
-}
-
 try {
-    $checksums = Get-Content (Get-ReleaseAsset 'SHA256SUMS')
+    $checksums = Get-Content -LiteralPath (Join-Path $directory 'SHA256SUMS')
     $failed = @()
     foreach ($suffix in 'x64-setup.exe', 'arm64-setup.exe', 'x64_en-US.msi', 'arm64_en-US.msi') {
         $name = "whatRust_${version}_$suffix"
-        $path = Get-ReleaseAsset $name
+        $path = Join-Path $directory $name
         $entry = $checksums | Where-Object { $_ -match "^([a-fA-F0-9]{64})  $([regex]::Escape($name))$" }
         $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
         if (@($entry).Count -ne 1 -or $hash -ne $entry.Substring(0, 64)) {

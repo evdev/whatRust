@@ -32,12 +32,29 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Scan published Windows installers
+        with:
+          persist-credentials: false
+      - name: Download published Windows installers
+        id: download
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.version }}
-        run: scripts/Test-WindowsReleaseDefender.ps1
+        run: |
+          $tag = $env:RELEASE_TAG
+          if (-not $tag) {
+            $tag = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
+            if ($LASTEXITCODE -ne 0 -or -not $tag) { throw 'Could not resolve the latest release' }
+          }
+          gh release download $tag --repo $env:GITHUB_REPOSITORY --dir windows-release-assets `
+            --pattern SHA256SUMS --pattern '*-setup.exe' --pattern '*.msi'
+          if ($LASTEXITCODE -ne 0) { throw "Could not download the Windows installers for $tag" }
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+      - name: Scan published Windows installers
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ steps.download.outputs.tag }}
+        run: scripts/Test-WindowsReleaseDefender.ps1 -AssetDirectory windows-release-assets
 
   smoke:
     if: "!inputs.defender_only"
