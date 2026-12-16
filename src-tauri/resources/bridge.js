@@ -362,7 +362,7 @@
     trigger.setAttribute("aria-label", L("Trocar conta do WhatsApp", "Switch WhatsApp account"));
     trigger.setAttribute("aria-haspopup", "dialog");
     trigger.setAttribute("aria-expanded", "false");
-    trigger.style.cssText = "position:static;display:inline-flex;align-items:center;justify-content:center;flex:0 0 36px;align-self:center;width:36px;height:36px;margin-inline-start:8px;padding:0;border:1px solid #00806966;border-radius:50%;background:#00806922;color:inherit;font:600 24px system-ui;line-height:1;cursor:pointer;outline-offset:3px";
+    trigger.style.cssText = "position:static;display:inline-flex;align-items:center;justify-content:center;flex:0 0 36px;align-self:center;width:36px;height:36px;margin-inline-start:8px;padding:0;border:1px solid #a04e61;border-radius:50%;background:#a04e6122;color:#a04e61;font:600 24px system-ui;line-height:1;cursor:pointer;outline-offset:3px";
     var oldDialog = document.getElementById("__whatrust_accounts_dialog");
     if (oldDialog) oldDialog.remove();
     var dialog = document.createElement("dialog");

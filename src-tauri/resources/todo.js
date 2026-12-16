@@ -1416,16 +1416,50 @@
     return button;
   }
 
+  function tabColor(button, dark) {
+    var colors = {
+      __whatrust_todo_tab: ["#147e69", "#70cbb2"],
+      __whatrust_todo_replies: ["#346eae", "#91c5f4"],
+      __whatrust_attention_tab: ["#946305", "#efc264"],
+      __whatrust_todo_scheduled: ["#8651ad", "#c5a1e9"],
+    };
+    var pair = colors[button.id] || colors.__whatrust_todo_tab;
+    return pair[dark ? 1 : 0];
+  }
+
   function styleTab(button, mode) {
     button.dataset.mode = mode;
-    var reply = button.id === "__whatrust_todo_replies";
+    setupRailTooltip(button);
+    var color = tabColor(button, themeDark());
     if (mode === "switcher") {
-      var edge = reply ? "#53bdeb66" : "#00806966";
-      var wash = reply ? "#53bdeb22" : "#00806922";
-      button.style.cssText = "width:36px;height:36px;padding:0;border:1px solid " + edge + ";border-radius:50%;background:" + wash + ";color:inherit;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:none;outline-offset:3px;position:relative";
+      button.style.cssText = "width:36px;height:36px;padding:0;border:1px solid " + color + ";border-radius:50%;background:" + color + "22;color:" + color + ";display:flex;align-items:center;justify-content:center;cursor:pointer;flex:none;outline-offset:2px;position:relative";
     } else {
-      button.style.cssText = "width:40px;height:40px;margin:4px auto;padding:0;border:0;border-radius:12px;background:transparent;color:inherit;position:relative;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:none";
+      button.style.cssText = "width:40px;height:40px;margin:4px auto;padding:0;border:0;border-radius:12px;background:transparent;color:" + color + ";position:relative;display:flex;align-items:center;justify-content:center;cursor:pointer;flex:none;outline-offset:2px";
     }
+  }
+
+  // Use one scale for the whole group so the gap, artwork, and badges fit too.
+  function fitRailButtons(stack, buttons, available, normalSize) {
+    var present = buttons.filter(Boolean);
+    if (!present.length || !isFinite(available)) return;
+    available = Math.max(0.1, available);
+    var natural = present.length * normalSize + (present.length - 1) * 6;
+    var scale = Math.min(1, available / natural);
+    var size = normalSize * scale;
+    stack.style.maxHeight = "";
+    stack.style.gap = (6 * scale) + "px";
+    present.forEach(function (button) {
+      button.style.boxSizing = "border-box";
+      button.style.width = size + "px";
+      button.style.height = size + "px";
+      button.style.flex = "0 0 " + size + "px";
+      button.style.fontSize = (24 * scale) + "px";
+      button.style.outlineOffset = (2 * scale) + "px";
+      var svg = button.querySelector && button.querySelector("svg");
+      if (svg) { svg.style.width = (20 * scale) + "px"; svg.style.height = (20 * scale) + "px"; }
+      var badge = button.querySelector && button.querySelector("span");
+      if (badge) { badge.style.transformOrigin = "top right"; badge.style.transform = "scale(" + scale + ")"; }
+    });
   }
 
   function openScheduled(event) {
@@ -1433,6 +1467,49 @@
     event.stopPropagation();
     if (open && page === "scheduled") closePanel();
     else showScheduledPage();
+  }
+
+  var railTooltipTarget = null;
+
+  function hideRailTooltip(button) {
+    if (railTooltipTarget !== button) return;
+    var tooltip = document.getElementById("__whatrust_rail_tooltip");
+    if (tooltip) tooltip.style.display = "none";
+    button.removeAttribute("aria-describedby");
+    railTooltipTarget = null;
+  }
+
+  function setupRailTooltip(button) {
+    if (!button) return;
+    button.removeAttribute("title");
+    if (button.__wrTooltipReady) return;
+    button.__wrTooltipReady = true;
+    function showTooltip() {
+      var rect = rectOf(button);
+      if (!rect || !document.body) return;
+      if (railTooltipTarget && railTooltipTarget !== button) hideRailTooltip(railTooltipTarget);
+      var tooltip = document.getElementById("__whatrust_rail_tooltip");
+      if (!tooltip) {
+        tooltip = el("div");
+        tooltip.id = "__whatrust_rail_tooltip";
+        tooltip.setAttribute("role", "tooltip");
+        tooltip.style.cssText = "position:fixed;z-index:100005;pointer-events:none;white-space:nowrap;padding:6px 9px;border-radius:6px;background:#000;color:#fff;font:12px system-ui;box-shadow:0 2px 8px #0003";
+        document.body.appendChild(tooltip);
+      }
+      tooltip.textContent = attr(button, "aria-label");
+      tooltip.style.display = "block";
+      var width = tooltip.offsetWidth || 0;
+      var height = tooltip.offsetHeight || 0;
+      tooltip.style.left = Math.max(0, Math.min(rect.right + 8, (root.innerWidth || 0) - width - 8)) + "px";
+      tooltip.style.top = Math.max(0, Math.min(rect.top + (rect.height - height) / 2, (root.innerHeight || 0) - height - 8)) + "px";
+      button.setAttribute("aria-describedby", tooltip.id);
+      railTooltipTarget = button;
+    }
+    function hideTooltip() { hideRailTooltip(button); }
+    button.addEventListener("mouseenter", showTooltip);
+    button.addEventListener("mouseleave", hideTooltip);
+    button.addEventListener("focus", showTooltip);
+    button.addEventListener("blur", hideTooltip);
   }
 
   function buildScheduleTab() {
@@ -1505,12 +1582,12 @@
 
   function paintRailButton(button, title, active, color) {
     if (!button) return;
-    button.title = title;
+    if (!button.__wrTooltipReady && button.title !== title) button.title = title;
     button.setAttribute("aria-label", title);
     button.setAttribute("aria-pressed", active ? "true" : "false");
-    button.style.boxShadow = active ? "inset 0 0 0 2px " + (color || "#1daa61") : "none";
+    button.style.boxShadow = active ? "inset 0 0 0 2px " + (button.dataset.mode === "fallback" ? (color || "#1daa61") : tabColor(button, themeDark())) : "none";
     if (button.dataset.mode === "rail") {
-      button.style.background = active ? "color-mix(in srgb, currentColor 12%, transparent)" : "transparent";
+      button.style.background = tabColor(button, themeDark()) + (active ? "33" : "22");
     }
   }
 
@@ -1655,7 +1732,7 @@
     var margin = stack && stack.style ? parseFloat(stack.style.marginTop) || 0 : 0;
     var stackRect = rectOf(stack);
     var height = stackRect && stackRect.height > switchRect.height ? stackRect.height : switchRect.height;
-    var scope = railColumn(switcher);
+    var scope = findRail(document) || railColumn(switcher);
     var rects = [];
     if (scope) {
       walk(scope, function (node) {
@@ -1732,6 +1809,7 @@
       stack.appendChild(switcher);
     }
     switcher.style.margin = "0";
+    setupRailTooltip(switcher);
     var cursor = switcher;
     for (var i = 0; i < buttons.length; i++) {
       var button = buttons[i];
@@ -1746,16 +1824,69 @@
       cursor = button;
     }
     var column = flexColumn(box);
-    var held = parseFloat(stack.style.marginTop) || 0;
     stack.style.cssText = "display:flex;flex-direction:column;align-items:center;justify-content:flex-start;gap:6px;box-sizing:border-box;width:100%;max-width:100%;align-self:center;position:relative;z-index:2;margin:0;flex:" + (column ? "0 0 auto" : "0 0 100%");
-    if (held) stack.style.marginTop = held + "px";
+    fitRailButtons(stack, [switcher].concat(buttons), 10000, 36);
+    switcher.style.color = themeDark() ? "#ee9fac" : "#a04e61";
+    switcher.style.borderColor = switcher.style.color;
+    switcher.style.backgroundColor = themeDark() ? "#ee9fac22" : "#a04e6122";
     var shift = metaClearance(stack, switcher);
-    if (shift) stack.style.marginTop = shift + "px";
-    else stack.style.marginTop = "";
+    var rail = findRail(document) || railColumn(switcher);
+    var stackBox = rectOf(stack);
+    var railBox = rectOf(rail);
+    if (rail && stackBox && railBox) {
+      var naturalTop = stackBox.top;
+      var railTop = Math.max(0, railBox.top);
+      var railBottom = Math.min(railBox.bottom, root.innerHeight || railBox.bottom);
+      var obstacles = [];
+      var mediaTop = null;
+      collectButtons(rail).forEach(function (nativeButton) {
+        if (stack.contains(nativeButton)) return;
+        var art = nativeArt(nativeButton, stack);
+        if (!art || !hOverlap(art, stackBox, 8)) return;
+        obstacles.push(art);
+        if (/^(media|mídia|mídias|media gallery|galeria de mídias?)$/.test(buttonLabel(nativeButton))) mediaTop = art.top;
+      });
+      obstacles.sort(function (a, b) { return a.top - b.top; });
+      var slots = [];
+      var cursorTop = railTop;
+      obstacles.forEach(function (art) {
+        var end = Math.min(railBottom, art.top - 8);
+        if (end > cursorTop) slots.push({ top: cursorTop, bottom: end });
+        cursorTop = Math.max(cursorTop, art.bottom + 8);
+      });
+      if (cursorTop < railBottom) slots.push({ top: cursorTop, bottom: railBottom });
+      // The native gallery is anchored near the bottom of the rail. Fit the
+      // group in the slot immediately above it, even if Muse has a custom name.
+      var slot = mediaTop == null ? null : slots.find(function (item) {
+        return Math.abs(item.bottom - (mediaTop - 8)) < 1;
+      });
+      if (!slot) {
+        var preferredTop = railMeta ? Math.max(naturalTop, railMeta.bottom + 20) : naturalTop;
+        slot = slots.find(function (item) { return item.top <= preferredTop && item.bottom > preferredTop; });
+        if (!slot) slot = slots.find(function (item) { return item.top >= preferredTop; });
+      }
+      if (!slot && slots.length) slot = slots.reduce(function (best, item) {
+        return item.bottom - item.top > best.bottom - best.top ? item : best;
+      });
+      if (slot) {
+        var available = slot.bottom - slot.top;
+        var count = buttons.filter(Boolean).length + 1;
+        var groupHeight = Math.min(available, count * 36 + (count - 1) * 6);
+        var top = slot.top + (available - groupHeight) / 2;
+        fitRailButtons(stack, [switcher].concat(buttons), available, 36);
+        // Relative positioning leaves the parent's flex layout unchanged. Read
+        // the natural position again after resizing before centering the group.
+        var resizedBox = rectOf(stack);
+        if (resizedBox) stack.style.top = (top - resizedBox.top) + "px";
+      } else {
+        stack.style.marginTop = shift ? shift + "px" : "";
+        guardRailOverlap(rail, stack);
+      }
+    } else {
+      stack.style.marginTop = shift ? shift + "px" : "";
+      guardRailOverlap(rail, stack);
+    }
     dropOtherStacks(stack);
-    // The switcher can live in the rail itself: run the same no-overlap
-    // guard as the native rail path so the stack never covers Meta AI there.
-    guardRailOverlap(findRail(document) || railColumn(switcher), stack);
   }
 
   function mountNativeRail(choice, buttons) {
@@ -1778,7 +1909,7 @@
     if (stack.dataset.direction !== direction) {
       stack.dataset.direction = direction;
       stack.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:6px;box-sizing:border-box;"
-        + "width:100%;min-height:0;padding:4px 0;overflow-x:hidden;overflow-y:auto;scrollbar-width:thin;"
+        + "width:100%;min-height:0;padding:0;overflow:visible;"
         + "flex:" + (direction === "column" ? "0 1 auto" : "0 0 100%");
     }
     if (anchor.nextElementSibling !== stack) anchor.parentNode.insertBefore(stack, anchor.nextSibling);
@@ -1792,13 +1923,16 @@
     }
     dropOtherStacks(stack);
 
+    stack.style.marginTop = "0px";
+    stack.style.top = "0px";
+    stack.style.position = "relative";
+    fitRailButtons(stack, buttons, 10000, 40);
     var box = rectOf(stack);
     var railBox = rectOf(rail);
     railMeta = null;
     if (!box || !railBox) return;
-    var naturalTop = box.top - (parseFloat(stack.style.marginTop) || 0);
-    var top = naturalTop;
-    var bottom = railBox.bottom;
+    var top = box.top;
+    var bottom = Math.min(railBox.bottom, root.innerHeight || railBox.bottom);
     var afterAnchor = false;
     collectButtons(rail).forEach(function (nativeButton) {
       var hasArtwork = isMetaButton(nativeButton);
@@ -1810,9 +1944,14 @@
       }
       if (nativeButton === choice.el) afterAnchor = true;
     });
-    stack.style.marginTop = Math.max(0, Math.ceil(top - naturalTop)) + "px";
-    stack.style.maxHeight = Math.max(0, Math.floor(bottom - top - 6)) + "px";
-    guardRailOverlap(rail, stack);
+    var available = Math.max(0, bottom - top - 8);
+    var count = buttons.filter(Boolean).length;
+    var groupHeight = Math.min(available, count * 40 + Math.max(0, count - 1) * 6);
+    var centeredTop = top + (available - groupHeight) / 2;
+    stack.style.maxHeight = "";
+    fitRailButtons(stack, buttons, available, 40);
+    var resizedBox = rectOf(stack);
+    if (resizedBox) stack.style.top = (centeredTop - resizedBox.top) + "px";
   }
 
   function mountRail() {
@@ -1824,7 +1963,10 @@
     }
     scheduleReady = typeof root.__wrMountScheduledPage === "function";
     if (!scheduleReady && open && page === "scheduled") closePanel();
-    if (!scheduleReady && scheduleButton && scheduleButton.parentNode) scheduleButton.parentNode.removeChild(scheduleButton);
+    if (!scheduleReady && scheduleButton && scheduleButton.parentNode) {
+      hideRailTooltip(scheduleButton);
+      scheduleButton.parentNode.removeChild(scheduleButton);
+    }
     if (!scheduleReady) scheduleFallback.style.display = "none";
     var choice = chooseAnchor(document);
     if (!choice || choice.mode !== "switcher") {
@@ -4556,6 +4698,7 @@
       if (dark === themeKnown) return;
       themeKnown = dark;
       paintTheme();
+      schedule();
     }, 200);
   }
 

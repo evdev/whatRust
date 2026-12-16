@@ -26,6 +26,7 @@ class El {
     this.id = "";
   }
   setAttribute(key, value) { this.attrs[key] = String(value); }
+  removeAttribute(key) { delete this.attrs[key]; }
   getAttribute(key) { return Object.hasOwn(this.attrs, key) ? this.attrs[key] : null; }
   appendChild(child) {
     if (child.parentNode) child.parentNode.removeChild(child);
@@ -133,8 +134,18 @@ const railContext = {
 };
 railContext.window = railContext;
 runInNewContext(source.replace(/  if \(document\.readyState === "loading"\) document\.addEventListener\("DOMContentLoaded", arm\);\r?\n  else arm\(\);/,
-  '  root.railTest = { mountRail: mountRail, sync: syncScheduleAvailability, paint: paintBadge };'), railContext);
+  '  root.railTest = { mountRail: mountRail, sync: syncScheduleAvailability, paint: paintBadge, fit: fitRailButtons };'), railContext);
 const mountTestRail = () => railContext.railTest.mountRail();
+const compactStack = new RailEl("div");
+const fiveControls = Array.from({ length: 5 }, () => new RailEl("button"));
+railContext.railTest.fit(compactStack, fiveControls, 100, 36);
+const fiveSize = parseFloat(fiveControls[0].style.height);
+assert(fiveSize < 36 && fiveControls.every(button => parseFloat(button.style.height) === fiveSize)
+  && fiveSize * 5 + parseFloat(compactStack.style.gap) * 4 <= 100,
+  "the switcher and four shortcuts fit together in a short rail");
+railContext.railTest.fit(compactStack, fiveControls, 500, 36);
+assert(fiveControls.every(button => parseFloat(button.style.height) === 36),
+  "all five controls return to normal size when space returns");
 const accountAnchor = new RailEl("button");
 accountAnchor.id = "__whatrust_accounts";
 accountAnchor.getBoundingClientRect = () => box(36, 36, 14, 330);
@@ -161,6 +172,17 @@ const replyTab = railDoc.getElementById("__whatrust_todo_replies");
 const railStack = accountAnchor.parentNode;
 assert(railStack.children.map((node) => node.id).join() === "__whatrust_accounts,__whatrust_todo_tab,__whatrust_todo_replies,__whatrust_todo_scheduled", "Scheduled messages follows Replies in the same vertical stack");
 assert(scheduledTab.getAttribute("aria-label") === "Scheduled messages" && scheduledTab.type === "button", "Scheduled messages has an accessible English button label");
+scheduledTab.getBoundingClientRect = () => box(36, 36, 12, 400);
+scheduledTab.listeners.mouseenter();
+const scheduleTooltip = railDoc.getElementById("__whatrust_rail_tooltip");
+assert(scheduleTooltip?.textContent === "Scheduled messages" && scheduleTooltip.style.display === "block"
+  && scheduledTab.getAttribute("aria-describedby") === scheduleTooltip.id, "hovering Scheduled messages shows its tooltip");
+scheduledTab.listeners.mouseleave();
+assert(scheduleTooltip.style.display === "none" && !scheduledTab.getAttribute("aria-describedby"), "leaving the button hides its tooltip");
+scheduledTab.listeners.focus();
+assert(scheduleTooltip.style.display === "block", "keyboard focus shows the Scheduled messages tooltip");
+scheduledTab.listeners.blur();
+assert(scheduleTooltip.style.display === "none", "leaving keyboard focus hides the tooltip");
 let scheduleClickStopped = false;
 const clickRail = (tab) => tab.listeners.click({ preventDefault() {}, stopPropagation() { scheduleClickStopped = true; } });
 clickRail(scheduledTab);
@@ -190,6 +212,9 @@ assert(railStack.children.length === 4, "remounting keeps a single Scheduled mes
 railContext.__WR_LANG = "pt";
 railContext.railTest.paint();
 assert(scheduledTab.getAttribute("aria-label") === "Mensagens agendadas", "the Scheduled messages label follows Portuguese localization");
+scheduledTab.listeners.mouseenter();
+assert(scheduleTooltip.textContent === "Mensagens agendadas", "the tooltip follows Portuguese localization");
+scheduledTab.listeners.mouseleave();
 railStack.parentNode.removeChild(railStack);
 for (let attempt = 0; attempt < 10; attempt++) mountTestRail();
 const scheduledFallback = railDoc.getElementById("__whatrust_todo_schedule_fallback");
@@ -241,10 +266,21 @@ assert(muse.parentNode === museWrap && museWrap.parentNode === nativeUpper && me
   "navigation mount leaves Muse and the other WhatsApp buttons in their native wrappers");
 assert(nativeStack?.children.map(node => node.id).join() === "__whatrust_todo_tab,__whatrust_todo_replies,__whatrust_attention_tab,__whatrust_todo_scheduled",
   "all four whatRust shortcuts have their own group below the native controls");
-assert(nativeStack?.style.marginTop === "12px" && nativeStack?.style.maxHeight === "236px",
-  "the shortcut group clears Muse's painted bounds and stays above Media");
+assert(parseFloat(nativeStack?.style.top) > 12 && nativeStack.children.every(node => parseFloat(node.style.height) === 40),
+  "the shortcut group clears Muse and keeps its normal size when space permits");
+media.getBoundingClientRect = () => box(40, 40, 12, 350);
 mountTestRail();
-assert(museWrap.nextElementSibling === nativeStack && nativeStack.style.marginTop === "12px",
+const compactHeight = parseFloat(nativeStack.children[0].style.height);
+const compactGap = parseFloat(nativeStack.style.gap);
+assert(compactHeight < 40 && compactHeight * 4 + compactGap * 3 <= 82,
+  "all four shortcuts shrink into the space between Muse and Media");
+media.getBoundingClientRect = () => box(40, 40, 12, 504);
+mountTestRail();
+assert(nativeStack.children.every(node => parseFloat(node.style.height) === 40),
+  "shortcuts return to normal size after the rail grows");
+const previousTop = nativeStack.style.top;
+mountTestRail();
+assert(museWrap.nextElementSibling === nativeStack && nativeStack.style.top === previousTop,
   "remounting keeps the same group and clearance");
 
 const star = { item_ids: ["a", "b"], state: "pending" };
