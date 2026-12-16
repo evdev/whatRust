@@ -1,6 +1,6 @@
 # Installers
 
-The last macOS release is the unsigned [v0.7.3 Apple Silicon disk image](https://github.com/evdev/whatRust/releases/download/v0.7.3/whatRust_0.7.9_aarch64.dmg). Open it, drag whatRust into Applications, and
+The macOS installer is the unsigned [Apple Silicon disk image](https://github.com/evdev/whatRust/releases/download/v0.7.9/whatRust_0.7.9_aarch64.dmg). Open it, drag whatRust into Applications, and
 clear the quarantine flag once with
 `xattr -dr com.apple.quarantine /Applications/whatRust.app`.
 
