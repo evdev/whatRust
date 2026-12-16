@@ -13,9 +13,12 @@ if (-not $status.AntivirusEnabled -or $status.AMRunningMode -ne 'Normal') {
     throw 'Microsoft Defender Antivirus is not active on this runner'
 }
 $platform = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
-$scanner = Get-ChildItem $platform -Filter MpCmdRun.exe -Recurse |
-    Sort-Object { [version]$_.Directory.Name.Split('-')[0] } -Descending |
-    Select-Object -First 1 -ExpandProperty FullName
+$scanner = Get-ChildItem $platform -Directory -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+(-\d+)?$' } |
+    Sort-Object { [version]$_.Name.Split('-')[0] } -Descending |
+    ForEach-Object { Join-Path $_.FullName 'MpCmdRun.exe' } |
+    Where-Object { Test-Path -LiteralPath $_ } |
+    Select-Object -First 1
 if (-not $scanner) { $scanner = Join-Path $env:ProgramFiles 'Windows Defender\MpCmdRun.exe' }
 
 $directory = Join-Path $env:RUNNER_TEMP 'whatrust-defender'
