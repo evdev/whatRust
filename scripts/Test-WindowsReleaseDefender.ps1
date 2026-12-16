@@ -10,8 +10,15 @@ $status = Get-MpComputerStatus
 if (-not $status.AntivirusEnabled -or -not $status.RealTimeProtectionEnabled -or $status.AMRunningMode -ne 'Normal') {
     throw 'Microsoft Defender Antivirus and real-time protection must be active'
 }
-Update-MpSignature
-Get-MpComputerStatus | Select-Object AMEngineVersion, AntivirusSignatureVersion | Format-List
+try {
+    Update-MpSignature
+} catch {
+    $status = Get-MpComputerStatus
+    if ($status.AntivirusSignatureAge -ge 2 -or $status.DefenderSignaturesOutOfDate) { throw }
+    Write-Warning "Defender could not refresh its security intelligence. Using the recent definitions on the runner. $_"
+}
+Get-MpComputerStatus | Select-Object AMEngineVersion, AntivirusSignatureVersion,
+    AntivirusSignatureLastUpdated | Format-List
 Get-MpPreference | Select-Object MAPSReporting, CloudBlockLevel | Format-List
 
 $platform = Join-Path $env:ProgramData 'Microsoft\Windows Defender\Platform'
