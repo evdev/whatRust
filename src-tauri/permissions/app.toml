@@ -8,7 +8,7 @@ commands.allow = [
   "notify", "notification_icon", "set_notification_privacy", "set_unread", "dlog", "switcher_accounts", "switch_account", "reload_account_page", "report_sync_status", "gap_recovery_report", "zoom_step",
   "voice_prefs", "voice_lookup", "transcribe_voice", "transcribe_video", "summarize_voice", "summarize_message", "message_summaries", "voice_transcripts",
   "search_transcripts",
-  "chat_summary_consent", "summarize_chat", "chat_summary_save", "chat_summaries", "chat_summary_delete",
+  "chat_summary_consent", "chat_summary_token_count", "summarize_chat", "chat_summary_save", "chat_summaries", "chat_summary_delete",
   "todo_list", "todo_add", "todo_star_state", "todo_update", "todo_toggle_done", "todo_delete",
   "todo_snooze", "todo_dismiss_alarm", "todo_clear_done",
   "autoreply_state", "autoreply_set_chat", "autoreply_set_access", "autoreply_set_reply_mode", "autoreply_get_chat_doc",

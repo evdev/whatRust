@@ -40,6 +40,7 @@
     "allow-voice-transcripts",
     "allow-search-transcripts",
     "allow-chat-summary-consent",
+    "allow-chat-summary-token-count",
     "allow-summarize-chat",
     "allow-chat-summary-save",
     "allow-chat-summaries",

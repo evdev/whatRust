@@ -43,6 +43,7 @@ const PAGE_COMMANDS: &[&str] = &[
     "voice_transcripts",
     "search_transcripts",
     "chat_summary_consent",
+    "chat_summary_token_count",
     "summarize_chat",
     "chat_summary_save",
     "chat_summaries",

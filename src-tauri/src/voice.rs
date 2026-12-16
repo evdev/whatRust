@@ -177,7 +177,6 @@ pub struct VoiceTranscriptHit {
 }
 
 const TRANSCRIPT_LIMIT: usize = 500;
-const TRANSCRIPT_CHARS: usize = 2_000;
 
 /// Cached transcripts for the ids a chat summary already has. One cache load.
 /// Unknown ids are omitted. More than 500 ids keeps the newest, which the page
@@ -209,7 +208,7 @@ pub fn select_transcripts(stored: &[StoredTranscript], ids: &[String]) -> Vec<Vo
         }
         out.push(VoiceTranscriptHit {
             id: needle.to_string(),
-            text: clip_chars(text, TRANSCRIPT_CHARS),
+            text: text.to_string(),
         });
     }
     out
@@ -222,13 +221,6 @@ fn same_voice(stored_id: &str, asked: &str) -> bool {
     let stored_token = crate::todo::message_token(stored_id);
     let asked_token = crate::todo::message_token(asked);
     !stored_token.is_empty() && (stored_token == asked_token || stored_token == asked)
-}
-
-fn clip_chars(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    text.chars().take(max).collect()
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -2151,6 +2143,19 @@ mod tests {
         ids[0] = "false_1@c.us_BBB".into();
         let hits = select_transcripts(&stored, &ids);
         assert!(hits.iter().all(|hit| hit.id != "false_1@c.us_BBB"));
+    }
+
+    #[test]
+    fn transcript_lookup_preserves_long_transcript_text() {
+        let text = format!("{} end", "spoken ".repeat(1000));
+        let stored = vec![StoredTranscript {
+            id: "false_1@c.us_LONG".into(),
+            at: 1,
+            text: text.clone(),
+        }];
+        let hits = select_transcripts(&stored, &["false_1@c.us_LONG".into()]);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, text);
     }
 
     #[test]

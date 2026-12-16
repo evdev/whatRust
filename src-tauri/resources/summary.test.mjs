@@ -59,6 +59,11 @@ const now = 10 * day + 10 * hour;
 assert(api.dayStart(now, 0) === 10 * day, "utc midnight is the start of today");
 assert(api.windowBounds("1h", now, 0).start === now - hour, "last hour rolls back sixty minutes");
 assert(api.windowBounds("4h", now, 0).start === now - 4 * hour, "last four hours roll back");
+assert(api.windowBounds("7d", now, 0).start === now - 7 * day, "custom days roll back in 24-hour periods");
+assert(api.windowBounds("25h", now, 0).start === now - 25 * hour, "custom hours can exceed one day");
+assert(api.durationRange("48", "h") === "48h" && api.durationRange("30", "d") === "30d", "custom durations preserve their amount and unit");
+assert(!api.durationRange("0", "h") && !api.durationRange("1.5", "d") && !api.durationRange("-1", "h"), "invalid durations are rejected");
+assert(api.rangeTitle("30d") === "Last 30 days" && api.rangeTitle("today") === "Today", "new and legacy saved ranges keep meaningful labels");
 assert(api.windowBounds("today", now, 0).start === 10 * day, "today starts at local midnight");
 assert(api.windowBounds("3d", now, 0).start === now - 72 * hour, "last three days roll back 72 hours");
 assert(api.windowBounds("today", now, -60).start === 10 * day + hour, "a negative offset moves midnight");
@@ -69,6 +74,12 @@ assert(api.sinceLabel(day + 2 * hour, day + 3 * hour, 0) === "02:00", "the same 
 const overflow = headerButton("menu", "Menu");
 assert(api.inChatHeader(overflow), "the overflow button is in the chat header");
 assert(api.controlKind(overflow) === "overflow", "a menu button is the overflow");
+const nestedOverflow = headerButton("", "");
+const menuIcon = new El("span");
+menuIcon.setAttribute("data-icon", "menu");
+nestedOverflow.appendChild(menuIcon);
+nestedOverflow.querySelectorAll = () => [menuIcon];
+assert(api.controlKind(nestedOverflow) === "overflow", "an icon nested inside an unlabeled button identifies the overflow");
 const search = headerButton("search", "Search");
 assert(api.controlKind(search) === "search", "search is not the overflow");
 const video = headerButton("video-call", "Video call");
@@ -83,7 +94,11 @@ assert(protocol === null, "protocol lines are dropped");
 const poll = api.mapMessage({ id: "false_1@c.us_POL", t: 150, type: "poll_creation", pollName: "Lunch?" });
 assert(poll && poll.text === "[poll] Lunch?", "a poll keeps its question");
 const image = api.mapMessage({ id: "false_1@c.us_BBB", t: 200, type: "image", body: "see this" });
-assert(image.text === "[image] see this", "an image keeps its caption");
+assert(image.text === "see this", "a photo keeps only its written caption");
+assert(api.mapMessage({ id: "false_1@c.us_IMG", t: 200, type: "image", body: "" }) === null, "an uncaptioned photo is excluded from the transcript");
+assert(api.mapMessage({ id: "false_1@c.us_DATA", t: 200, type: "image", body: "data:image/jpeg;base64,AAAA" }) === null, "image data is never treated as a caption");
+assert(api.mapMessage({ id: "false_1@c.us_DATA2", t: 200, type: "image", body: "A".repeat(500) }) === null, "encoded image data is excluded");
+assert(api.mapMessage({ id: "false_1@c.us_STK", t: 200, type: "sticker" }) === null, "a sticker does not consume the transcript budget");
 const clip = api.mapMessage({ id: "false_1@c.us_VID", t: 210, type: "video", body: "see this" });
 assert(clip.text === "[video] see this" && clip.caption === "see this", "a video keeps its caption beside the placeholder");
 const unnamed = api.mapMessage({ id: "false_1@g.us_CCC", t: 300, type: "chat", body: "hello" });
@@ -95,6 +110,7 @@ assert(api.displayName({ pushname: "Ada" }, {}) === "Ada", "an unsaved contact u
 assert(api.displayName({}, { notifyName: "Ada" }) === "Ada", "the message profile name is the fallback");
 assert(api.displayName({ name: "+1 555 0100", pushname: "Ada" }, {}) === "Ada", "a phone number is not used as the name");
 assert(api.displayName({ mentionName: function () { return "Ada Card"; }, pushname: "Ada" }, {}) === "Ada Card", "a contact-card getter wins");
+assert(api.personKey({ id: "false_123@g.us_MESSAGE_456@lid" }) === "456@lid", "a serialized group message id identifies its sender");
 const quote = "q".repeat(200);
 const replied = api.mapMessage({
   id: "true_1@c.us_DDD",
@@ -119,7 +135,7 @@ const unnamedLine = api.buildTranscript(
   0,
 );
 assert(unnamedLine.text.indexOf("Member") < 0, "a missing name is not called Member");
-assert(unnamedLine.text.indexOf("01:00: hi") >= 0, "a missing name still keeps the line");
+assert(unnamedLine.text.indexOf("01:00 Unknown sender: hi") >= 0, "a missing name is identified without assigning it to the wrong person");
 assert(built.text.indexOf("Sat 02:00 You: later") > 0, "a later day is named and your messages say You");
 assert(built.anchor === "b" && built.count === 2 && !built.sampled, "the anchor is the newest message");
 
@@ -132,6 +148,14 @@ assert(clipped.sampled, "a transcript past the cap is marked sampled");
 assert(clipped.text.length <= 80, "the kept text fits the cap");
 assert(clipped.coveredFrom > 1, "sampling drops the oldest messages");
 assert(clipped.anchor === "19", "the newest message stays");
+const unicode = api.buildTranscript([{ id: "u", token: "u", at: 1, text: "🙂".repeat(100), sender: "", kind: "chat" }], 0, 10, 80, 0);
+assert(api.utf8Bytes(unicode.text) <= 80 && unicode.sampled, "the budget counts UTF-8 bytes and truncates oversized messages");
+const namedOversize = api.buildTranscript([{ id: "u", token: "u", at: 1, text: "🙂".repeat(100), sender: "Ada", kind: "audio" }], 0, 10, 80, 0);
+assert(namedOversize.text.includes("Ada: […] ") && api.utf8Bytes(namedOversize.text) <= 80, "trimming an oversized message preserves the sender and marks the omission");
+const multiline = api.buildTranscript([{ id: "m", token: "m", at: 1, text: "first\nsecond", sender: "Ada", kind: "chat" }], 0, 10, 100, 0);
+assert(multiline.text.includes("Ada: first\n  second"), "continuation lines remain associated with their sender");
+const longMessage = api.mapMessage({ id: "false_1@c.us_LONG", t: 200, type: "chat", body: "z".repeat(5000), sender: { name: "Ada" } });
+assert(longMessage.text.length === 5000 && longMessage.sender === "Ada", "long written messages retain their full text and sender");
 
 const wide = [];
 for (let n = 0; n < 5; n++) {
@@ -139,14 +163,13 @@ for (let n = 0; n < 5; n++) {
 }
 const one = api.buildTranscript(wide, 0, 100, 80000, 0);
 assert(!one.sampled && one.text.split("\n").length === 5, "a normal stretch is one call, not several chunks");
-assert(api.packedChunks(one.text) === 1, "seventy-five thousand characters fit in one context window");
 const huge = [];
 for (let n = 0; n < 3; n++) {
   huge.push({ id: String(n), token: String(n), at: n + 1, from_me: false, sender: "Ada", text: "x".repeat(200000), quote: "", kind: "chat" });
 }
 const two = api.buildTranscript(huge, 0, 100, 600000, 0);
-assert(two.sampled && two.coveredFrom === 2, "only the newest text past two context windows is dropped");
-assert(api.packedChunks(two.text) <= 2, "the sent text fits in two model calls");
+assert(two.sampled && two.coveredFrom === 2, "oldest messages beyond the byte budget are dropped");
+assert(api.utf8Bytes(two.text) <= 600000, "the sent text fits the byte budget");
 
 const notes = [];
 for (let n = 0; n < 501; n++) notes.push({ id: "n" + n, at: n, kind: n % 2 ? "audio" : "ptt", text: "[voice note]" });
@@ -191,6 +214,9 @@ const placed = [
   { token: "false_1@c.us_NEW", at: 3000 },
 ];
 assert(api.summarySlot(placed, { anchor_token: "MID", window_end_ms: 2000 }) === 1, "the summary stays on the last message it covers");
+assert(api.summarySlot([{ token: "false_1@c.us_ALBUM", tokens: ["false_1@c.us_CHILD"], at: 2000 }], { anchor_token: "CHILD", window_end_ms: 2000 }) === 0, "a photo inside a grouped message can anchor the summary card");
+assert(api.summarySlot(placed, { anchor_token: "MID", window_end_ms: 4000 }, true) === 2, "a confirmed chat tail places the summary after later media in the covered period");
+assert(api.summarySlot(placed, { anchor_token: "missing", window_end_ms: 4000 }, false) === -1, "an unconfirmed historical viewport cannot become the chat tail");
 assert(api.summarySlot(placed, { anchor_token: "missing", window_end_ms: 2000 }) === 1, "a missing anchor still stops where later messages begin");
 assert(api.summarySlot(placed, { anchor_token: "missing", window_end_ms: 500 }) === -1, "a summary above the loaded messages is not pinned to the bottom");
 assert(api.summarySlot([
@@ -198,6 +224,24 @@ assert(api.summarySlot([
   { token: "false_1@c.us_B", at: 1500 },
 ], { anchor_token: "gone", window_end_ms: 4000 }) === -1, "a summary below the loaded messages stays hidden");
 assert(api.summarySlot(placed, { anchor_token: "NEW", window_end_ms: 3000 }) === 2, "a summary with nothing after it stays on its own message");
+assert(api.tailCoversSummary({ at: 3000 }, 3500, 4000, true), "a covered hidden message does not prevent placement at the visible chat tail");
+assert(!api.tailCoversSummary({ at: 3000 }, 4500, 4000, true), "a newer cached message prevents a historical summary from moving to the tail");
+assert(!api.tailCoversSummary({ at: 3000 }, 3500, 4000, false), "a historical viewport is not treated as the chat tail");
+const chatView = { clientHeight: 300, scrollHeight: 1000, scrollTop: 700, overflow: "auto" };
+const tailNode = { parentElement: chatView };
+globalThis.getComputedStyle = (node) => ({ overflowY: node.overflow || "visible" });
+assert(api.atChatBottom(tailNode, chatView), "a scrolling main chat can be at the bottom");
+chatView.scrollTop = 500;
+assert(!api.atChatBottom(tailNode, chatView), "a scrolling main chat above the bottom remains historical");
+chatView.scrollTop = 700;
+chatView.scrollHeight = 1200;
+chatView.querySelectorAll = () => [{ getBoundingClientRect: () => ({ height: 200 }) }];
+assert(api.atChatBottom(tailNode, chatView), "a newly inserted summary does not make its own chat tail disappear");
+chatView.scrollTop = 450;
+assert(!api.atChatBottom(tailNode, chatView), "scrolling above the added summary still leaves the tail");
+const shortView = { getBoundingClientRect: () => ({ top: 0, bottom: 500 }) };
+const shortTail = { parentElement: shortView, getBoundingClientRect: () => ({ top: 300, bottom: 400, height: 100 }) };
+assert(api.atChatBottom(shortTail, shortView), "a short non-scrolling chat is at the bottom");
 function fakeRow(top, bottom) {
   return { getBoundingClientRect() { return { top: top, bottom: bottom, left: 0, right: 100, height: bottom - top, width: 100 }; } };
 }
@@ -206,6 +250,8 @@ assert(api.nearViewport(fakeRow(-700, -100)), "a message just above the screen i
 assert(!api.nearViewport(fakeRow(-5000, -4000)), "a message far above the screen waits until you scroll there");
 assert(!api.nearViewport(fakeRow(3000, 3200)), "a message far below the screen waits until you scroll there");
 assert(source.includes('item.textContent = "• " + point'), "each summary point is drawn with a bullet");
+assert(api.summaryColors(false).bg === "rgba(244,229,249,.90)", "light summary cards use a translucent violet tint");
+assert(api.summaryColors(true).bg === "rgba(63,42,72,.90)", "dark summary cards use a translucent violet tint");
 assert(source.includes("display:block;margin:3px 0"), "each bullet is on its own line");
 assert(source.includes("white-space") || source.includes("whiteSpace"), "a fallback card keeps the line breaks");
 
@@ -244,7 +290,7 @@ const belowWide = api.placeBesideMenu(wideMenu, 280, 80, 1280, 800);
 assert(belowWide.side === "below", "a full-width header menu uses the free space under it");
 assert(!coversMenu(belowWide, wideMenu), "the summary menu under a full-width menu does not cover its rows");
 
-function menuFixture(lang = "en") {
+function menuFixture(lang = "en", options = {}) {
   class MenuEl extends El {
     constructor(tag) { super(tag); this.style = {}; this.listeners = {}; }
     replaceChildren() { this.children = []; }
@@ -265,7 +311,7 @@ function menuFixture(lang = "en") {
     documentElement: new MenuEl("html"),
     createElement: (tag) => new MenuEl(tag),
     querySelector: () => null,
-    querySelectorAll: () => [nativeMenu],
+    querySelectorAll: () => options.noNativeMenu ? [] : [nativeMenu],
     getElementById: () => null,
     addEventListener(type, handler) { (handlers[type] ||= []).push(handler); },
     dispatchEvent(event) { for (const handler of handlers[event.type] || []) handler(event); },
@@ -273,12 +319,15 @@ function menuFixture(lang = "en") {
   const calls = [];
   const holds = [];
   let chat = { id: "1555@c.us", formattedTitle: "Ada" };
+  let now = 1000;
+  let timer = null;
   const context = {
     location: { origin: "https://web.whatsapp.com" },
     __WR_LANG: lang,
     document: doc,
     WPP: { chat: { getActiveChat: () => chat } },
-    setTimeout: () => 1,
+    Date: class extends Date { static now() { return now; } },
+    setTimeout: (fn) => { timer = fn; return 1; },
     clearTimeout() {},
     KeyboardEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
     __whatrustMenuHold: (key, held) => holds.push([key, held]),
@@ -295,24 +344,64 @@ function menuFixture(lang = "en") {
   main.id = "main";
   const header = main.appendChild(new MenuEl("header"));
   const button = header.appendChild(new MenuEl("button"));
-  button.setAttribute("data-icon", "menu");
+  if (options.nestedIcon) {
+    const icon = button.appendChild(new MenuEl("span"));
+    icon.setAttribute("data-icon", "menu");
+    button.querySelectorAll = () => [icon];
+  } else button.setAttribute("data-icon", "menu");
   const event = (target, detail = 1) => ({ target, detail, clientX: 1110, clientY: 60, preventDefault() {}, stopPropagation() {} });
-  doc.dispatchEvent({ type: "pointerdown", ...event(button) });
-  const companion = doc.documentElement.children[0];
+  doc.dispatchEvent({ type: options.keyboard ? "click" : "pointerdown", ...event(button, options.keyboard ? 0 : 1) });
   return {
-    companion, calls, holds,
+    get companion() { return doc.documentElement.children[0]; }, calls, holds,
+    advance() { now += 500; const fn = timer; timer = null; if (fn) fn(); },
     setChat(value) { chat = value; },
     pointer(row) { doc.dispatchEvent({ type: "pointerdown", ...event(row) }); },
     keyboard(row) { row.listeners.click(event(row, 0)); },
+    headerPointer() { doc.dispatchEvent({ type: "pointerdown", ...event(button) }); },
+    headerKeyboard() { doc.dispatchEvent({ type: "click", ...event(button, 0) }); },
   };
 }
 const menu = menuFixture();
 const rows = menu.companion.children;
 assert(rows.length === 2 && rows[0].children[0].textContent === "Create summary" && rows[1].children[0].textContent === "Scheduled messages", "scheduled messages sits immediately below Create summary");
-assert(rows[1].tagName === "button" && rows[1].type === "button", "the scheduled list entry is a native keyboard accessible button");
-menu.pointer(rows[1]);
-assert(menu.calls.length === 1 && menu.calls[0].onlyChat === true && menu.calls[0].current.id === "1555@c.us" && menu.calls[0].current.name === "Ada", "the entry opens only the captured chat's scheduled messages");
-assert(menu.calls[0].closed && menu.calls[0].escaped === 1 && menu.holds.at(-1)[1] === false, "native and companion menus close and release their hold before opening the list");
+menu.pointer(rows[0]);
+const ranges = menu.companion.children;
+const panel = ranges[0];
+const unitButtons = panel.children[3].children;
+const amount = panel.children[5];
+assert(panel.children[0].textContent === "Summarize chat" && panel.children[1].textContent.includes("how far back"), "the picker explains its purpose");
+assert(unitButtons[0].children[0].textContent === "Hours" && unitButtons[1].children[0].textContent === "Days", "the picker offers two distinct units");
+assert(amount.value === "1" && unitButtons[0].getAttribute("aria-pressed") === "true", "hours defaults to one and is selected");
+assert(amount.min === "1" && amount.step === "1", "the amount input accepts positive whole numbers");
+amount.value = "4";
+menu.pointer(unitButtons[1]);
+assert(amount.value === "1" && amount.getAttribute("aria-label") === "Number of days" && unitButtons[1].getAttribute("aria-pressed") === "true", "days defaults to one and is clearly selected");
+amount.value = "3";
+menu.keyboard(unitButtons[0]);
+assert(amount.value === "4" && unitButtons[0].getAttribute("aria-pressed") === "true", "switching units preserves each amount and works with the keyboard");
+assert(panel.children[7].children[0].textContent === "Create summary", "an explicit create button starts the summary");
+assert(panel.children[8].children[0].textContent === "Cancel", "the picker has an explicit cancel action");
+menu.pointer(panel.children[8]);
+assert(menu.companion.style.display === "none" && menu.holds.at(-1)[1] === false, "cancel closes the picker and releases the menu hold");
+const toggleMenu = menuFixture();
+toggleMenu.headerPointer();
+assert(toggleMenu.companion.style.display === "none" && toggleMenu.holds.at(-1)[1] === false, "clicking the header a second time closes the companion and releases its hold");
+toggleMenu.headerPointer();
+assert(toggleMenu.companion.style.display === "block", "clicking the header again reopens the companion");
+const toggleKeyboard = menuFixture("en", { keyboard: true });
+toggleKeyboard.headerKeyboard();
+assert(toggleKeyboard.companion.style.display === "none", "keyboard activation also toggles the companion closed");
+const nestedMenu = menuFixture("en", { nestedIcon: true, noNativeMenu: true });
+nestedMenu.advance();
+assert(nestedMenu.companion.style.display === "block" && nestedMenu.companion.children[0].children[0].textContent === "Create summary", "a nested menu icon opens the companion even when the native menu cannot be located");
+const keyboardHeader = menuFixture("en", { keyboard: true });
+assert(keyboardHeader.companion.children[0].children[0].textContent === "Create summary", "keyboard activation of the header menu opens the companion");
+const scheduledMenu = menuFixture();
+const scheduledRow = scheduledMenu.companion.children[1];
+assert(scheduledRow.tagName === "button" && scheduledRow.type === "button", "the scheduled list entry is a native keyboard accessible button");
+scheduledMenu.pointer(scheduledRow);
+assert(scheduledMenu.calls.length === 1 && scheduledMenu.calls[0].onlyChat === true && scheduledMenu.calls[0].current.id === "1555@c.us" && scheduledMenu.calls[0].current.name === "Ada", "the entry opens only the captured chat's scheduled messages");
+assert(scheduledMenu.calls[0].closed && scheduledMenu.calls[0].escaped === 1 && scheduledMenu.holds.at(-1)[1] === false, "native and companion menus close and release their hold before opening the list");
 const keyboardMenu = menuFixture();
 keyboardMenu.keyboard(keyboardMenu.companion.children[1]);
 assert(keyboardMenu.calls.length === 1, "keyboard activation opens the scheduled list");

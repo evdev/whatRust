@@ -356,6 +356,7 @@ pub fn run() {
             voice::voice_transcripts,
             voice::search_transcripts,
             chat_summary::chat_summary_consent,
+            chat_summary::chat_summary_token_count,
             chat_summary::summarize_chat,
             chat_summary::chat_summary_save,
             chat_summary::chat_summaries,
