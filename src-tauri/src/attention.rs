@@ -738,10 +738,15 @@ fn prune(chat: &mut Chat, at: u64) -> bool {
     }
     let count = chat.decisions.len();
     chat.decisions.retain(|d| {
-        chat.messages
+        at.saturating_sub(d.checked_at) <= LOOKBACK && chat.messages
             .iter()
             .any(|m| !m.deleted && m.message.msg_id == d.message_id)
     });
+    if chat.decisions.len() > 24 {
+        chat.decisions.sort_by_key(|d| d.checked_at);
+    }
+    let excess = chat.decisions.len().saturating_sub(24);
+    chat.decisions.drain(..excess);
     changed || old != chat.messages.len() || count != chat.decisions.len()
 }
 
@@ -882,7 +887,6 @@ fn snapshot(
         let ready = session_ready(runtime, id, at);
         let mut items = Vec::new();
         let mut rules = Vec::new();
-        let mut decisions = Vec::new();
         let mut pending = 0;
         for (id_chat, mut c) in chats(tx, id)? {
             if prune(&mut c, at) {
@@ -890,22 +894,6 @@ fn snapshot(
             }
             let included = allowed(&a.prefs, &id_chat);
             pending += usize::from(included && c.pending_since > 0);
-            if included {
-                for decision in &c.decisions {
-                    if let Some(message) = c
-                        .messages
-                        .iter()
-                        .find(|m| m.message.msg_id == decision.message_id && !m.deleted)
-                    {
-                        decisions.push(serde_json::json!({
-                            "message": message.message, "passage": decision.passage,
-                            "provider": decision.provider, "checked_at": decision.checked_at,
-                            "choice": decision.choice, "probability": decision.probability,
-                            "outcome": decision.outcome,
-                        }));
-                    }
-                }
-            }
             for &kind in &c.muted {
                 let name = c.items.first().map(|i| &i.message.chat_name);
                 rules.push(serde_json::json!({"id": rule_id(&id_chat, kind), "chat_name": name, "kind": kind}));
@@ -960,8 +948,6 @@ fn snapshot(
                 }));
             }
         }
-        decisions.sort_by_key(|d| std::cmp::Reverse(d["checked_at"].as_u64().unwrap_or(0)));
-        decisions.truncate(100);
         let pause = if !a.prefs.enabled {
             ""
         } else if key(app, &a.prefs).is_none() {
@@ -981,7 +967,7 @@ fn snapshot(
             "backfill_from": a.backfill_from, "next_check": next_check(&a, at),
             "key_configured": key(app, &a.prefs).is_some(), "time_zone": a.prefs.time_zone,
             "excluded_chats": a.prefs.excluded_chats, "group_chats": a.prefs.group_chats,
-            "items":items, "rules":rules, "decisions":decisions, "undo_note":undo_note,
+            "items":items, "rules":rules, "undo_note":undo_note,
         }))
     })
 }
@@ -1004,6 +990,35 @@ pub fn attention_list(window: Webview, app: AppHandle) -> Result<serde_json::Val
     let id = remote(&window, &app)?;
     recover_moves(&app, &id)?;
     snapshot(&app, &id, None)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn attention_checks(window: Webview, app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
+    let id = remote(&window, &app)?;
+    transaction(&app, |tx, _| {
+        let at = now();
+        let a = account(tx, &id)?;
+        let mut decisions = Vec::new();
+        for (id_chat, mut c) in chats(tx, &id)? {
+            if prune(&mut c, at) {
+                save_chat(tx, &id, &id_chat, &c)?;
+            }
+            if !allowed(&a.prefs, &id_chat) { continue; }
+            for decision in &c.decisions {
+                if let Some(message) = c.messages.iter().find(|m| m.message.msg_id == decision.message_id && !m.deleted) {
+                    decisions.push(serde_json::json!({
+                        "message": message.message, "passage": decision.passage,
+                        "provider": decision.provider, "checked_at": decision.checked_at,
+                        "choice": decision.choice, "probability": decision.probability,
+                        "outcome": decision.outcome,
+                    }));
+                }
+            }
+        }
+        decisions.sort_by_key(|d| std::cmp::Reverse(d["checked_at"].as_u64().unwrap_or(0)));
+        decisions.truncate(100);
+        Ok(decisions)
+    })
 }
 
 fn invalidate_edited_resolution(item: &mut Item, message_id: &str) {
@@ -2666,6 +2681,27 @@ mod tests {
             assert!(chat.items[0].undo.is_none());
             assert!(!chat.items[0].auto_resolved);
         }
+    }
+
+    #[test]
+    fn attention_check_history_is_bounded_even_for_pending_messages() {
+        let at = LOOKBACK + 10_000;
+        let mut chat = Chat::default();
+        for index in 0..30 {
+            let mut source = message(index + 1, "Pending message");
+            source.incoming_revision = 1;
+            chat.decisions.push(DecisionRecord {
+                message_id: source.message.msg_id.clone(), passage: "text".into(),
+                provider: Provider::Openai, checked_at: at - 100 + index,
+                choice: None, probability: None, outcome: None,
+            });
+            chat.messages.push(source);
+        }
+        chat.decisions[0].checked_at = at - LOOKBACK - 1;
+        assert!(prune(&mut chat, at));
+        assert_eq!(chat.decisions.len(), 24);
+        assert!(chat.decisions.iter().all(|d| at - d.checked_at <= LOOKBACK));
+        assert_eq!(chat.decisions.first().unwrap().checked_at, at - 94);
     }
 
     #[test]

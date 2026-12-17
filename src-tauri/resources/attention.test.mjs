@@ -69,4 +69,28 @@ api.setSnapshot({ enabled: true, group_chats: [] });
 assert.equal(api.mapMessage(raw), null);
 await api.ingest([named]);
 assert.equal(calls.length, 2);
+
+// A recovered connection must be reported before the history scan completes.
+const recoveryCalls = [];
+const recoveredState = { enabled: true, pause: "offline", since: 123, items: [] };
+const recoveryWindow = {
+  __WHATRUST_TEST: true,
+  WPP: { isReady: true, conn: {}, chat: { list: async () => {
+    assert.equal(recoveryCalls[0].command, "attention_ingest");
+    assert.equal(recoveryCalls[0].args.coverage.offline, undefined);
+    assert.equal(recoveryCalls[1].command, "attention_list");
+    return [];
+  } } },
+  __TAURI__: { core: { invoke: async (command, args) => {
+    recoveryCalls.push({ command, args });
+    if (command === "attention_list") return { ...recoveredState, pause: "" };
+  } } },
+  dispatchEvent() {},
+};
+runInNewContext(readFileSync(new URL("./attention.js", import.meta.url), "utf8"), {
+  window: recoveryWindow, location: { origin: "https://web.whatsapp.com" }, setTimeout, clearTimeout, Event: class {},
+});
+recoveryWindow.__whatrustAttentionApi.setSnapshot(recoveredState);
+await recoveryWindow.__whatrustAttentionApi.collect(recoveredState);
+assert.equal(recoveryCalls[0].args.coverage.partial, true);
 console.log("Needs Attention group collection tests passed");

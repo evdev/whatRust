@@ -927,7 +927,7 @@ pub(super) fn apply_with_auto(
             outcome: Some(outcome),
         });
     }
-    c.decisions.drain(..c.decisions.len().saturating_sub(100));
+    c.decisions.drain(..c.decisions.len().saturating_sub(24));
     for (index, id) in batch.existing.iter().enumerate() {
         let Some(answer) = answers.get(&format!("close_o{}", index + 1)) else {
             if auto_clear {

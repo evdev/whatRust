@@ -20,6 +20,7 @@
   let mutations = 0;
   let wakeTimer;
   let tickPending;
+  let tickAgain = false;
   const groupRoster = new Map();
 
   function el(tag, text, className) {
@@ -155,14 +156,19 @@
     .attention button.primary,.attention button[aria-pressed=true]{background:#f0bd68;border-color:#f0bd68;color:#30230b}
     .attention button.close{background:transparent;border:0;padding:3px 9px;font-size:22px}
     .attention .status{color:var(--dim);padding:0 12px 8px;font-size:12px;display:grid;gap:4px}
+    .attention .status:empty{display:none}
     .attention .status button{justify-self:start}
-    .attention nav{display:flex;gap:5px;flex-wrap:wrap;padding:0 12px 10px}
+    .attention nav{display:flex;gap:4px;flex-wrap:nowrap;overflow-x:auto;padding:0 12px 10px}
+    .attention nav button{flex:1 0 auto;white-space:nowrap;padding:6px 4px}
     .attention nav button,.attention .actions button{font-size:12px}
     .attention .body{padding:0 12px 12px;min-height:0;overflow:auto;flex:1}
     .attention section + section{margin-top:12px}
     .attention article,.attention form{background:var(--bg);padding:11px;border:1px solid var(--line);border-radius:10px;margin:0 0 7px;display:grid;gap:8px}
     .attention blockquote{margin:0;padding:2px 0 2px 8px;border-inline-start:2px solid var(--line);white-space:pre-wrap;overflow-wrap:anywhere}
     .attention .actions{display:flex;flex-wrap:wrap;align-items:center;gap:5px}
+    .attention .more-row{display:flex;align-items:flex-start;gap:5px}
+    .attention .more-row details{flex:1;min-width:0;padding:0}
+    .attention .more-row button.feedback{padding:3px 5px;font-size:12px;line-height:1}
     .attention .muted{color:var(--dim);font-size:12px}
     .attention .due{color:#b9543c;font-weight:650}
     .attention .empty{padding:16px 0;color:var(--dim)}
@@ -178,8 +184,7 @@
     .attention .suggestion{margin-top:8px;padding-top:8px;border-top:1px solid var(--line);display:grid;gap:8px}
   `;
 
-  function detailTime(item) {
-    const now = Date.now();
+  function detailTime(item, now) {
     if (item.snooze_until > now) return L("Adiado até ", "Snoozed until ") + dateLabel(item.snooze_until);
     if (item.due_at) return L("Prazo ", "Due ") + dateLabel(item.due_at);
     return "";
@@ -191,12 +196,32 @@
     return L("Ação pendente", "Action needed");
   }
 
+  function reconcileChildren(parent, nodes) {
+    const keep = new Set(nodes);
+    for (const child of Array.from(parent.children)) if (!keep.has(child)) child.remove();
+    let next = parent.firstElementChild;
+    for (const node of nodes) {
+      if (node === next) next = next.nextElementSibling;
+      else if (node.parentNode === parent && typeof parent.moveBefore === "function") parent.moveBefore(node, next);
+      else parent.insertBefore(node, next);
+    }
+  }
+
+  function cardKey(items, now) {
+    return JSON.stringify(items.map(item => [item.id, item.state_version, item.title, item.kind,
+      item.state, item.message, item.due_at, item.snooze_until, item.vote, item.manual, item.muted,
+      item.review_close, item.unavailable, item.moved_id, item.moved_kind, item.mute_suggested,
+      item.auto_resolved, item.resolution_message, item.snooze_until > now, item.due_at < now]));
+  }
+
   function mount(slot, options) {
     let section = "review";
     let editor = null;
-    let fingerprint = "";
+    let statusKey, scopeRenderKey, bodySection;
     let active = true;
     const expandedMessages = new Set();
+    let groupsByChat = new Map();
+    let cardsByMessage = new Map();
     const style = el("style", CSS);
     const frame = el("div", null, "attention");
     const head = el("header");
@@ -214,6 +239,23 @@
     const body = el("div", null, "body");
     frame.append(head, status, scope, nav, body);
     slot.replaceChildren(style, frame);
+
+    const tabs = new Map([
+      ["review", L("Revisão", "Review")], ["inbox", L("Caixa de entrada", "Inbox")],
+      ["waiting", L("Esperando", "Waiting")], ["history", L("Histórico", "History")],
+      ["rules", L("Preferências", "Preferences")],
+    ].map(([key, label]) => {
+      const tab = button(label, () => {
+        section = key;
+        editor?.remove();
+        editor = null;
+        body.scrollTop = 0;
+        render();
+        tab.focus({ preventScroll: true });
+      });
+      nav.append(tab);
+      return [key, tab];
+    }));
 
     const error = () => options.toast(L("Não foi possível salvar essa alteração.", "Could not save that change."));
 
@@ -234,8 +276,13 @@
     }
 
     function renderStatus() {
-      status.replaceChildren();
       const state = snapshot;
+      const key = state ? JSON.stringify([state.enabled, state.provider, state.last_checked,
+        state.since, state.pending, state.coverage, state.coverage_through, state.pause,
+        state.key_configured, state.next_check]) : "loading";
+      if (key === statusKey) return;
+      statusKey = key;
+      status.replaceChildren();
       const text = (line) => status.append(el("p", line));
       if (!state) {
         text(L("Carregando…", "Loading…"));
@@ -246,17 +293,7 @@
         status.append(button(L("Abrir configurações", "Open settings"), () => invoke("open_app_panel").catch(error)));
         return;
       }
-      if (state.provider) {
-        const provider = { openai: "OpenAI Luna", gemini: "Gemini Decision", jev: "TypeSafe Jev" }[state.provider];
-        if (provider) text(provider);
-      }
-      if (state.last_checked) text(L("Última verificação ", "Last successful check ") + dateLabel(state.last_checked));
-      else text(L("Aguardando a primeira verificação.", "Waiting for the first check."));
-      if (state.since) text(L("Cobertura a partir de ", "Coverage starts ") + dateLabel(state.since));
-      if (state.pending) text(L("Conversas pendentes ", "Pending chats ") + state.pending);
       const coverage = typeof state.coverage === "string" ? state.coverage : "";
-      if (coverage === "complete" && state.coverage_through) text(L("Cobertura até ", "Coverage through ") + dateLabel(state.coverage_through));
-      if (coverage === "partial" || state.coverage?.partial) text(L("Cobertura parcial. Algumas mensagens ainda não estão disponíveis.", "Partial coverage. Some messages are still unavailable."));
       if (coverage === "offline" || state.coverage?.offline) text(L("WhatsApp desconectado. As verificações serão retomadas após a conexão.", "WhatsApp is offline. Checks resume after reconnecting."));
       const pauses = {
         budget: L("Pausado pelo limite mensal.", "Paused at the monthly limit."),
@@ -270,16 +307,19 @@
       };
       if (state.pause) text(pauses[state.pause] || pauses.provider);
       if (!state.key_configured || state.pause === "request") status.append(button(L("Abrir configurações", "Open settings"), () => invoke("open_app_panel").catch(error)));
-      if (state.next_check && !state.pause && state.key_configured) text(L("Próxima verificação ", "Next check ") + dateLabel(state.next_check));
     }
 
     function renderScope() {
       const current = options.activeChat();
-      scope.hidden = !snapshot?.enabled || !current?.id;
+      const hidden = !snapshot?.enabled || !current?.id;
+      if (scope.hidden !== hidden) scope.hidden = hidden;
       if (scope.hidden) return;
       const excluded = (snapshot.excluded_chats || []).includes(current.id);
       const group = current.id.endsWith("@g.us");
       const allowed = (snapshot.group_chats || []).includes(current.id);
+      const key = JSON.stringify([current.id, current.name, excluded, allowed]);
+      if (key === scopeRenderKey) return;
+      scopeRenderKey = key;
       scopeBody.replaceChildren(el("p", current.name || L("Conversa atual", "Current chat")));
       scopeBody.append(button(excluded ? L("Incluir", "Include chat") : L("Excluir", "Exclude chat"), () => {
         accept("", excluded ? "include_chat" : "exclude_chat", { chat_id: current.id }, false).then(tick).catch(error);
@@ -311,6 +351,7 @@
       const cancel = button(L("Cancelar", "Cancel"), () => {
         form.remove();
         editor = null;
+        render();
       });
       row.append(save, cancel);
       const hint = el("p", "", "error");
@@ -456,21 +497,25 @@
       }));
     }
 
-    function card(item, showSource = true) {
+    function card(item, now, showSource = true) {
       const box = showSource ? el("article") : el("div", null, "suggestion");
       box.setAttribute("data-attention-id", item.id);
-      const time = detailTime(item);
-      box.append(el("p", kindLabel(item.kind) + (time ? " · " + time : ""), time && item.due_at < Date.now() ? "muted due" : "muted"));
+      const time = detailTime(item, now);
+      box.append(el("p", kindLabel(item.kind) + (time ? " · " + time : ""), time && item.due_at < now ? "muted due" : "muted"));
       box.append(el("h3", item.title || kindLabel(item.kind)));
       const row = el("div", null, "actions");
       if (showSource) appendSource(box, row, item);
-      const doAction = (label, name, className, pressed) => {
+      const doAction = (label, name, className, pressed, accessibleLabel, target = row) => {
         const node = button(label, () => {
           node.disabled = true;
-          accept(item.id, name, { expected_version: item.state_version }).catch(() => { node.disabled = false; error(); });
+          accept(item.id, name, { expected_version: item.state_version }).catch(error).finally(() => { node.disabled = false; });
         }, className);
+        if (accessibleLabel) {
+          node.setAttribute("aria-label", accessibleLabel);
+          node.setAttribute("title", accessibleLabel);
+        }
         if (pressed !== undefined) node.setAttribute("aria-pressed", String(pressed));
-        row.append(node);
+        target.append(node);
       };
       if (item.state === "moved") {
         if (item.moved_id) row.append(button(L("Abrir destino", "Open destination"), () => options.openDestination(item.moved_id, item.moved_kind)));
@@ -505,8 +550,6 @@
         if (item.kind === "waiting") row.append(button(L("Definir acompanhamento…", "Set follow-up time…"), () => editSnooze(box, item, "follow_at")));
         doAction(L("Dispensar", "Dismiss"), "dismiss");
         if (!item.manual) {
-          doAction(L("Útil", "Useful"), "useful", "", item.vote === "useful");
-          doAction(L("Não é útil", "Not useful"), "not_useful");
           const more = el("details");
           more.append(el("summary", L("Mais opções", "More options")));
           const actions = el("div", null, "actions");
@@ -514,7 +557,11 @@
           actions.append(button(L("Já resolvido", "Already handled"), () => accept(item.id, "already_handled", { expected_version: item.state_version }).catch(error)));
           if (!item.muted) actions.append(button(L("Silenciar este tipo", "Mute this kind"), () => editMute(box, item)));
           more.append(actions);
-          box.append(row, more);
+          const moreRow = el("div", null, "more-row");
+          moreRow.append(more);
+          doAction("👍", "useful", "feedback", item.vote === "useful", L("Útil", "Useful"), moreRow);
+          doAction("👎", "not_useful", "feedback", undefined, L("Não é útil", "Not useful"), moreRow);
+          box.append(row, moreRow);
         }
       }
       if (!row.parentNode) box.append(row);
@@ -524,8 +571,8 @@
       return box;
     }
 
-    function messageCard(key, items) {
-      if (items.length === 1) return card(items[0]);
+    function messageCard(key, items, now) {
+      if (items.length === 1) return card(items[0], now);
       const box = el("article");
       const row = el("div", null, "actions");
       const source = items.find(item => item.message?.snippet && !item.unavailable) || items[0];
@@ -538,25 +585,28 @@
         else expandedMessages.delete(key);
       });
       suggestions.append(el("summary", L("Ver sugestões", "See suggestions")));
-      for (const item of items) suggestions.append(card(item, false));
+      for (const item of items) suggestions.append(card(item, now, false));
       box.append(suggestions);
       return box;
     }
 
     let checkSearch = "";
+    let updateChecks;
+    let rulesKey;
 
-    function renderChecks(decisions) {
-      if (!decisions.length) {
-        body.append(el("p", L("Ainda não há verificações recentes registradas.", "No recent checks recorded yet."), "empty"));
-        return;
-      }
+    function createChecksView() {
+      const back = button(L("← Preferências", "← Preferences"), () => {
+        section = "rules";
+        body.scrollTop = 0;
+        render();
+      });
       const label = el("label", L("Buscar por conversa ou mensagem", "Search by chat or message"), "check-search");
       const search = el("input");
       search.type = "search";
       search.value = checkSearch;
       label.append(search);
       const results = el("div");
-      body.append(label, results);
+      body.append(back, label, results);
       const outcomes = {
         no_usable_text: L("Sem texto disponível para verificar.", "There was no usable text to check."),
         no_decision: L("O modelo não retornou uma decisão utilizável.", "The model returned no usable decision."),
@@ -582,14 +632,24 @@
         renew: L("Tarefa retomada", "Work resumed"),
       };
       const providers = { openai: "OpenAI Luna", gemini: "Gemini Decision", jev: "TypeSafe Jev" };
+      let decisions = [];
+      let rendered = new Map();
+      const empty = el("p", "", "empty");
       function renderResults() {
         const query = checkSearch.trim().toLocaleLowerCase();
+        const next = new Map();
         const entries = [];
         for (const decision of decisions) {
           const source = decision.message;
           const title = source?.chat_name || L("Conversa", "Chat");
           if (query && ![title, source?.sender, decision.passage].some(value => value?.toLocaleLowerCase().includes(query))) continue;
-          const entry = el("article");
+          const key = JSON.stringify(decision);
+          const saved = rendered.get(key)?.shift();
+          const entry = saved || el("article");
+          if (!next.has(key)) next.set(key, []);
+          next.get(key).push(entry);
+          entries.push(entry);
+          if (saved) continue;
           entry.append(el("h3", title));
           if (decision.passage) entry.append(el("blockquote", decision.passage));
           const outcome = outcomes[decision.outcome];
@@ -602,60 +662,85 @@
             actions.append(button(L("Abrir mensagem", "Open message"), () => options.openMessage(source)));
             entry.append(actions);
           }
-          entries.push(entry);
         }
-        results.replaceChildren(...(entries.length ? entries : [el("p", L("Nenhuma verificação encontrada.", "No matching checks."), "empty")]));
+        rendered = next;
+        label.hidden = !decisions.length;
+        if (!entries.length) {
+          const text = decisions.length ? L("Nenhuma verificação encontrada.", "No matching checks.")
+            : L("Ainda não há verificações recentes registradas.", "No recent checks recorded yet.");
+          if (empty.textContent !== text) empty.textContent = text;
+        }
+        reconcileChildren(results, entries.length ? entries : [empty]);
       }
       search.addEventListener("input", () => {
         checkSearch = search.value;
         renderResults();
       });
-      renderResults();
+      return value => { decisions = value; renderResults(); };
     }
 
+    const emptyInbox = el("p", "", "empty");
+    const waitingHint = el("p", L("Itens adiados ou aguardando outra pessoa ficam aqui. Quando chegar o horário definido, eles aparecem na Caixa de entrada.", "Snoozed items and items waiting on someone appear here. They move to Inbox when their scheduled time arrives."), "muted waiting-hint");
+
     function render() {
-      if (!active || root.__whatrustLocked) return;
+      if (!active || root.__whatrustLocked || editor?.isConnected) return;
       const state = snapshot;
       const now = Date.now();
       const activeItems = state?.items || [];
-      const next = JSON.stringify([section, state, activeItems.map(item => [showInInbox(item, now), Math.sign((item.due_at || 0) - now), item.snooze_until > now]), options.activeChat()]);
-      if (editor?.isConnected || next === fingerprint) return;
-      fingerprint = next;
-      const previousPosition = body.scrollTop;
       renderStatus();
       renderScope();
-      nav.replaceChildren();
       const reviewCount = groupByMessage(activeItems.filter(needsReview)).size;
       const reviewLabel = L("Revisão", "Review");
-      const views = [
-        ["review", reviewCount ? reviewLabel + " (" + reviewCount + ")" : reviewLabel],
-        ["inbox", L("Caixa de entrada", "Inbox")],
-        ["waiting", L("Esperando", "Waiting")],
-        ["history", L("Histórico", "History")],
-        ["decisions", L("Verificações", "Checks")],
-        ["rules", L("Preferências", "Preferences")],
-      ];
-      for (const [key, text] of views) {
-        const tab = button(text, () => {
-          section = key;
-          editor?.remove();
-          editor = null;
-          body.scrollTop = 0;
-          render();
-          nav.querySelector('[aria-pressed="true"]')?.focus();
-        });
-        tab.setAttribute("aria-pressed", String(section === key));
-        nav.append(tab);
+      const reviewText = reviewCount ? `${reviewLabel} (${reviewCount})` : reviewLabel;
+      if (tabs.get("review").textContent !== reviewText) tabs.get("review").textContent = reviewText;
+      for (const [key, tab] of tabs) {
+        const pressed = String(section === key || (section === "decisions" && key === "rules"));
+        if (tab.getAttribute("aria-pressed") !== pressed) tab.setAttribute("aria-pressed", pressed);
       }
-      body.replaceChildren();
+      const nextSection = state ? section : null;
+      if (nextSection !== bodySection) {
+        bodySection = nextSection;
+        body.replaceChildren();
+        groupsByChat.clear();
+        cardsByMessage.clear();
+        updateChecks = undefined;
+        rulesKey = undefined;
+      }
       if (!state) return;
       if (section === "decisions") {
-        renderChecks(state.decisions || []);
-        body.scrollTop = previousPosition;
+        if (!updateChecks) {
+          updateChecks = createChecksView();
+          const update = updateChecks;
+          const loading = el("p", L("Carregando verificações…", "Loading checks…"), "empty");
+          body.append(loading);
+          invoke("attention_checks").then(decisions => {
+            if (!active || section !== "decisions" || updateChecks !== update) return;
+            loading.remove();
+            update(Array.isArray(decisions) ? decisions : []);
+          }).catch(() => {
+            if (!active || section !== "decisions" || updateChecks !== update) return;
+            loading.textContent = L("Não foi possível carregar as verificações.", "Could not load checks.");
+            loading.append(button(L("Tentar novamente", "Try again"), () => {
+              section = "rules";
+              render();
+              section = "decisions";
+              render();
+            }));
+          });
+        }
         return;
       }
       if (section === "rules") {
         const rules = state.rules || [];
+        const key = JSON.stringify(rules);
+        if (rulesKey === key) return;
+        rulesKey = key;
+        body.replaceChildren();
+        body.append(button(L("Verificações", "Checks"), () => {
+          section = "decisions";
+          body.scrollTop = 0;
+          render();
+        }));
         if (!rules.length) body.append(el("p", L("Nenhuma regra de silêncio.", "No mute rules."), "empty"));
         for (const rule of rules) {
           const entry = el("article");
@@ -684,8 +769,12 @@
         const complete = state.enabled && state.coverage_through && !state.pending && !state.pause
           && !activeItems.some(item => item.state === "review" || item.review_close)
           && (state.coverage === "complete" || (state.coverage && !state.coverage.partial && !state.coverage.offline));
-        body.append(el("p", section === "inbox" && complete
-          ? L("Tudo em dia.", "All caught up.") : L("Nenhum item aqui.", "Nothing here yet."), "empty"));
+        const text = section === "inbox" && complete ? L("Tudo em dia.", "All caught up.")
+          : L("Nenhum item aqui.", "Nothing here yet.");
+        if (emptyInbox.textContent !== text) emptyInbox.textContent = text;
+        reconcileChildren(body, section === "waiting" ? [waitingHint, emptyInbox] : [emptyInbox]);
+        groupsByChat.clear();
+        cardsByMessage.clear();
         return;
       }
       visible.sort((a, b) => {
@@ -695,19 +784,35 @@
         if ((a.rank || 0) !== (b.rank || 0)) return (b.rank || 0) - (a.rank || 0);
         return (b.message?.msg_epoch || 0) - (a.message?.msg_epoch || 0);
       });
+      const previousPosition = body.scrollTop;
+      const focusRoot = slot.getRootNode?.();
+      const focused = focusRoot?.activeElement;
       const groups = new Map();
+      const cards = new Map();
       for (const [messageKey, items] of groupByMessage(visible)) {
         const item = items[0];
         const key = item.message?.chat_id || "";
         if (!groups.has(key)) {
-          const group = el("section");
-          group.append(el("h2", item.message?.chat_name || L("Conversa", "Chat")));
-          body.append(group);
-          groups.set(key, group);
+          const group = groupsByChat.get(key) || { node: el("section"), heading: el("h2") };
+          const name = item.message?.chat_name || L("Conversa", "Chat");
+          if (group.heading.textContent !== name) group.heading.textContent = name;
+          groups.set(key, { ...group, children: [group.heading] });
         }
-        groups.get(key).append(messageCard(messageKey, items));
+        // The version protects actions from stale updates, but some visible
+        // changes (such as a redacted source or a due date passing) don't bump it.
+        const keyForCard = cardKey(items, now);
+        const previous = cardsByMessage.get(messageKey);
+        const card = previous?.key === keyForCard ? previous : { key: keyForCard, node: messageCard(messageKey, items, now) };
+        cards.set(messageKey, card);
+        groups.get(key).children.push(card.node);
       }
-      body.scrollTop = previousPosition;
+      for (const group of groups.values()) reconcileChildren(group.node, group.children);
+      const groupNodes = Array.from(groups.values(), group => group.node);
+      reconcileChildren(body, section === "waiting" ? [waitingHint, ...groupNodes] : groupNodes);
+      groupsByChat = groups;
+      cardsByMessage = cards;
+      if (focused?.isConnected && focusRoot.activeElement !== focused && body.contains(focused)) focused.focus({ preventScroll: true });
+      if (body.scrollTop !== previousPosition) body.scrollTop = previousPosition;
     }
 
     const closeView = () => {
@@ -1075,6 +1180,11 @@
       discovery = null;
       discoveryRetryAt = 0;
     }
+    // Mark the connection as recovered before potentially slow history reads.
+    if (state.pause === "offline") {
+      await ingest([], { through: state.catch_up_from || state.since || 0, partial: true });
+      await refresh();
+    }
     if (Date.now() < discoveryRetryAt) return;
     if (!discovery || discovery.scope !== scopeKey(state)) discovery = await startDiscovery(state);
     const scan = discovery;
@@ -1116,6 +1226,10 @@
   }
 
   function tick() {
+    if (tickPending) {
+      tickAgain = true;
+      return tickPending;
+    }
     if (!tickPending) tickPending = refresh().then(async state => {
       arm();
       try {
@@ -1123,13 +1237,19 @@
       } catch {
         if (state?.enabled) await ingest([], { through: state.catch_up_from || state.since || 0, partial: true, offline: !connected() }).catch(() => {});
       }
-    }).finally(() => { tickPending = null; });
+    }).finally(() => {
+      tickPending = null;
+      if (tickAgain) {
+        tickAgain = false;
+        tick();
+      }
+    });
     return tickPending;
   }
 
   if (root.__WHATRUST_TEST) {
     root.__whatrustAttentionApi = { groupContext, mapMessage, ingest, badge, mount, collect, queue, flush,
-      setSnapshot: value => { snapshot = value; } };
+      setSnapshot: value => { snapshot = value; mounted?.render(); } };
     return;
   }
   root.__wrAttention = { mount, badge, mark, refresh };
@@ -1139,7 +1259,11 @@
   root.addEventListener("offline", tick);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
   setInterval(tick, MINUTE);
-  const ready = () => { arm(); if (!subscribed) setTimeout(ready, 1000); };
+  const ready = () => {
+    arm();
+    if (!subscribed) setTimeout(ready, 1000);
+    else tick();
+  };
   ready();
   tick();
 })();

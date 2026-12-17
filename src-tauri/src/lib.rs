@@ -382,6 +382,7 @@ pub fn run() {
             voice::set_ai_key,
             voice::list_ai_models,
             attention::attention_list,
+            attention::attention_checks,
             attention::attention_ingest,
             attention::attention_action,
             attention::attention_matches,

@@ -44,6 +44,11 @@ description = "Allow the attention_list command."
 commands.allow = ["attention_list"]
 
 [[permission]]
+identifier = "allow-attention-checks"
+description = "Allow the attention_checks command."
+commands.allow = ["attention_checks"]
+
+[[permission]]
 identifier = "allow-attention-ingest"
 description = "Allow the attention_ingest command."
 commands.allow = ["attention_ingest"]

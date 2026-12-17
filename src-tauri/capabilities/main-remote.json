@@ -57,6 +57,7 @@
     "allow-chat-summary-delete",
     "allow-todo-list",
     "allow-attention-list",
+    "allow-attention-checks",
     "allow-attention-ingest",
     "allow-attention-action",
     "allow-attention-matches",
