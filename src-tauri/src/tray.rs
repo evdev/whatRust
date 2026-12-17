@@ -41,6 +41,21 @@ const ICON_UNREAD: &[u8] = include_bytes!("../icons/tray-unread.png");
 /// `NSImage.isTemplate` is macOS-only; the flag is ignored elsewhere.
 const ICON_IS_TEMPLATE: bool = cfg!(target_os = "macos");
 
+// Tauri's tray handle wraps a reference-counted native status item. Looking it
+// up and dropping the handle must also happen on the main thread, not just the
+// individual setters: the final drop can remove the AppKit status item.
+fn on_tray_thread(app: &AppHandle, f: impl FnOnce(&AppHandle) + Send + 'static) {
+    #[cfg(target_os = "macos")]
+    {
+        let ui = app.clone();
+        if let Err(error) = app.run_on_main_thread(move || f(&ui)) {
+            crate::dlog::log(&format!("tray: failed to dispatch to main thread: {error}"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    f(app);
+}
+
 /// Scale factor for converting a tray-event rect into physical px.
 #[cfg(target_os = "macos")]
 fn app_scale(app: &AppHandle) -> f64 {
@@ -152,6 +167,10 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
 /// account showing `name (n)`, then `Accounts… / Settings / Reload / [Update to X] / [Lock now] / Quit`.
 /// Reconnect is the first item when an account reports a connection problem.
 pub fn rebuild_menu(app: &AppHandle) {
+    on_tray_thread(app, rebuild_menu_on_tray_thread);
+}
+
+fn rebuild_menu_on_tray_thread(app: &AppHandle) {
     let Some(tray) = app.tray_by_id("main-tray") else {
         return;
     };
@@ -268,6 +287,10 @@ fn opens_menu_on_left_click(macos: bool, menubar_only: bool) -> bool {
 /// Apply [`opens_menu_on_left_click`] to the live icon. Called at setup and
 /// whenever settings change menu-bar-only mode.
 pub fn sync_left_click(app: &AppHandle) {
+    on_tray_thread(app, sync_left_click_on_tray_thread);
+}
+
+fn sync_left_click_on_tray_thread(app: &AppHandle) {
     let Some(tray) = app.tray_by_id("main-tray") else {
         return;
     };
@@ -283,6 +306,13 @@ pub fn sync_left_click(app: &AppHandle) {
 #[allow(unused_variables)]
 pub fn apply_visibility(app: &AppHandle, visible: bool) {
     #[cfg(target_os = "macos")]
+    on_tray_thread(app, move |app| {
+        apply_visibility_on_tray_thread(app, visible)
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn apply_visibility_on_tray_thread(app: &AppHandle, visible: bool) {
     if let Some(tray) = app.tray_by_id("main-tray") {
         let _ = tray.set_visible(visible);
     }
@@ -321,6 +351,10 @@ fn presence_tooltip(status: SyncStatus, count: u32) -> String {
 
 /// Update the tray to reflect the current (aggregate) unread count.
 pub fn update_badge(app: &AppHandle, count: u32) {
+    on_tray_thread(app, move |app| update_badge_on_tray_thread(app, count));
+}
+
+fn update_badge_on_tray_thread(app: &AppHandle, count: u32) {
     let count = crate::unread::visible(count);
     crate::badge::set(app, count);
     let Some(tray) = app.tray_by_id("main-tray") else {
