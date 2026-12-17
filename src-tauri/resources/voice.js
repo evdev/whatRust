@@ -644,6 +644,13 @@
       row.appendChild(box);
     }
     box.style.cssText = view.status === "offer" ? "margin-top:6px;" : panelStyle(view.id, bubblePaint(row));
+    if (view.media !== "video") {
+      // A long transcript should wrap instead of stretching the voice bubble
+      // far beyond WhatsApp's player.
+      box.style.width = "fit-content";
+      box.style.maxWidth = "336px";
+      box.style.boxSizing = "border-box";
+    }
     var savedTranslation = prefs && (!prefs.translation_key || view.translation_key === prefs.translation_key)
       ? view.translation : "";
     var translation = savedTranslation;

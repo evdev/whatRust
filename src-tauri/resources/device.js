@@ -408,16 +408,121 @@
     return span;
   }
 
+  // The microphone is overlaid on WhatsApp's voice-note avatar. Keep that
+  // pair together, but leave room inside its original footprint for the time.
+  // Only touch a small, square wrapper which contains both the microphone and
+  // a separate image or SVG; message photos and the waveform are not avatars.
+  var voiceLayouts = new WeakMap();
+  function restoreVoiceLayout(row) {
+    var old = voiceLayouts.get(row);
+    if (!old) return;
+    old.avatar.style.scale = old.scale;
+    old.avatar.style.transformOrigin = old.origin;
+    old.meta.style.translate = old.translate;
+    old.meta.style.display = old.display;
+    voiceLayouts.delete(row);
+  }
+
+  function voiceAvatar(row, clock) {
+    // Current WhatsApp puts the waveform and the avatar/speed-control in
+    // separate children of this player body. Use its square artwork wrapper,
+    // including the overlaid microphone and playback-speed button.
+    var body = row.querySelector && row.querySelector('[data-testid="ptt_audio_body"]');
+    if (body) {
+      var children = body.children || [];
+      for (var n = 0; n < children.length; n++) {
+        var child = children[n], rect = rectOf(child);
+        if (!rect || rect.width < 24 || rect.height < 24 || rect.width > 96 || rect.height > 96 ||
+            Math.abs(rect.width - rect.height) > Math.max(rect.width, rect.height) * 0.35 || child.contains(clock)) continue;
+        if (child.querySelector && child.querySelector('img, svg')) return child;
+      }
+      return null;
+    }
+    var mic = row.querySelector && row.querySelector('[data-icon="ptt-status"]');
+    if (!mic) return null;
+    // A quoted voice note can also contain a microphone. Require a player in
+    // this message before treating its artwork as the current message avatar.
+    var player = row.querySelector('[data-testid="audio-player"], [data-testid="ptt-duration"], [data-icon="audio-play"], [data-icon="audio-pause"]');
+    if (!player) {
+      var controls = row.querySelectorAll('button, [role="button"], [role="slider"]');
+      for (var c = 0; c < controls.length; c++) {
+        if (/voice (?:message|note)|mensagem de (?:voz|áudio)|nota de voz|mensaje de (?:voz|audio)|audio message/i.test(attr(controls[c], "aria-label"))) {
+          player = controls[c];
+          break;
+        }
+      }
+    }
+    if (!player) return null;
+    var node = mic.parentElement;
+    for (var depth = 0; node && node !== row && depth < 8; depth++, node = node.parentElement) {
+      if (node.contains(clock)) break;
+      var box = rectOf(node);
+      if (!box || box.width < 24 || box.height < 24 || box.width > 96 || box.height > 96 ||
+          Math.abs(box.width - box.height) > Math.max(box.width, box.height) * 0.35) continue;
+      var pictures = node.querySelectorAll('img, svg');
+      for (var i = 0; i < pictures.length; i++) {
+        if (!mic.contains(pictures[i])) return node;
+      }
+    }
+    return null;
+  }
+
+  function layoutVoice(row, clock) {
+    restoreVoiceLayout(row);
+    if (!clock || !clock.style) return false;
+    var avatar = voiceAvatar(row, clock);
+    var meta = clock;
+    var parent = clock.parentElement;
+    // Outgoing messages can have delivery checks beside the clock. Move the
+    // compact metadata box as a unit when it contains those checks.
+    if (parent && parent !== row && parent.querySelector &&
+        parent.querySelector('[data-icon="msg-check"], [data-icon="msg-dblcheck"], [data-testid="msg-check"], [data-testid="msg-dblcheck"]')) {
+      var p = rectOf(parent);
+      if (p && p.width <= 140 && p.height <= 32 && (!avatar || !parent.contains(avatar))) meta = parent;
+    }
+    var a = rectOf(avatar), c = rectOf(meta), bounds = rectOf(row);
+    if (!a || !c || !bounds || !avatar.style) return false;
+    var scale = 0.6;
+    var left = a.left + (a.width - c.width) / 2;
+    left = Math.max(bounds.left, Math.min(left, bounds.right - c.width));
+    var top = a.top + a.height * scale + 2;
+    var body = row.querySelector('[data-testid="ptt_audio_body"]');
+    if (body) {
+      var leaves = body.querySelectorAll('span, div');
+      for (var d = 0; d < leaves.length; d++) {
+        if (!isLeaf(leaves[d]) || !/^\d{1,2}:\d{2}(?::\d{2})?$/.test(normTime(leaves[d].textContent))) continue;
+        var duration = rectOf(leaves[d]);
+        if (duration && duration.top >= top - 1) { top = duration.top; break; }
+      }
+    }
+    if (top + c.height > bounds.bottom + 1) return false;
+    voiceLayouts.set(row, {
+      avatar: avatar, meta: meta, scale: avatar.style.scale,
+      origin: avatar.style.transformOrigin, translate: meta.style.translate,
+      display: meta.style.display,
+    });
+    avatar.style.transformOrigin = "top center";
+    avatar.style.scale = String(scale);
+    // A plain inline span cannot be translated in CSS. Device icons already
+    // make it inline-flex; with icons disabled it may still be an inline span.
+    var clockStyle = computed(meta);
+    if (clockStyle && clockStyle.display === "inline") meta.style.display = "inline-block";
+    meta.style.translate = (left - c.left) + "px " + (top - c.top) + "px";
+    return true;
+  }
+
   function paint(node) {
     if (!node || !node.getAttribute) return;
     var kind = enabled ? deviceOf(messageToken(attr(node, "data-id"))) : "";
     if (!kind) {
       clearMarks(node);
+      layoutVoice(node, clockSpan(node));
       return;
     }
     var clock = clockSpan(node);
     if (!clock) {
       clearMarks(node);
+      restoreVoiceLayout(node);
       return;
     }
     var existing = node.querySelector && node.querySelector("[data-wr-device]");
@@ -437,6 +542,10 @@
         clock.style.maxWidth = "none";
         clock.style.overflow = "visible";
       }
+    }
+    if (layoutVoice(node, clock)) {
+      removeSpacers(node);
+      return;
     }
     var layer = outOfFlow(clock, node);
     if (layer) {
