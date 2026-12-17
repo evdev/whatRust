@@ -3719,10 +3719,12 @@
   var replacementVisit = 0;
   var refreshVoiceForVisit = false;
   var activeTranslationPopover = null;
+  var activeTranslationAnchor = null;
 
   function closeTranslationPopover() {
-    if (activeTranslationPopover) activeTranslationPopover.style.display = "none";
+    if (activeTranslationPopover && activeTranslationPopover.parentNode) activeTranslationPopover.parentNode.removeChild(activeTranslationPopover);
     activeTranslationPopover = null;
+    activeTranslationAnchor = null;
   }
 
   // Settings can change while a chat is open. Apply them on the next visit.
@@ -3867,22 +3869,31 @@
   }
 
   function addOriginalPopover(card, source) {
-    var popup = el("div", source.text);
-    popup.setAttribute("dir", "auto");
-    popup.style.cssText = "display:none;position:fixed;z-index:10000;min-width:180px;max-width:min(360px,80vw);max-height:40vh;overflow:auto;padding:8px 10px;border-radius:8px;background:#fff;color:#222;box-shadow:0 3px 14px #0005;white-space:pre-wrap;overflow-wrap:anywhere";
-    card.style.position = "relative";
-    card.appendChild(popup);
     card.onmouseenter = function () {
       closeTranslationPopover();
-      var rect = card.getBoundingClientRect();
+      if (!document.body) return;
+      var popup = el("div", source.text);
+      popup.setAttribute("dir", "auto");
+      popup.setAttribute("data-wr-translation-original", "1");
+      popup.style.cssText = "position:fixed;z-index:2147483647;min-width:180px;max-width:min(360px,80vw);max-height:40vh;overflow:auto;padding:8px 10px;border-radius:8px;background:#fff;color:#222;box-shadow:0 3px 14px #0005;white-space:pre-wrap;overflow-wrap:anywhere";
       popup.style.display = "block";
+      document.body.appendChild(popup);
+      var rect = card.getBoundingClientRect();
       activeTranslationPopover = popup;
+      activeTranslationAnchor = card;
       var bounds = popup.getBoundingClientRect();
       popup.style.left = Math.max(8, Math.min(rect.left, root.innerWidth - bounds.width - 8)) + "px";
       popup.style.top = (rect.bottom + bounds.height <= root.innerHeight - 8
         ? rect.bottom : Math.max(8, rect.top - bounds.height)) + "px";
+      popup.onmouseleave = function (event) {
+        if (event && event.relatedTarget && card.contains(event.relatedTarget)) return;
+        closeTranslationPopover();
+      };
     };
-    card.onmouseleave = closeTranslationPopover;
+    card.onmouseleave = function (event) {
+      if (event && event.relatedTarget && activeTranslationPopover && activeTranslationPopover.contains(event.relatedTarget)) return;
+      closeTranslationPopover();
+    };
   }
   root.__whatrustTranslationPopover = addOriginalPopover;
 
@@ -3913,6 +3924,7 @@
     var source = replacementEnabled && !loading ? verifiedReplacement(row, chat, token, text) : null;
     if (card) restoreTranslationOriginal(card);
     if (replacementEnabled && !loading && !source) {
+      if (activeTranslationAnchor === card) closeTranslationPopover();
       if (card && card.parentNode) card.parentNode.removeChild(card);
       return;
     }
@@ -3944,6 +3956,7 @@
     card.style.alignSelf = messageOutgoing(row, attr(row, "data-id")) ? "flex-end" : "flex-start";
     var labelText = L("Tradução", "Translation");
     if (card._wrTranslationText !== text || card._wrTranslationLoading !== loading || card._wrTranslationLabel !== labelText) {
+      if (activeTranslationAnchor === card) closeTranslationPopover();
       card.replaceChildren();
       card._wrPopoverSource = null;
       if (!loading) {
@@ -3965,16 +3978,15 @@
       card._wrOriginalDisplay = source.node.style.display;
       source.node.style.display = "none";
       if (card._wrPopoverSource !== source.text) {
-        var old = card.querySelector && card.querySelector("[data-wr-translation-original]");
-        if (old && old.parentNode) old.parentNode.removeChild(old);
+        if (activeTranslationAnchor === card) closeTranslationPopover();
         addOriginalPopover(card, source);
-        card.lastChild.setAttribute("data-wr-translation-original", "1");
         card._wrPopoverSource = source.text;
       }
     }
   }
 
   function paintSavedTranslations() {
+    if (activeTranslationAnchor && activeTranslationAnchor.isConnected === false) closeTranslationPopover();
     var main = document.getElementById("main");
     var chat = openChatId();
     updateReplacementChat(chat);
@@ -3992,6 +4004,7 @@
       if (!token || id.length > 180) continue;
       var prior = rows[i]._wrTranslationCard;
       if (prior && (attr(prior, "data-wr-translation") !== token || attr(prior, "data-wr-translation-chat") !== chat)) {
+        if (activeTranslationAnchor === prior) closeTranslationPopover();
         restoreTranslationOriginal(prior);
         if (prior.parentNode) prior.parentNode.removeChild(prior);
         rows[i]._wrTranslationCard = null;
