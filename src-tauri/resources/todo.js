@@ -13,6 +13,8 @@
   "use strict";
   var root = typeof window !== "undefined" ? window : globalThis;
   if (!root.location || root.location.origin !== "https://web.whatsapp.com") return;
+  // WebKit shares the opener's injected scripts with its call window.
+  if (/^\/call\/popout\/?$/.test(root.location.pathname)) return;
 
   var DAY = 86400000;
   var CHEVRON_ICON = /chevron|down-context|keyboard-arrow-down|menu-down|context-menu|msg-options/;
