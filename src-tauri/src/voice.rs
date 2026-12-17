@@ -233,17 +233,21 @@ pub fn voice_saved_view(
         return Err("bad_id".into());
     }
     prepare_store(&app);
-    Ok(transcript_store::read(&transcripts_dir(&app)?, &account, &id)?
-        .filter(|note| note.state == "ready" && !note.text.trim().is_empty() && note.media != "video")
-        .map(|note| VoiceView {
-            id,
-            status: "ready".into(),
-            text: note.text,
-            summary: note.summary,
-            translation: note.translation,
-            translation_key: note.translation_key,
-            notice: None,
-        }))
+    Ok(
+        transcript_store::read(&transcripts_dir(&app)?, &account, &id)?
+            .filter(|note| {
+                note.state == "ready" && !note.text.trim().is_empty() && note.media != "video"
+            })
+            .map(|note| VoiceView {
+                id,
+                status: "ready".into(),
+                text: note.text,
+                summary: note.summary,
+                translation: note.translation,
+                translation_key: note.translation_key,
+                notice: None,
+            }),
+    )
 }
 
 #[tauri::command]
@@ -803,7 +807,11 @@ pub async fn matching_translation(
     }
     let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
     transcript_store::source_matched_translation(
-        &transcripts_dir(&app)?, &account, &chat_id, &id, &hash,
+        &transcripts_dir(&app)?,
+        &account,
+        &chat_id,
+        &id,
+        &hash,
     )
 }
 

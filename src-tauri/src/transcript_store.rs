@@ -636,6 +636,7 @@ pub fn set_auto_translate_cursor(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn claim_auto_translation(
     dir: &Path,
     account: &str,
@@ -663,6 +664,7 @@ pub fn claim_auto_translation(
     Ok(count == 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn finish_auto_translation(
     dir: &Path,
     account: &str,
@@ -693,6 +695,7 @@ pub fn finish_auto_translation(
     Ok(changed == 1)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn release_auto_translation(
     dir: &Path,
     account: &str,
@@ -1387,14 +1390,21 @@ mod tests {
         save_message_translation(&dir, "default", chat, old_id, "hash", "English", "Hello")
             .unwrap();
         let found = message_translations(&dir, "default", chat, &[row_id.to_string()]).unwrap();
-        assert_eq!(found.get("ABCDEFGHIJKLMNOP").map(String::as_str), Some("Hello"));
         assert_eq!(
-            source_matched_translation(&dir, "default", chat, row_id, "hash").unwrap().as_deref(),
+            found.get("ABCDEFGHIJKLMNOP").map(String::as_str),
             Some("Hello")
         );
-        assert!(source_matched_translation(&dir, "default", chat, row_id, "changed")
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            source_matched_translation(&dir, "default", chat, row_id, "hash")
+                .unwrap()
+                .as_deref(),
+            Some("Hello")
+        );
+        assert!(
+            source_matched_translation(&dir, "default", chat, row_id, "changed")
+                .unwrap()
+                .is_none()
+        );
         assert!(message_translations(
             &dir,
             "default",
@@ -1403,8 +1413,10 @@ mod tests {
         )
         .unwrap()
         .is_empty());
-        save_message_translation(&dir, "default", chat, row_id, "new-hash", "English", "Updated")
-            .unwrap();
+        save_message_translation(
+            &dir, "default", chat, row_id, "new-hash", "English", "Updated",
+        )
+        .unwrap();
         assert_eq!(
             source_matched_translation(&dir, "default", chat, old_id, "new-hash")
                 .unwrap()
@@ -1427,15 +1439,21 @@ mod tests {
                 .as_deref(),
             Some("Hello")
         );
-        assert!(source_matched_translation(&dir, "default", "1555@c.us", id, "edited")
-            .unwrap()
-            .is_none());
-        assert!(source_matched_translation(&dir, "acct-1", "1555@c.us", id, "hash")
-            .unwrap()
-            .is_none());
-        assert!(source_matched_translation(&dir, "default", "1666@c.us", id, "hash")
-            .unwrap()
-            .is_none());
+        assert!(
+            source_matched_translation(&dir, "default", "1555@c.us", id, "edited")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            source_matched_translation(&dir, "acct-1", "1555@c.us", id, "hash")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            source_matched_translation(&dir, "default", "1666@c.us", id, "hash")
+                .unwrap()
+                .is_none()
+        );
         assert_eq!(
             message_translations(&dir, "default", "1555@c.us", &ids)
                 .unwrap()
@@ -1615,12 +1633,23 @@ mod tests {
     fn an_empty_ready_note_can_be_claimed_again() {
         let dir = scratch();
         let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
-        assert!(matches!(claim(&dir, "default", &seed(id, 10), 1, 180_000).unwrap(), Claim::Owned(1)));
+        assert!(matches!(
+            claim(&dir, "default", &seed(id, 10), 1, 180_000).unwrap(),
+            Claim::Owned(1)
+        ));
         assert!(finish(&dir, "default", id, "  \n", 10, 2, 1).unwrap());
-        assert!(matches!(claim(&dir, "default", &seed(id, 10), 3, 180_000).unwrap(), Claim::Owned(3)));
-        assert!(matches!(claim(&dir, "default", &seed(id, 10), 4, 180_000).unwrap(), Claim::Busy));
+        assert!(matches!(
+            claim(&dir, "default", &seed(id, 10), 3, 180_000).unwrap(),
+            Claim::Owned(3)
+        ));
+        assert!(matches!(
+            claim(&dir, "default", &seed(id, 10), 4, 180_000).unwrap(),
+            Claim::Busy
+        ));
         assert!(finish(&dir, "default", id, "recognized", 10, 5, 3).unwrap());
-        assert!(matches!(claim(&dir, "default", &seed(id, 10), 6, 180_000).unwrap(), Claim::Ready(note) if note.text == "recognized"));
+        assert!(
+            matches!(claim(&dir, "default", &seed(id, 10), 6, 180_000).unwrap(), Claim::Ready(note) if note.text == "recognized")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
