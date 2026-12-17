@@ -11,20 +11,29 @@ on:
         description: "Release tag to create from this branch (e.g. v0.6.4); empty = build only"
         required: false
         default: ""
+      resume_run:
+        description: "Previous release run ID to resume after manually supplying macOS assets"
+        required: false
+        default: ""
 
 jobs:
   # Which release (if any) this run makes: the pushed tag, or the tag given to
   # a manual run after checking it names the version being built and is new.
   prepare:
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      resume_run: ${{ steps.tag.outputs.resume_run }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Resolve the release tag
         id: tag
         env:
           INPUT_TAG: ${{ inputs.tag }}
+          INPUT_RUN: ${{ inputs.resume_run }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -38,6 +47,22 @@ jobs:
               "v$version") ;;
               *) echo "::error::tag $tag does not match the version being built (v$version)"; exit 1 ;;
             esac
+          fi
+          if [ -n "$INPUT_RUN" ]; then
+            [[ "$INPUT_RUN" =~ ^[0-9]+$ ]] || { echo 'Invalid run ID'; exit 1; }
+            [ "$GITHUB_REF_TYPE" != tag ] && [ -n "$tag" ] || { echo 'Resume requires a manual release tag'; exit 1; }
+            release=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\") | select(.draft == true)")
+            [ -n "$release" ] || { echo 'Matching draft release not found'; exit 1; }
+            draft_sha=$(printf '%s' "$release" | jq -r .target_commitish)
+            run_sha=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$INPUT_RUN" --jq .head_sha)
+            [ "$draft_sha" = "$run_sha" ] || { echo 'Draft and previous run use different source commits'; exit 1; }
+            jobs=$(gh run view "$INPUT_RUN" --repo "$GITHUB_REPOSITORY" --json jobs)
+            for name in 'prepare' 'Flatpak (x86_64)' 'Flatpak (aarch64)' 'build (windows-latest)' 'build (windows-11-arm, aarch64-pc-windows-msvc)' 'build (ubuntu-22.04)' 'build (ubuntu-22.04-arm)'; do
+              printf '%s' "$jobs" | jq -e --arg name "$name" '.jobs | any(.name == $name and .conclusion == "success")' >/dev/null || { echo "Missing successful job: $name"; exit 1; }
+            done
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "resume_run=$INPUT_RUN" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
           if [ -n "$tag" ] && [ "$GITHUB_REF_TYPE" != tag ]; then
             if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null; then
@@ -59,6 +84,7 @@ jobs:
 
   build:
     needs: prepare
+    if: needs.prepare.outputs.resume_run == ''
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     permissions:
@@ -209,6 +235,7 @@ jobs:
   flatpak:
     name: Flatpak (${{ matrix.variant.arch }})
     needs: prepare
+    if: needs.prepare.outputs.resume_run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -236,17 +263,20 @@ jobs:
 
   publish-flatpak:
     name: Attach Flatpaks to release
-    if: needs.prepare.outputs.tag != ''
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.tag != '' && ((needs.prepare.outputs.resume_run != '' && needs.build.result == 'skipped' && needs.flatpak.result == 'skipped') || (needs.build.result == 'success' && needs.flatpak.result == 'success'))
     needs: [prepare, build, flatpak]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: whatRust_*-*.flatpak
           path: flatpak-assets
           merge-multiple: true
+          run-id: ${{ needs.prepare.outputs.resume_run || github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
       # The in-app updater only installs a download whose SHA-256 is listed in the
       # release's SHA256SUMS. Compute it from the assets as they sit on the draft
       # (every platform's bundles plus the Flatpaks uploaded above), so what users
