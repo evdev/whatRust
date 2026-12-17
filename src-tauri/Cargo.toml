@@ -23,6 +23,7 @@ tauri = { version = "=2.12.5", features = ["tray-icon", "image-png", "unstable",
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 regex = "1"
+tiktoken-rs = "=0.12.1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 base64 = "0.22"
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
@@ -38,6 +39,7 @@ argon2 = { version = "0.5.3", features = ["std"] }  # Argon2id password hashing 
 getrandom = "0.2.17"
 semver = "1"
 sha2 = "0.10"
+whatlang = "0.18"
 # Voice-note replies have to be Ogg Opus. This is a pure-Rust encoder, so the
 # build does not need cmake or a system libopus.
 opus-rs = "0.1"

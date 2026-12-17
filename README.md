@@ -94,7 +94,7 @@ Type in the regular chat search box and choose **Transcripts** below it to searc
 
 ### Catch up on a chat
 
-Open the chat header menu and choose **Create summary**. Pick **Last hour**, **Last 4 hours**, **Today**, or **Last 3 days**. The result appears under the newest message it covers. It includes existing voice note and video transcripts where available, and tells you when older messages were unavailable or the range had to be shortened.
+Open the chat header menu and choose **Create summary**. Enter a number of **Hours** or **Days** (both start at 1), then select that unit. The result appears under the newest message it covers. It includes existing voice note and video transcripts where available. If the available history or the selected model's context limit shortens the range, the summary shows the period actually covered.
 
 The summary is a local card you can copy, refresh, or delete. Cancelling a refresh keeps the previous summary. whatRust asks before sending chat text to the provider the first time. You can revoke access in **Settings → Transcription → Chat summaries**.
 

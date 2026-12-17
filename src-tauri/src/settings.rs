@@ -84,6 +84,8 @@ pub struct Settings {
     pub fluidvoice_port: u16,
     /// Translate each transcript into `translate_target_lang`.
     pub translate_enabled: bool,
+    /// Show available translations in place of the original message text.
+    pub translate_replace_original: bool,
     /// Language name passed to the model, for example `English` or `português`.
     pub translate_target_lang: String,
     /// `openrouter`, `gemini` or `anthropic`.
@@ -242,6 +244,7 @@ impl Default for Settings {
             video_transcribe: false,
             fluidvoice_port: FLUIDVOICE_PORT_DEFAULT,
             translate_enabled: false,
+            translate_replace_original: false,
             translate_target_lang: "English".into(),
             ai_provider: "openrouter".into(),
             ai_cli_backend: String::new(),
@@ -1652,6 +1655,7 @@ mod tests {
         assert!(!disabled.message_actions);
         assert_eq!(s.fluidvoice_port, FLUIDVOICE_PORT_DEFAULT);
         assert!(!s.translate_enabled);
+        assert!(!s.translate_replace_original);
         assert_eq!(s.ai_provider, "openrouter");
         let on: Settings = serde_json::from_str(r#"{"video_transcribe": true}"#).unwrap();
         assert!(on.video_transcribe);

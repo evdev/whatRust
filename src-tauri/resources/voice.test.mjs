@@ -94,6 +94,17 @@ const thumbnailRow = {
 assert(api.mayContainVideo(thumbnailRow), "an unmarked thumbnail is checked against the message model");
 const reactRow = { parentElement: null, getAttribute: () => null, __reactProps$test: { message: { id: { _serialized: id } } } };
 assert(api.messageIdOf(reactRow) === id, "a message ID can be recovered from React props when the row has no data-id");
+const bareRow = { parentElement: null, getAttribute: key => key === "data-id" ? "BARE1234567890" : null };
+globalThis.WPP = { chat: { getActiveChat: () => ({ msgs: { models: [
+  { id: { id: "BARE1234567890", _serialized: "false_123@c.us_BARE1234567890" } }
+] } }) } };
+assert(api.messageIdOf(bareRow) === "false_123@c.us_BARE1234567890", "a bare message ID is resolved from the active chat");
+globalThis.WPP.chat.getActiveChat = () => ({ msgs: { models: [
+  { id: { id: "BARE1234567890", _serialized: "false_123@c.us_BARE1234567890" } },
+  { id: { id: "BARE1234567890", _serialized: "true_123@c.us_BARE1234567890" } }
+] } });
+assert(api.messageIdOf(bareRow) === "", "ambiguous bare IDs are not guessed");
+delete globalThis.WPP;
 
 const row = new El("div");
 row.setAttribute("data-id", id);
@@ -139,6 +150,29 @@ assert(row.querySelectorAll("[data-wr-voice]").length === 1, "rendering twice ke
 const box = row.querySelector("[data-wr-voice]");
 assert(box.children.some((child) => child.textContent === "olá"), "transcript is shown");
 assert(box.children.some((child) => child.textContent === "hello"), "translation is shown when enabled");
+globalThis.__whatrustVoiceReplacement = () => ({ enabled: true, translation: "hello" });
+let previewedOriginal = "";
+globalThis.__whatrustTranslationPopover = (_card, source) => { previewedOriginal = source.text; };
+api.renderBox(row, view, { translate: true });
+assert(box.querySelector("[data-wr-voice-text]").style.display === "none", "replacement preserves the original transcript for other features");
+assert(box.children.some(child => child.children.some(part => part.textContent === "hello")), "replacement shows the translated voice transcript");
+assert(previewedOriginal === "olá", "voice translation hover receives the original transcript");
+let receivedFallback = null;
+globalThis.__whatrustVoiceReplacement = (_id, _original, fallback) => {
+  receivedFallback = fallback;
+  return { enabled: true, translation: fallback };
+};
+const editedView = { id, status: "ready", text: "olá", translation: "hello" };
+api.renderBox(row, editedView, { translate: true });
+editedView.text = "adeus";
+api.renderBox(row, editedView, { translate: true });
+assert(receivedFallback === "", "an edited transcript does not reuse its earlier translation");
+globalThis.__whatrustVoiceReplacement = (_id, _original, fallback) => ({ enabled: true, translation: fallback });
+const storedWhenDisabled = { id, status: "ready", text: "olá", translation: "hello", translation_key: "same" };
+api.renderBox(row, storedWhenDisabled, { translate: false, translation_key: "same" });
+assert(box.children.some(child => child.children.some(part => part.textContent === "hello")), "replacement can reuse a saved transcript translation when automatic translation is disabled");
+delete globalThis.__whatrustVoiceReplacement;
+delete globalThis.__whatrustTranslationPopover;
 api.renderBox(row, view, { translate: false });
 assert(!box.children.some((child) => child.textContent === "hello"), "translation hides when the setting is off");
 assert(row.querySelectorAll("[data-wr-voice]").length === 1, "updating the box does not duplicate it");
@@ -156,6 +190,13 @@ assert(
 assert(api.parseColor("rgba(255, 255, 255, 0)").a === 0, "a transparent bubble color is recognized");
 
 globalThis.__WR_LANG = "en";
+let retriedId = "";
+globalThis.__whatrustVoiceRetry = value => { retriedId = value; };
+api.renderBox(row, { id, status: "ready", text: "  " }, { translate: false });
+assert(box.children[0].textContent === "No speech recognized." && box.children[1].textContent === "Try again", "an empty transcript shows retry directly below the message");
+box.children[1].listeners.click.forEach(fn => fn({ stopPropagation() {} }));
+assert(retriedId === id, "the empty transcript retry targets its message");
+delete globalThis.__whatrustVoiceRetry;
 api.renderBox(row, { id, status: "ready", text: "olá", summary: "- buy milk\n- call Sam" }, { translate: false });
 const summarized = row.querySelector("[data-wr-voice]");
 const add = summarized.children.find((child) => child.tagName === "button" && child.textContent === "Add to To-Do");
@@ -307,10 +348,101 @@ assert(firstSummary === secondSummary, "repeated requests share the same voice s
 assert(calls.filter(([cmd]) => cmd === "summarize_voice").length === 1, "only one summary request reaches the backend");
 finishSummary({ summary: "saved point" });
 assert(await firstSummary === "saved point", "the live voice summary returns its result");
+let replacementTimers = 0;
+live.setTimeout = () => { replacementTimers++; return 1; };
+live.__whatrustVoicePrefs({ enabled: true, replace_original: true });
+assert(replacementTimers === 0, "changing only the replacement preference does not schedule a transcript refresh");
 live.__whatrustVoicePrefs({ enabled: false });
 listeners["chat.new_message"]({ id: "false_456@c.us_DISABLED", type: "ptt" });
 await new Promise((resolve) => setImmediate(resolve));
 assert(!calls.some(([cmd, noteId]) => cmd === "voice_lookup" && noteId === "false_456@c.us_DISABLED"), "disabled transcription ignores incoming notes");
+
+// A stored voice note can be shown in replacement mode without enabling the
+// transcription watcher or invoking the provider-backed voice lookup.
+const storedCalls = [];
+const savedVoiceId = "false_123@c.us_READONLY";
+const storedRow = new El("div");
+storedRow.setAttribute("data-id", savedVoiceId);
+let readStoredVoice = async () => ({ id: savedVoiceId, status: "ready", text: "hola", translation: "hello", translation_key: "same" });
+const storedLive = {
+  location: { origin: "https://web.whatsapp.com" },
+  document: { createElement: tag => new El(tag), querySelectorAll: () => [] },
+  __TAURI__: { core: { invoke: async (cmd) => {
+    storedCalls.push(cmd);
+    if (cmd === "voice_prefs") return { enabled: false, translate: false, replace_original: true, translation_key: "same" };
+    if (cmd === "voice_saved_view") return readStoredVoice();
+    throw new Error("unexpected provider-backed request");
+  } } },
+  __whatrustVoiceReplacement: (_id, _original, fallback) => ({ enabled: true, translation: fallback }),
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  Blob, Uint8Array, TextEncoder, Promise,
+};
+storedLive.window = storedLive;
+runInNewContext(source, storedLive);
+await new Promise(resolve => setImmediate(resolve));
+storedLive.__whatrustShowStoredVoice(savedVoiceId, storedRow, false);
+await new Promise(resolve => setImmediate(resolve));
+const storedBox = storedRow.querySelector("[data-wr-voice]");
+assert(storedBox && storedBox.children.some(child => child.children.some(part => part.textContent === "hello")), "saved voice translation appears with transcription and automatic translation disabled");
+assert(storedCalls.filter(cmd => cmd === "voice_saved_view").length === 1 && !storedCalls.includes("voice_lookup"), "saved voice replacement only reads local data");
+storedRow.setAttribute("data-id", "false_123@c.us_NEWROW");
+storedLive.__whatrustRepaintVoice(savedVoiceId);
+assert(!storedRow.querySelector("[data-wr-voice]"), "a voice repaint removes a translation from a recycled message row");
+const bareVoiceRow = new El("div");
+bareVoiceRow.setAttribute("data-id", "BAREID");
+const bareVoiceBox = bareVoiceRow.appendChild(new El("div"));
+bareVoiceBox.setAttribute("data-wr-voice", "true_123@c.us_BAREID_out");
+storedLive.__whatrustPruneVoiceRow(bareVoiceRow);
+assert(bareVoiceRow.querySelector("[data-wr-voice]"), "an outgoing bare row retains its matching suffixed voice transcript");
+bareVoiceRow.setAttribute("data-id", "GROUPMESSAGE12345");
+bareVoiceBox.setAttribute("data-wr-voice", "false_123@g.us_GROUPMESSAGE12345_456@lid");
+storedLive.__whatrustPruneVoiceRow(bareVoiceRow);
+assert(bareVoiceRow.querySelector("[data-wr-voice]"), "a group voice row matches an ID containing the sender suffix");
+bareVoiceBox.setAttribute("data-wr-voice", "true_123@c.us_BAREID_out");
+bareVoiceRow.setAttribute("data-id", "true_456@c.us_BAREID");
+storedLive.__whatrustPruneVoiceRow(bareVoiceRow);
+assert(!bareVoiceRow.querySelector("[data-wr-voice]"), "a complete ID in another chat cannot keep a recycled transcript");
+const fiberVoiceRow = new El("div");
+fiberVoiceRow.__reactProps$voice = { message: { id: { _serialized: savedVoiceId } } };
+const fiberVoiceBox = fiberVoiceRow.appendChild(new El("div"));
+fiberVoiceBox.setAttribute("data-wr-voice", savedVoiceId);
+storedLive.__whatrustPruneVoiceRow(fiberVoiceRow);
+assert(fiberVoiceRow.querySelector("[data-wr-voice]"), "a message ID recovered from React props keeps its transcript");
+storedLive.__whatrustResetStoredVoiceChecks();
+const manualVoiceId = "false_123@c.us_MANUAL";
+const manualVoiceRow = new El("div");
+manualVoiceRow.setAttribute("data-id", manualVoiceId);
+readStoredVoice = async () => ({ id: manualVoiceId, status: "ready", text: "bonjour" });
+storedLive.__whatrustVoiceReplacement = () => ({ enabled: true, translation: "hello" });
+storedLive.__whatrustShowStoredVoice(manualVoiceId, manualVoiceRow, false);
+await new Promise(resolve => setImmediate(resolve));
+assert(!manualVoiceRow.querySelector("[data-wr-voice]"), "a saved transcript alone does not mount a replacement");
+storedLive.__whatrustShowStoredVoice(manualVoiceId, manualVoiceRow, true);
+assert(manualVoiceRow.querySelector("[data-wr-voice]"), "a later manual translation can use the already-read transcript");
+storedLive.__whatrustResetStoredVoiceChecks();
+const recycledVoiceRow = new El("div");
+recycledVoiceRow.setAttribute("data-id", "false_123@c.us_RECYCLED");
+let finishSavedVoice;
+readStoredVoice = () => new Promise(resolve => { finishSavedVoice = resolve; });
+storedLive.__whatrustShowStoredVoice("false_123@c.us_RECYCLED", recycledVoiceRow, false);
+recycledVoiceRow.setAttribute("data-id", "false_123@c.us_DIFFERENT");
+finishSavedVoice({ id: "false_123@c.us_RECYCLED", status: "ready", text: "hola", translation: "hello", translation_key: "same" });
+await new Promise(resolve => setImmediate(resolve));
+assert(!recycledVoiceRow.querySelector("[data-wr-voice]"), "a late saved voice read does not paint a recycled row");
+storedLive.__whatrustResetStoredVoiceChecks();
+const lateVoiceId = "false_123@c.us_LATE";
+const firstVoiceRow = new El("div");
+firstVoiceRow.setAttribute("data-id", lateVoiceId);
+const latestVoiceRow = new El("div");
+latestVoiceRow.setAttribute("data-id", lateVoiceId);
+readStoredVoice = () => new Promise(resolve => { finishSavedVoice = resolve; });
+const readsBefore = storedCalls.filter(cmd => cmd === "voice_saved_view").length;
+storedLive.__whatrustShowStoredVoice(lateVoiceId, firstVoiceRow, false);
+storedLive.__whatrustShowStoredVoice(lateVoiceId, latestVoiceRow, true);
+finishSavedVoice({ id: lateVoiceId, status: "ready", text: "hola" });
+await new Promise(resolve => setImmediate(resolve));
+assert(storedCalls.filter(cmd => cmd === "voice_saved_view").length === readsBefore + 1, "recycled views share one saved voice read");
+assert(latestVoiceRow.querySelector("[data-wr-voice]") && !firstVoiceRow.querySelector("[data-wr-voice]"), "the saved voice read paints the most recent row");
 
 // Simulate an upgrade relaunch where registration, settings IPC, and the DOM
 // observer each fail once. A retry must recover without a second app restart.

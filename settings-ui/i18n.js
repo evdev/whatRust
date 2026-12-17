@@ -11,6 +11,8 @@
 // page switches it live with I18n.setLang().
 (function (root) {
   var PT = {
+    "Replace original text with translations": "Substituir o texto original pela tradução",
+    "Reopen a chat to apply this setting. Hover over a translation to see the original.": "Reabra a conversa para aplicar. Passe o cursor sobre a tradução para ver o original.",
     "Transcribes voice notes locally with Cohere Transcribe 2.": "Transcreve mensagens de voz localmente com Cohere Transcribe 2.",
     "Transcribes the audio of videos locally with Cohere Transcribe 2.": "Transcreve o áudio de vídeos localmente com Cohere Transcribe 2.",
     "Load model": "Carregar modelo",

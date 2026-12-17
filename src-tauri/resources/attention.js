@@ -3,6 +3,7 @@
   "use strict";
   const root = window;
   if (location.origin !== "https://web.whatsapp.com" || root.__wrAttention) return;
+  if (/^\/call\/popout\/?$/.test(location.pathname)) return;
 
   const MINUTE = 60_000;
   const HOUR = 60 * MINUTE;

@@ -11,11 +11,9 @@
 
   var DAY = 86400000;
   var HOUR = 3600000;
-  // One model call. Matches the Rust context budget: two characters per token
-  // inside Claude Haiku's 200k window, which is the smallest offered here.
-  var CONTEXT_CHARS = 300000;
-  var MAX_CHUNKS = 2;
-  var MAX_CHARS = CONTEXT_CHARS * MAX_CHUNKS;
+  // Absolute collection cap; the selected model may have a smaller budget.
+  var MAX_CHARS = 4000000;
+  var MAX_MESSAGES = 10000;
   var PAGE_WAIT_MS = 20000;
   var NAME_WAIT_MS = 5000;
   var VOICE_WAIT_MS = 8000;
@@ -45,12 +43,18 @@
   function windowBounds(range, now, offsetMin) {
     var end = now;
     var start = now - HOUR;
-    if (range === "4h") start = now - 4 * HOUR;
+    var duration = /^(\d+)([hd])$/.exec(range);
+    if (duration) start = now - Number(duration[1]) * (duration[2] === "h" ? HOUR : DAY);
     else if (range === "today") start = dayStart(now, offsetMin);
-    else if (range === "3d") start = now - 72 * HOUR;
-    if (start < 0) start = 0;
+    if (start < 1) start = 1;
     if (start >= end) start = Math.max(0, end - 1);
     return { start: start, end: end };
+  }
+
+  function durationRange(value, unit) {
+    if (unit !== "h" && unit !== "d") return "";
+    if (!/^[1-9]\d*$/.test(value || "") || Number(value) > 100000000) return "";
+    return value + unit;
   }
 
   function localParts(at, offsetMin) {
@@ -213,6 +217,10 @@
     add(msg.id && msg.id.participant);
     add(msg.author);
     add(msg.participant);
+    // Some group message models only expose their author in the serialized id.
+    var serialized = typeof msg.id === "string" ? msg.id : widText(msg.id);
+    var groupId = /^(?:true|false)_[^_]+@g\.us_.+_([^_]+@(?:c\.us|lid|s\.whatsapp\.net))$/i.exec(serialized || "");
+    if (groupId) add(groupId[1]);
     if (!isGroupMsg(msg)) add(msg.from);
     var sender = msg.sender;
     if (sender && typeof sender === "object") add(sender.id || sender);
@@ -317,7 +325,7 @@
     if (/ptt|audio/.test(type)) {
       text = typeof msg.transcript === "string" && msg.transcript.trim() ? msg.transcript.trim() : "[voice note]";
     }
-    else if (/sticker/.test(type)) text = "[sticker]";
+    else if (/sticker/.test(type)) return null;
     else if (/call/.test(type)) return null;
     else if (/poll/.test(type)) {
       var poll = String(msg.pollName || msg.name || msg.body || "").trim();
@@ -327,10 +335,15 @@
     else if (type === "video" || type === "ptv") {
       captionText = String(msg.body || msg.caption || "").trim();
       text = captionText ? "[" + type + "] " + captionText : "[" + type + "]";
-    } else if (/image|document|album/.test(type)) {
+    } else if (/image|album/.test(type)) {
+      // Images themselves never go to the text model or consume its budget.
+      // A written caption is still conversation text.
+      var imageText = typeof msg.caption === "string" && msg.caption.trim() ? msg.caption : msg.body;
+      text = typeof imageText === "string" ? imageText.trim() : "";
+      if (/^(?:data:|blob:)/i.test(text) || (text.length > 128 && /^[A-Za-z0-9+/=\r\n]+$/.test(text))) text = "";
+    } else if (/document/.test(type)) {
       var caption = String(msg.body || msg.caption || "").trim();
-      var kind = /image/.test(type) ? "image" : /album/.test(type) ? "album" : "document";
-      text = caption ? "[" + kind + "] " + caption : "[" + kind + "]";
+      text = caption ? "[document] " + caption : "[document]";
     } else text = String(msg.body || msg.caption || "").trim();
     if (!text) return null;
     var quote = "";
@@ -345,37 +358,11 @@
       from_me: fromMe,
       sender: senderName(msg),
       person: personKey(msg),
-      text: text.slice(0, 2000),
+      text: text,
       caption: captionText,
       quote: quote,
       kind: type,
     };
-  }
-
-  function packedChunks(text) {
-    var count = 0;
-    var buf = 0;
-    var start = 0;
-    for (var i = 0; i <= text.length; i++) {
-      if (i !== text.length && text.charAt(i) !== "\n") continue;
-      var line = text.slice(start, i === text.length ? i : i + 1);
-      start = i + 1;
-      var n = line.length;
-      if (!n) continue;
-      if (n > CONTEXT_CHARS) {
-        if (buf) count += 1;
-        count += Math.floor(n / CONTEXT_CHARS);
-        buf = n % CONTEXT_CHARS;
-        continue;
-      }
-      if (buf && buf + n > CONTEXT_CHARS) {
-        count += 1;
-        buf = 0;
-      }
-      buf += n;
-    }
-    if (buf) count += 1;
-    return count;
   }
 
   function newestNotes(messages) {
@@ -396,37 +383,70 @@
     return voice.concat(videos).sort(byTime);
   }
 
+  function utf8Bytes(text) {
+    var bytes = 0;
+    for (var i = 0; i < text.length; i++) {
+      var c = text.charCodeAt(i);
+      if (c < 128) bytes++;
+      else if (c < 2048) bytes += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < text.length && text.charCodeAt(i + 1) >= 0xdc00 && text.charCodeAt(i + 1) <= 0xdfff) { bytes += 4; i++; }
+      else bytes += 3;
+    }
+    return bytes;
+  }
+
   function buildTranscript(messages, start, end, maxChars, offsetMin) {
     var list = (messages || []).filter(function (msg) {
       return msg && msg.at >= start && msg.at <= end && msg.text;
     });
     list.sort(function (a, b) { return a.at - b.at; });
     var sampled = false;
+    function header(row, prev) {
+      var parts = localParts(row.at, offsetMin);
+      var when = parts.dayKey !== prev ? parts.day + " " + parts.clock : parts.clock;
+      var who = row.from_me ? "You" : row.sender || L("Remetente desconhecido", "Unknown sender");
+      return when + (who ? " " + who : "") + ": ";
+    }
     function render(rows) {
       var lines = [];
       var prev = "";
       for (var i = 0; i < rows.length; i++) {
         var parts = localParts(rows[i].at, offsetMin);
-        var when = parts.dayKey !== prev ? parts.day + " " + parts.clock : parts.clock;
-        prev = parts.dayKey;
-        var who = rows[i].from_me ? "You" : rows[i].sender;
         var body = rows[i].text;
-        if (rows[i].quote) body += ' — re: "' + rows[i].quote + '"';
-        lines.push(who ? when + " " + who + ": " + body : when + ": " + body);
+        if (rows[i].quote) body += ' — replying to: "' + rows[i].quote + '"';
+        lines.push(header(rows[i], prev) + body.replace(/\r?\n/g, "\n  "));
+        prev = parts.dayKey;
       }
       return lines.join("\n");
     }
     var text = render(list);
-    while (list.length > 1 && (text.length > maxChars || packedChunks(text) > MAX_CHUNKS)) {
-      list.shift();
+    if (list.length > 1 && utf8Bytes(text) > maxChars) {
+      var low = 1;
+      var high = list.length - 1;
+      while (low < high) {
+        var mid = Math.floor((low + high) / 2);
+        if (utf8Bytes(render(list.slice(mid))) <= maxChars) high = mid;
+        else low = mid + 1;
+      }
+      list = list.slice(low);
       sampled = true;
       text = render(list);
     }
-    if (text.length > maxChars) {
-      var cut = text.length - maxChars;
-      var unit = text.charCodeAt(cut);
-      if (unit >= 0xdc00 && unit <= 0xdfff) cut += 1;
-      text = text.slice(cut);
+    if (utf8Bytes(text) > maxChars) {
+      // Keep the timestamp and sender when even the newest message is too long.
+      var prefix = header(list[0], "") + "[…] ";
+      if (utf8Bytes(prefix) > maxChars) return { text: "", sampled: true, coveredFrom: list[0].at, count: 0, anchor: "" };
+      var remaining = Math.max(0, maxChars - utf8Bytes(prefix));
+      var body = text.slice(header(list[0], "").length);
+      var cut = 0;
+      var upper = body.length;
+      while (cut < upper) {
+        var middle = Math.floor((cut + upper) / 2);
+        if (utf8Bytes(body.slice(middle)) <= remaining) upper = middle;
+        else cut = middle + 1;
+      }
+      if (body.charCodeAt(cut) >= 0xdc00 && body.charCodeAt(cut) <= 0xdfff) cut++;
+      text = prefix + body.slice(cut);
       sampled = true;
     }
     return {
@@ -436,6 +456,40 @@
       count: list.length,
       anchor: list.length ? (list[list.length - 1].token || "") : "",
     };
+  }
+
+  // Count locally in the backend. If it exceeds the token budget, retain the
+  // newest complete messages; only shorten the newest message as a last resort.
+  async function fitTokenTranscript(messages, start, end, offsetMin) {
+    var ordered = (messages || []).filter(function (msg) { return msg && msg.at >= start && msg.at <= end && msg.text; });
+    ordered.sort(function (a, b) { return a.at - b.at; });
+    async function fits(built) {
+      if (!built.text) return true;
+      var result = await invoke("chat_summary_token_count", { text: built.text });
+      return !!result && Number(result.tokens_with_margin) <= Number(result.budget);
+    }
+    var initial = buildTranscript(ordered, start, end, MAX_CHARS, offsetMin);
+    if (await fits(initial)) return initial;
+    if (ordered.length > 1) {
+      var lo = 1, hi = ordered.length - 1;
+      while (lo < hi) {
+        var mid = Math.floor((lo + hi) / 2);
+        if (await fits(buildTranscript(ordered.slice(mid), start, end, MAX_CHARS, offsetMin))) hi = mid;
+        else lo = mid + 1;
+      }
+      var kept = buildTranscript(ordered.slice(lo), start, end, MAX_CHARS, offsetMin);
+      if (await fits(kept)) { kept.sampled = true; return kept; }
+    }
+    var lowBytes = 1, highBytes = MAX_CHARS;
+    while (lowBytes < highBytes) {
+      var midBytes = Math.ceil((lowBytes + highBytes) / 2);
+      var candidate = buildTranscript(ordered.slice(-1), start, end, midBytes, offsetMin);
+      if (candidate.text && await fits(candidate)) lowBytes = midBytes;
+      else highBytes = midBytes - 1;
+    }
+    var result = buildTranscript(ordered.slice(-1), start, end, lowBytes, offsetMin);
+    result.sampled = true;
+    return result;
   }
 
   function sameMessage(rowToken, anchor) {
@@ -448,7 +502,7 @@
 
   // The row the summary belongs under. -1 when that moment is not in the
   // mounted stretch, so a summary never jumps to the newest message.
-  function summarySlot(rows, entry) {
+  function summarySlot(rows, entry, tailConfirmed) {
     var anchor = entry && entry.anchor_token || "";
     var end = Number(entry && entry.window_end_ms) || 0;
     var anchorIndex = -1;
@@ -456,13 +510,14 @@
     var sawAfter = false;
     for (var i = 0; i < rows.length; i++) {
       var row = rows[i] || {};
-      if (sameMessage(row.token, anchor)) anchorIndex = i;
+      if (sameMessage(row.token, anchor) || (row.tokens || []).some(function (token) { return sameMessage(token, anchor); })) anchorIndex = i;
       var at = Number(row.at) || 0;
       if (!at || !end) continue;
       if (at <= end) lastBefore = i;
       else sawAfter = true;
     }
     if (lastBefore >= 0 && sawAfter) return lastBefore;
+    if (tailConfirmed && lastBefore === rows.length - 1 && lastBefore >= 0) return lastBefore;
     if (anchorIndex >= 0) return anchorIndex;
     return -1;
   }
@@ -480,6 +535,14 @@
   function controlKind(node) {
     var bits = [];
     var cur = node;
+    // WhatsApp often puts the icon on a span or svg inside the button, while
+    // the button itself has no label. Inspect the control's descendants too.
+    if (node && node.querySelectorAll) {
+      var icons = node.querySelectorAll("[data-icon], [data-testid], [aria-label], [title]");
+      for (var j = 0; j < icons.length; j++) {
+        bits.push(attr(icons[j], "data-icon"), attr(icons[j], "data-testid"), attr(icons[j], "aria-label"), attr(icons[j], "title"));
+      }
+    }
     for (var i = 0; cur && i < 6; i++) {
       bits.push(attr(cur, "data-icon"), attr(cur, "data-testid"), attr(cur, "aria-label"), attr(cur, "title"));
       cur = cur.parentElement || cur.parentNode;
@@ -495,7 +558,7 @@
   function inChatHeader(node) {
     var cur = node;
     var sawHeader = false;
-    for (var i = 0; cur && i < 12; i++) {
+    for (var i = 0; cur && i < 40; i++) {
       if (String(cur.tagName || "").toLowerCase() === "header") sawHeader = true;
       if (cur.id === "main") return sawHeader;
       cur = cur.parentElement || cur.parentNode;
@@ -507,11 +570,13 @@
     root.__whatrustSummaryApi = {
       dayStart: dayStart,
       windowBounds: windowBounds,
+      durationRange: durationRange,
       sinceLabel: sinceLabel,
       mapMessage: mapMessage,
       displayName: displayName,
+      personKey: personKey,
       buildTranscript: buildTranscript,
-      packedChunks: packedChunks,
+      utf8Bytes: utf8Bytes,
       newestNotes: newestNotes,
       historyStep: historyStep,
       controlKind: controlKind,
@@ -519,7 +584,11 @@
       messageToken: messageToken,
       normalizeChatId: normalizeChatId,
       describeChat: describeChat,
+      rangeTitle: rangeTitle,
+      summaryColors: summaryColors,
       summarySlot: summarySlot,
+      atChatBottom: atChatBottom,
+      tailCoversSummary: tailCoversSummary,
       nearViewport: nearViewport,
       senderField: senderField,
       placeBesideMenu: placeBesideMenu,
@@ -575,6 +644,8 @@
     if (text === "cli_timeout") return L("O programa demorou demais para responder.", "The CLI request timed out.");
     if (text === "cli_failed") return L("O programa não respondeu. Confira se você entrou na sua conta pelo programa.", "The CLI request failed. Check that you're signed in to the program.");
     if (text.indexOf("locked") !== -1) return L("O whatRust está bloqueado.", "whatRust is locked.");
+    if (text.indexOf("summary_context_changed") !== -1) return L("O modelo mudou. Tente criar o resumo novamente.", "The model or its context limit changed. Please try again.");
+    if (text.indexOf("llm_rejected") !== -1) return L("O provedor recusou o pedido. Tente um intervalo menor ou confira o modelo.", "The provider rejected the request. Try a shorter interval or check the model settings.");
     if (text.indexOf("empty") !== -1) return L("Não há mensagens nesse intervalo.", "No messages in that range.");
     if (text.indexOf("llm") !== -1) return L("A IA não respondeu.", "The AI provider did not respond.");
     return L("Não foi possível resumir.", "Could not summarize.");
@@ -601,6 +672,7 @@
   var currentRun = 0;
   var runs = {};
   var inflight = false;
+  var setupSeq = 0;
   var senderLogged = false;
   var theme = "light";
 
@@ -674,6 +746,12 @@
     return dark
       ? { bg: "#233138", fg: "#e9edef", line: "rgba(134,150,160,.25)", muted: "#8696a0" }
       : { bg: "#ffffff", fg: "#111b21", line: "rgba(17,27,33,.12)", muted: "#667781" };
+  }
+
+  function summaryColors(dark) {
+    return dark
+      ? { bg: "rgba(63,42,72,.90)", fg: "#f8effa", line: "rgba(221,180,232,.32)", muted: "#dfc9e5" }
+      : { bg: "rgba(244,229,249,.90)", fg: "#302038", line: "rgba(110,62,124,.24)", muted: "#654e6d" };
   }
 
   function ensureCompanion() {
@@ -776,7 +854,7 @@
   function placeCompanion(rect) {
     var viewW = root.innerWidth || 800;
     var viewH = root.innerHeight || 800;
-    var pref = 280;
+    var pref = pending && pending.mode === "ranges" ? 320 : 280;
     companion.style.maxHeight = Math.max(1, viewH - 16) + "px";
     companion.style.overflowY = "auto";
     companion.style.width = pref + "px";
@@ -822,6 +900,87 @@
     return button;
   }
 
+  var durationInput = null;
+  var durationUnit = "h";
+  var durationValues = { h: "1", d: "1" };
+  var unitButtons = {};
+  function paintDurationUnit() {
+    var paint = colors();
+    ["h", "d"].forEach(function (unit) {
+      var button = unitButtons[unit];
+      if (!button) return;
+      var selected = unit === durationUnit;
+      button.setAttribute("aria-pressed", selected ? "true" : "false");
+      button.style.background = selected ? (theme === "dark" ? "#315d4c" : "#d7f6e5") : "transparent";
+      button.style.color = selected ? (theme === "dark" ? "#bdf3d3" : "#075e40") : paint.fg;
+    });
+    if (durationInput) {
+      durationInput.value = durationValues[durationUnit];
+      durationInput.setAttribute("aria-label", durationUnit === "h" ? L("Número de horas", "Number of hours") : L("Número de dias", "Number of days"));
+    }
+  }
+  function fillRanges() {
+    var paint = colors();
+    durationUnit = "h";
+    durationValues = { h: "1", d: "1" };
+    unitButtons = {};
+    var panel = document.createElement("div");
+    panel.style.cssText = "padding:20px;box-sizing:border-box;font:14px/1.4 system-ui";
+    var title = document.createElement("div");
+    title.textContent = L("Resumir conversa", "Summarize chat");
+    title.style.cssText = "font-size:18px;line-height:1.25;font-weight:700;letter-spacing:-.02em";
+    panel.appendChild(title);
+    var description = document.createElement("div");
+    description.textContent = L("Escolha o período de mensagens que deseja resumir.", "Choose how far back to summarize messages.");
+    description.style.cssText = "font-size:13px;line-height:1.45;margin:6px 0 18px;color:" + paint.muted;
+    panel.appendChild(description);
+    var label = document.createElement("div");
+    label.textContent = L("Período", "Time range");
+    label.style.cssText = "font-size:12px;font-weight:700;margin-bottom:7px";
+    panel.appendChild(label);
+    var units = document.createElement("div");
+    units.setAttribute("role", "group");
+    units.setAttribute("aria-label", L("Unidade de tempo", "Time unit"));
+    units.style.cssText = "display:flex;gap:4px;padding:4px;border:1px solid " + paint.line + ";border-radius:10px;margin-bottom:14px";
+    [["h", L("Horas", "Hours")], ["d", L("Dias", "Days")]].forEach(function (item) {
+      var button = buttonRow(item[1], "", item[0]);
+      button.style.cssText = "flex:1;border:0;border-radius:7px;padding:8px 10px;font:600 13px system-ui;cursor:pointer;text-align:center";
+      unitButtons[item[0]] = button;
+      units.appendChild(button);
+    });
+    panel.appendChild(units);
+    var amountLabel = document.createElement("label");
+    amountLabel.textContent = L("Quantidade", "Amount");
+    amountLabel.setAttribute("for", "__wr_summary_amount");
+    amountLabel.style.cssText = "display:block;font-size:12px;font-weight:700;margin-bottom:7px";
+    panel.appendChild(amountLabel);
+    var input = document.createElement("input");
+    input.id = "__wr_summary_amount";
+    input.type = "number";
+    input.min = "1";
+    input.max = "100000000";
+    input.step = "1";
+    input.value = "1";
+    input.style.cssText = "box-sizing:border-box;width:100%;padding:10px 12px;color:inherit;background:transparent;border:1px solid " + paint.muted + ";border-radius:8px;font:15px system-ui";
+    durationInput = input;
+    panel.appendChild(input);
+    input.addEventListener("keydown", function (event) {
+      if (event.key === "Enter") { event.preventDefault(); onCompanionAction("create"); }
+    });
+    var hint = document.createElement("div");
+    hint.textContent = L("O resumo é salvo neste computador e não é enviado na conversa.", "Saved on this computer, not sent to the chat.");
+    hint.style.cssText = "font-size:12px;line-height:1.4;margin:12px 0 16px;color:" + paint.muted;
+    panel.appendChild(hint);
+    var create = buttonRow(L("Criar resumo", "Create summary"), "", "create");
+    create.style.cssText = "width:100%;border:0;border-radius:9px;padding:11px 14px;background:#008069;color:white;text-align:center;font:700 14px system-ui;cursor:pointer";
+    panel.appendChild(create);
+    var cancel = buttonRow(L("Cancelar", "Cancel"), "", "close");
+    cancel.style.cssText = "width:100%;border:0;border-radius:9px;padding:10px 14px;margin-top:4px;background:transparent;color:" + paint.muted + ";text-align:center;font:600 13px system-ui;cursor:pointer";
+    panel.appendChild(cancel);
+    companion.appendChild(panel);
+    paintDurationUnit();
+  }
+
   function fillCompanion(mode) {
     var paint = colors();
     companion.replaceChildren();
@@ -829,18 +988,7 @@
     companion.style.color = paint.fg;
     companion.style.colorScheme = theme;
     if (mode === "ranges") {
-      var now = Date.now();
-      var offset = tzOffset();
-      [
-        ["1h", L("Última hora", "Last hour")],
-        ["4h", L("Últimas 4 horas", "Last 4 hours")],
-        ["today", L("Hoje", "Today")],
-        ["3d", L("Últimos 3 dias", "Last 3 days")],
-      ].forEach(function (row) {
-        var bounds = windowBounds(row[0], now, offset);
-        var since = L("desde ", "since ") + sinceLabel(bounds.start, now, offset);
-        companion.appendChild(buttonRow(row[1], since, row[0]));
-      });
+      fillRanges();
       return;
     }
     companion.appendChild(buttonRow(L("Criar resumo", "Create summary"), "", "open"));
@@ -938,7 +1086,7 @@
 
   function arm(button, explicit, x, y) {
     var rect = button && button.getBoundingClientRect ? button.getBoundingClientRect() : { left: x, top: y, right: x + 32, bottom: y + 32, width: 240 };
-    pending = { at: Date.now(), x: x, y: y, explicit: explicit, mode: "create", button: pinRect(rect), chat: activeChat() };
+    pending = { at: Date.now(), x: x, y: y, explicit: explicit, mode: "create", button: pinRect(rect), trigger: button, chat: activeChat() };
     hold(true);
     clearTimeout(menuTimer);
     pumpCompanion();
@@ -995,19 +1143,29 @@
   }
 
   function rangeTitle(range) {
-    if (range === "4h") return L("Últimas 4 horas", "Last 4 hours");
     if (range === "today") return L("Hoje", "Today");
-    if (range === "3d") return L("Últimos 3 dias", "Last 3 days");
+    var match = /^(\d+)([hd])$/.exec(range);
+    if (match) {
+      var n = Number(match[1]);
+      if (match[2] === "h") return n === 1 ? L("Última hora", "Last hour") : L("Últimas " + n + " horas", "Last " + n + " hours");
+      return n === 1 ? L("Último dia", "Last day") : L("Últimos " + n + " dias", "Last " + n + " days");
+    }
     return L("Última hora", "Last hour");
   }
 
   function spanLabel(entry) {
-    var offset = tzOffset();
-    var start = localParts(entry.covered_from_ms || entry.window_start_ms, offset);
-    var end = localParts(entry.window_end_ms, offset);
-    var from = dayName(start.day) + " " + start.clock;
-    var to = end.dayKey === start.dayKey ? end.clock : dayName(end.day) + " " + end.clock;
-    return from + " – " + to;
+    var lang = root.__WR_LANG === "en" ? "en" : "pt";
+    var options = { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
+    return new Date(entry.covered_from_ms || entry.window_start_ms).toLocaleString(lang, options) + " – " + new Date(entry.window_end_ms).toLocaleString(lang, options);
+  }
+
+  function coverageLabel(entry) {
+    if (!entry.sampled) return spanLabel(entry);
+    var note = L("Cobertura parcial", "Partial coverage");
+    if (entry.partial_reason === "context") note = L("Limite do modelo: mensagens mais recentes", "Model limit: newest messages only");
+    else if (entry.partial_reason === "history") note = L("Histórico anterior indisponível", "Earlier history unavailable");
+    else if (entry.partial_reason === "both") note = L("Histórico limitado e limite do modelo", "History and model limits reached");
+    return spanLabel(entry) + " · " + note;
   }
 
   function bulletLines(points) {
@@ -1015,7 +1173,7 @@
   }
 
   function copyText(entry) {
-    var lines = [rangeTitle(entry.range) + " · " + spanLabel(entry), bulletLines(entry.points)];
+    var lines = [rangeTitle(entry.range) + " · " + coverageLabel(entry), bulletLines(entry.points)];
     var text = lines.join("\n");
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).catch(function () {});
@@ -1055,7 +1213,8 @@
   function paintBlock(row, entry) {
     var id = String(entry.id);
     var box = findBlock(row, id);
-    var paint = colors();
+    colors();
+    var paint = summaryColors(theme === "dark");
     var sig = theme + ":" + entry.updated_at + ":" + (entry.points || []).join("|");
     if (box && box.getAttribute("data-sig") === sig) return;
     var host = row.ownerDocument && row.ownerDocument.getElementById ? row.ownerDocument.getElementById("main") : null;
@@ -1074,7 +1233,7 @@
       row.appendChild(box);
     }
     box.setAttribute("data-sig", sig);
-    box.style.cssText = "margin:6px 8px;padding:8px 10px;border-radius:8px;background:" + paint.bg + ";color:" + paint.fg + ";font:13px/1.4 system-ui;box-shadow:inset 0 0 0 1px " + paint.line;
+    box.style.cssText = "margin:6px 8px;padding:8px 10px;border-radius:8px;background:" + paint.bg + ";color:" + paint.fg + ";font:13px/1.4 system-ui;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:inset 0 0 0 1px " + paint.line;
     box.replaceChildren();
     var title = document.createElement("div");
     title.style.fontWeight = "700";
@@ -1082,10 +1241,7 @@
     box.appendChild(title);
     var meta = document.createElement("div");
     meta.style.cssText = "font-size:12px;margin:2px 0 6px;color:" + paint.muted;
-    var metaText = spanLabel(entry) + " · " + (entry.message_count || 0) + " " + L("mensagens", "messages");
-    if (entry.sampled) {
-      metaText += " · " + L("a partir de ", "from ") + sinceLabel(entry.covered_from_ms, entry.window_end_ms, tzOffset());
-    }
+    var metaText = coverageLabel(entry) + " · " + (entry.message_count || 0) + " " + L("mensagens", "messages");
     meta.textContent = metaText;
     box.appendChild(meta);
     var list = document.createElement("ul");
@@ -1152,16 +1308,66 @@
       var at = stampOf(msg);
       if (!id || !at) continue;
       map[id] = at;
+      map.__latest = Math.max(map.__latest || 0, at);
       var token = messageToken(id);
       if (token) map[token] = at;
     }
     return map;
   }
 
+  function chatScroller(node, main) {
+    for (var cur = node && node.parentElement; cur; cur = cur.parentElement) {
+      var overflow = "";
+      try { overflow = getComputedStyle(cur).overflowY; } catch (e) {}
+      if ((overflow === "auto" || overflow === "scroll" || overflow === "overlay") && cur.clientHeight && cur.scrollHeight > cur.clientHeight + 2) {
+        return cur;
+      }
+      if (cur === main) break;
+    }
+    return null;
+  }
+
+  function atChatBottom(node, main) {
+    var scroller = chatScroller(node, main);
+    if (scroller) {
+      // Our own cards add height below the last WhatsApp message. Do not
+      // mistake that height for the user scrolling away from the chat tail.
+      var extra = 0;
+      var blocks = scroller.querySelectorAll ? scroller.querySelectorAll("[data-wr-summary-block]") : [];
+      for (var i = 0; i < blocks.length; i++) {
+        var rect = blocks[i].getBoundingClientRect && blocks[i].getBoundingClientRect();
+        if (!rect) continue;
+        var margin = 0;
+        try { var style = getComputedStyle(blocks[i]); margin = (parseFloat(style.marginTop) || 0) + (parseFloat(style.marginBottom) || 0); } catch (e) {}
+        extra += rect.height + margin;
+      }
+      return scroller.scrollHeight - scroller.clientHeight - scroller.scrollTop <= 8 + extra;
+    }
+    // A short, non-scrolling conversation is already at its bottom.
+    if (!node || !main || !node.getBoundingClientRect || !main.getBoundingClientRect) return false;
+    var row = node.getBoundingClientRect();
+    var view = main.getBoundingClientRect();
+    return row.height > 0 && row.bottom <= view.bottom + 8 && row.bottom >= view.top;
+  }
+
+  function tailCoversSummary(tail, latest, end, atBottom) {
+    return !!(tail && tail.at && latest && end && atBottom && tail.at <= end && latest <= end);
+  }
+
+  var lastPaintDiagnostic = "";
+  function paintDiagnostic(detail) {
+    if (detail === lastPaintDiagnostic) return;
+    lastPaintDiagnostic = detail;
+    crumb("summary: placement " + detail);
+  }
+
   function paintAll() {
     var main = document.getElementById("main");
     if (!main || !main.querySelectorAll) return;
-    if (typeof root.__whatrustPageBusy === "function" && root.__whatrustPageBusy()) return;
+    if (typeof root.__whatrustPageBusy === "function" && root.__whatrustPageBusy()) {
+      if (entries.length) paintDiagnostic("page busy");
+      return;
+    }
     var mine = [];
     for (var e = 0; e < entries.length; e++) {
       if (entries[e] && entries[e].chat_id === openId) mine.push(entries[e]);
@@ -1179,17 +1385,40 @@
     for (var i = 0; i < nodes.length; i++) {
       var data = attr(nodes[i], "data-id");
       var token = messageToken(data) || data;
-      described.push({ row: nodes[i], token: data, at: times[data] || times[token] || 0 });
+      var children = nodes[i].querySelectorAll ? nodes[i].querySelectorAll("[data-id]") : [];
+      var tokens = [];
+      var at = times[data] || times[token] || 0;
+      for (var child = 0; child < children.length; child++) {
+        var childId = attr(children[child], "data-id");
+        var childToken = messageToken(childId);
+        if (childToken) tokens.push(childId);
+        at = Math.max(at, times[childId] || times[childToken] || 0);
+      }
+      described.push({ row: nodes[i], token: data, tokens: tokens, at: at });
     }
     var keep = Object.create(null);
+    var matched = 0;
+    var visible = 0;
     mine.forEach(function (entry) {
-      var index = summarySlot(described, entry);
+      var tail = described[described.length - 1];
+      var confirmed = tailCoversSummary(tail, times.__latest, entry.window_end_ms, tail && atChatBottom(tail.row, main));
+      var index = summarySlot(described, entry, confirmed);
       if (index < 0) return;
+      matched++;
       var row = described[index].row;
       if (!nearViewport(row)) return;
+      visible++;
       keep[entry.id] = true;
+      var scroller = confirmed && chatScroller(row, main);
+      var previousHeight = scroller && scroller.scrollHeight;
+      var hadBlock = !!findBlock(row, String(entry.id));
       paintBlock(row, entry);
+      if (scroller && !hadBlock && scroller.scrollHeight > previousHeight) {
+        scroller.scrollTop += scroller.scrollHeight - previousHeight;
+      }
     });
+    var last = described[described.length - 1];
+    paintDiagnostic("saved=" + mine.length + " rows=" + described.length + " timed=" + described.filter(function (row) { return !!row.at; }).length + " matched=" + matched + " visible=" + visible + " bottom=" + !!(last && atChatBottom(last.row, main)) + " latestCovered=" + !!(times.__latest && mine.some(function (entry) { return times.__latest <= entry.window_end_ms; })));
     var boxes = main.querySelectorAll("[data-wr-summary-block]");
     for (var n = 0; n < boxes.length; n++) {
       var id = boxes[n].getAttribute("data-wr-summary-block");
@@ -1237,12 +1466,12 @@
     } catch (e) {}
     try {
       var active = wpp.chat.getActiveChat && wpp.chat.getActiveChat();
-      if (active && typeof active.then !== "function" && normalizeChatId(widText(active.id)) === chatId) return active;
+      if (active && (typeof active.then !== "function" || active.id) && normalizeChatId(widText(active.id)) === chatId) return active;
     } catch (e2) {}
     return null;
   }
 
-  function collect(chatId, start, runId) {
+  function collect(chatId, start, end, runId) {
     var wpp = root.WPP;
     if (!wpp || !wpp.chat || typeof wpp.chat.getMessages !== "function") {
       return Promise.resolve({ messages: [], partial: false });
@@ -1254,10 +1483,18 @@
     var pages = 0;
     var chars = 0;
     var reached = false;
+    var latestAt = 0;
+    var latestToken = "";
     function take(raw) {
       noteSender(raw);
       var at = stampOf(raw);
       if (at && at < start) reached = true;
+      var rawId = raw && (typeof raw.id === "string" ? raw.id : widText(raw.id));
+      var token = messageToken(rawId || "");
+      if (token && at >= start && at <= end && at > latestAt) {
+        latestAt = at;
+        latestToken = token;
+      }
       var msg = mapMessage(raw);
       if (!msg || seen[msg.id]) return false;
       seen[msg.id] = true;
@@ -1266,31 +1503,42 @@
       chars += msg.text.length + 24;
       return true;
     }
-    function addLoaded() {
+    function addLoaded(oldest) {
       var chat = rawChat(chatId);
       var models = modelList(chat && chat.msgs);
-      for (var i = 0; i < models.length; i++) take(models[i]);
+      for (var i = 0; i < models.length; i++) {
+        if (oldest && stampOf(models[i]) < oldest) continue;
+        take(models[i]);
+      }
     }
     function pack(partial) {
-      addLoaded();
-      return { messages: all, partial: !!(partial && !reached) };
+      var incomplete = !!(partial && !reached);
+      var oldest = 0;
+      if (incomplete && all.length) {
+        oldest = all.reduce(function (min, msg) { return Math.min(min, msg.at); }, Infinity);
+      }
+      addLoaded(oldest);
+      return { messages: all, partial: incomplete, anchor: latestToken };
     }
     function step() {
       var run = runs[runId];
       if (!run || run.drop || currentRun !== runId) return Promise.resolve(pack(true));
-      if (pages >= 25 || all.length >= 2000 || chars >= MAX_CHARS) return Promise.resolve(pack(true));
+      if (pages >= 250 || all.length >= MAX_MESSAGES || chars >= MAX_CHARS) {
+        crumb("summary: history collection limit reached");
+        return Promise.resolve(pack(true));
+      }
       pages += 1;
       var args = { count: 100 };
       if (cursor) {
         args.direction = "before";
         args.id = cursor;
       }
-      return withTimeout(wpp.chat.getMessages(chatId, args), PAGE_WAIT_MS).then(function (result) {
+      return withTimeout(Promise.resolve().then(function () { return wpp.chat.getMessages(chatId, args); }), PAGE_WAIT_MS).then(function (result) {
         if (!result.ok) {
           crumb("summary: history timed out");
           return pack(true);
         }
-        var batch = result.value || [];
+        var batch = (result.value || []).slice().sort(function (a, b) { return stampOf(b) - stampOf(a); });
         if (!batch.length) return pack(false);
         var oldestId = "";
         var oldestAt = Infinity;
@@ -1303,10 +1551,10 @@
             oldestId = id;
           }
           take(raw);
-          if (all.length >= 2000 || chars >= MAX_CHARS) break;
+          if (all.length >= MAX_MESSAGES || chars >= MAX_CHARS) break;
         }
         var move = historyStep(cursor, cursorAt, oldestId, oldestAt, reached);
-        if (move === "stall") return pack(true);
+        if (move === "stall") { crumb("summary: history pagination stalled"); return pack(true); }
         if (move !== "next") return pack(false);
         cursor = oldestId;
         cursorAt = oldestAt;
@@ -1392,9 +1640,9 @@
       messages.forEach(function (msg) {
         var spoken = byId[msg.id] || byId[msg.token];
         if (!spoken) return;
-        spoken = String(spoken).slice(0, 2000);
+        spoken = String(spoken);
         if ((msg.kind === "video" || msg.kind === "ptv") && msg.caption) {
-          msg.text = (msg.caption + " — " + spoken).slice(0, 2000);
+          msg.text = msg.caption + " — " + spoken;
         } else msg.text = spoken;
       });
     });
@@ -1419,7 +1667,7 @@
     if (!current) return;
     hideCard();
     if (!document.querySelector("[data-wr-summary-block='" + cssEscape(entry.id) + "']")) {
-      paintCard(rangeTitle(entry.range) + "\n" + bulletLines(entry.points), [
+      paintCard(rangeTitle(entry.range) + " · " + coverageLabel(entry) + "\n" + bulletLines(entry.points), [
         { label: L("Fechar", "Close"), fn: hideCard },
       ]);
     }
@@ -1436,7 +1684,7 @@
     ] : []);
   }
 
-  function start(chat, range) {
+  function start(chat, range, transcriptBytes, tokenBudget) {
     if (inflight) return;
     inflight = true;
     var runId = ++runSeq;
@@ -1445,15 +1693,21 @@
     var offset = tzOffset();
     var bounds = windowBounds(range, Date.now(), offset);
     showRun(runId, L("Lendo as mensagens…", "Reading messages…"), true);
-    collect(chat.id, bounds.start, runId).then(function (result) {
+    collect(chat.id, bounds.start, bounds.end, runId).then(function (result) {
       var messages = result && result.messages || [];
       if (runId !== currentRun || (runs[runId] && runs[runId].drop)) return finish(runId, null);
       return attachVoice(messages).then(function () {
         if (runId !== currentRun || (runs[runId] && runs[runId].drop)) return finish(runId, null);
         return fillNames(messages, chat).then(function () {
         if (runId !== currentRun || (runs[runId] && runs[runId].drop)) return finish(runId, null);
-        var built = buildTranscript(messages, bounds.start, bounds.end, MAX_CHARS, offset);
-        if (result && result.partial) built.sampled = true;
+        var preparing = tokenBudget ? fitTokenTranscript(messages, bounds.start, bounds.end, offset) : Promise.resolve(buildTranscript(messages, bounds.start, bounds.end, Math.min(MAX_CHARS, Number(transcriptBytes) || 20480), offset));
+        return preparing.then(function (built) {
+        if (runId !== currentRun || (runs[runId] && runs[runId].drop)) return finish(runId, null);
+        crumb("summary: messages=" + messages.length + " kept=" + built.count + " bytes=" + utf8Bytes(built.text) + (tokenBudget ? " token_budget=" + Number(tokenBudget) : " byte_budget=" + (Number(transcriptBytes) || 20480)) + " trimmed=" + built.sampled + " history_partial=" + !!(result && result.partial));
+        var historyPartial = !!(result && result.partial);
+        var contextPartial = built.sampled;
+        var partialReason = historyPartial && contextPartial ? "both" : historyPartial ? "history" : contextPartial ? "context" : null;
+        if (historyPartial) built.sampled = true;
         if (!built.text) {
           delete runs[runId];
           if (currentRun === runId) {
@@ -1472,11 +1726,12 @@
           range: range,
           window_start_ms: bounds.start,
           window_end_ms: bounds.end,
-          anchor_token: built.anchor,
+          anchor_token: result && result.anchor || built.anchor,
           transcript: built.text,
           acknowledged: true,
           covered_from_ms: built.coveredFrom,
           sampled: built.sampled,
+          partial_reason: partialReason,
           message_count: built.count,
         }).then(function (draftId) {
           var run = runs[runId];
@@ -1487,6 +1742,7 @@
           return invoke("chat_summary_save", { draftId: draftId }).then(function (entry) {
             finish(runId, entry);
           });
+        });
         });
         });
       });
@@ -1526,10 +1782,14 @@
     }
     var pin = pending && (pending.pinned || pending.button);
     hideCompanion();
+    var setup = ++setupSeq;
+    paintCard(L("Verificando o modelo…", "Checking the model…"), [
+      { label: L("Cancelar", "Cancel"), fn: function () { setupSeq++; hideCard(); } },
+    ]);
     invoke("chat_summary_consent").then(function (view) {
-      if (!sameChat(chat)) return;
+      if (setup !== setupSeq || !sameChat(chat)) return;
       if (view && view.consented) {
-        start(chat, range);
+        start(chat, range, view.transcript_bytes, view.token_budget);
         return;
       }
       var provider = view && view.provider ? view.provider : "OpenRouter API";
@@ -1543,7 +1803,7 @@
             label: L("Criar resumo", "Create summary"),
             fn: function () {
               if (!sameChat(chat)) { hideCard(); return; }
-              start(chat, range);
+              start(chat, range, view && view.transcript_bytes, view && view.token_budget);
             },
           },
           {
@@ -1556,13 +1816,19 @@
         ]
       );
     }).catch(function (error) {
-      if (!sameChat(chat)) return;
+      if (setup !== setupSeq || !sameChat(chat)) return;
       paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
     });
   }
 
   function onCompanionAction(action) {
     if (!pending) return;
+    if (action === "close") {
+      hideCompanion();
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true }));
+      return;
+    }
     if (action === "scheduled") {
       var chat = pending.chat;
       var matches = sameChat(chat);
@@ -1577,7 +1843,22 @@
       showCompanion();
       return;
     }
-    if (action === "1h" || action === "4h" || action === "today" || action === "3d") begin(action);
+    if (action === "h" || action === "d") {
+      if (durationInput) durationValues[durationUnit] = durationInput.value;
+      durationUnit = action;
+      paintDurationUnit();
+      return;
+    }
+    if (action === "create") {
+      var input = durationInput;
+      var value = input && input.value;
+      var range = durationRange(value, durationUnit);
+      if (!range) {
+        if (input && input.setCustomValidity) { input.setCustomValidity(L("Digite um número inteiro positivo.", "Enter a positive whole number.")); input.reportValidity(); input.setCustomValidity(""); }
+        return;
+      }
+      begin(range);
+    }
   }
 
   document.addEventListener("pointerdown", function (event) {
@@ -1600,7 +1881,21 @@
     if (!button) return;
     var kind = controlKind(button);
     if (kind === "video" || kind === "voice" || kind === "search") return;
+    if (pending && pending.trigger === button) { hideCompanion(); return; }
     arm(button, kind === "overflow", event.clientX, event.clientY);
+  }, true);
+
+  // Keyboard and accessibility activation can open the native menu without a
+  // pointerdown. Use the control's position instead of the click's (0, 0).
+  document.addEventListener("click", function (event) {
+    if (event.detail !== 0) return;
+    var target = event.target;
+    if (!target || !target.closest || target.closest("[data-wr-summary-menu]")) return;
+    var button = target.closest("button, [role='button']");
+    if (!button || !inChatHeader(button) || controlKind(button) !== "overflow") return;
+    if (pending && pending.trigger === button) { hideCompanion(); return; }
+    var rect = button.getBoundingClientRect();
+    arm(button, true, (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
   }, true);
 
   document.addEventListener("keydown", function (event) {
@@ -1611,6 +1906,7 @@
     var chat = activeChat();
     var id = chat ? chat.id : "";
     if (id === openId) return;
+    setupSeq++;
     openId = id;
     if (pending) hideCompanion();
     hideCard();

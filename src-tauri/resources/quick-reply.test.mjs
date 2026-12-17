@@ -59,6 +59,7 @@ const document = {
 };
 const window = {
   __WR_LANG: "en",
+  innerWidth: 1000,
   getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
   addEventListener() {}
 };
@@ -108,6 +109,19 @@ runTimers();
 assert.equal(shortcut.style.display, "flex", "finds a reaction outside the accessible row");
 assert.equal(shortcut.style.left, "136px", "incoming Reply sits to the right of React");
 assert.equal(shortcut.style.top, "40px");
+const forward = element({ tag: "button", "aria-label": "Forward media" }, {
+  left: 136, right: 168, top: 40, bottom: 72, width: 32, height: 32
+});
+incoming.wrapper.appendChild(forward);
+move(incoming.text, outgoing.text);
+move(outgoing.text, incoming.text);
+runTimers();
+assert.equal(shortcut.style.left, "172px", "incoming Reply clears the forward button");
+move(incoming.text, forward);
+runTimers();
+assert.equal(shortcut.style.display, "flex", "Reply stays visible while crossing the forward button");
+move(forward, incoming.text);
+forward.setAttribute("aria-label", "unrelated");
 move(incoming.text, incoming.reaction);
 runTimers();
 assert.equal(shortcut.style.display, "flex", "Reply stays visible while crossing the reaction control");
@@ -121,10 +135,14 @@ assert.equal(shortcut.style.display, "none", "clears Reply from the old row imme
 runTimers();
 assert.equal(shortcut.style.display, "none", "ignores the old reaction while the new one is mounting");
 outgoing.wrapper.appendChild(outgoing.reaction);
+const outgoingForward = element({ tag: "button", "aria-label": "Forward media" }, {
+  left: 90, right: 122, top: 74, bottom: 106, width: 32, height: 32
+});
+outgoing.wrapper.appendChild(outgoingForward);
 runTimers();
 assert.equal(shortcut.style.display, "flex");
 assert.equal(shortcut.style.top, "74px", "Reply follows the newly hovered message");
-assert.equal(shortcut.style.left, "90px", "outgoing Reply sits to the left of React with a bare message ID");
+assert.equal(shortcut.style.left, "54px", "outgoing Reply clears the forward button to the left");
 
 move(outgoing.text, incoming.text);
 move(incoming.text, outgoing.text);

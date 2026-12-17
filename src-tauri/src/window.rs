@@ -343,6 +343,7 @@ macro_rules! account_webview {
             // and reminders. todo.js reads the account from this webview's label
             // via the todo_* commands.
             .initialization_script(include_str!("../resources/todo.js"))
+            .initialization_script(include_str!("../resources/auto-translate.js"))
             .initialization_script(include_str!("../resources/attention.js"))
             .initialization_script(include_str!("../resources/transcript-search.js"))
             .initialization_script(include_str!("../resources/autoreply.js"))
@@ -360,6 +361,12 @@ macro_rules! account_webview {
                 ""
             })
             .initialization_script(include_str!("../resources/video-popout.js"))
+            // WKWebView shares these user scripts with its call pop-out.
+            .initialization_script(if cfg!(target_os = "macos") {
+                include_str!("../resources/macos-call-popout.js")
+            } else {
+                ""
+            })
             // Drag-and-drop is done by capturing the OS drop in Rust and streaming the file
             // into the page (see `register_drop_handler` + bridge.js `__whatrustDropFeed`).
             // We deliberately KEEP Tauri's drag-drop handler enabled (except on Windows, see
