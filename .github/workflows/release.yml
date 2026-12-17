@@ -22,7 +22,7 @@ jobs:
   prepare:
     runs-on: ubuntu-24.04
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
