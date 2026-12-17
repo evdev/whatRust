@@ -600,6 +600,12 @@ fn translation_decision(text: &str, target: &str) -> TranslationDecision {
     }
 }
 
+#[derive(Serialize)]
+pub struct AutoTranslationResult {
+    done: bool,
+    translation: Option<String>,
+}
+
 #[tauri::command]
 pub async fn auto_translate_message(
     window: Webview,
@@ -608,7 +614,7 @@ pub async fn auto_translate_message(
     id: String,
     text: String,
     timestamp_ms: u64,
-) -> Result<Option<String>, String> {
+) -> Result<AutoTranslationResult, String> {
     use sha2::{Digest, Sha256};
     let account = account_of(&window)?;
     crate::lock::require_unlocked(&app)?;
@@ -626,7 +632,10 @@ pub async fn auto_translate_message(
     if !state.enabled
         || !transcript_store::auto_translate_eligible(&dir, &account, &chat_id, &id, timestamp_ms)?
     {
-        return Ok(None);
+        return Ok(AutoTranslationResult {
+            done: false,
+            translation: None,
+        });
     }
     let settings = settings::load(&app);
     let target = &settings.translate_target_lang;
@@ -642,7 +651,18 @@ pub async fn auto_translate_message(
         target,
         claim_ms,
     )? {
-        return Ok(None);
+        let done = transcript_store::auto_translation_done(
+            &dir,
+            &account,
+            &chat_id,
+            &id,
+            state.generation,
+            &hash,
+        )?;
+        return Ok(AutoTranslationResult {
+            done,
+            translation: None,
+        });
     }
     let result: Result<Option<String>, String> = async {
         let decision = translation_decision(&text, target);
@@ -687,9 +707,15 @@ pub async fn auto_translate_message(
                 claim_ms,
                 translation.as_deref(),
             )? {
-                Ok(translation)
+                Ok(AutoTranslationResult {
+                    done: true,
+                    translation,
+                })
             } else {
-                Ok(None)
+                Ok(AutoTranslationResult {
+                    done: false,
+                    translation: None,
+                })
             }
         }
         Err(err) => {
@@ -2200,6 +2226,26 @@ fn fluid_transcribe_once(port: u16, audio: &[u8], filename: &str) -> Result<Stri
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn auto_translation_result_reports_completion_and_text_to_the_webview() {
+        let done = super::AutoTranslationResult {
+            done: true,
+            translation: Some("Hello".into()),
+        };
+        assert_eq!(
+            serde_json::to_value(done).unwrap(),
+            serde_json::json!({"done": true, "translation": "Hello"})
+        );
+        let retry = super::AutoTranslationResult {
+            done: false,
+            translation: None,
+        };
+        assert_eq!(
+            serde_json::to_value(retry).unwrap(),
+            serde_json::json!({"done": false, "translation": null})
+        );
+    }
+
     #[test]
     fn auto_translation_decision_skips_nontext_and_falls_back_when_uncertain() {
         use super::{translation_decision, TranslationDecision};

@@ -664,6 +664,25 @@ pub fn claim_auto_translation(
     Ok(count == 1)
 }
 
+/// A rejected claim may be either finished work or a still-running request.
+/// Only finished work is safe for the webview to cache across catch-up scans.
+pub fn auto_translation_done(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    id: &str,
+    generation: u64,
+    source_hash: &str,
+) -> Result<bool, String> {
+    let conn = open_account(dir, account)?;
+    let token = token_of(id)?;
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM auto_translate_job WHERE chat = ?1 AND token = ?2 AND generation = ?3 AND source_hash = ?4 AND state = 'done')",
+        params![chat, token, generation, source_hash],
+        |row| row.get(0),
+    ).map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn finish_auto_translation(
     dir: &Path,
@@ -1247,6 +1266,10 @@ mod tests {
             111
         )
         .unwrap());
+        assert!(
+            !auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap(),
+            "a running claim must remain retryable"
+        );
         set_auto_translate_chat(&dir, "default", chat, Some(false), true, 112, &[]).unwrap();
         assert!(!finish_auto_translation(
             &dir,
@@ -1286,6 +1309,15 @@ mod tests {
             Some("Hi")
         )
         .unwrap());
+        assert!(auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap());
+        assert!(
+            !auto_translation_done(&dir, "default", chat, id, state.generation, "changed").unwrap(),
+            "edited text must not reuse a completed result"
+        );
+        assert!(
+            !auto_translation_done(&dir, "default", chat, id, state.generation + 1, "a").unwrap(),
+            "a different generation must not reuse a completed job"
+        );
         assert!(
             !claim_auto_translation(
                 &dir,
@@ -1378,6 +1410,60 @@ mod tests {
             Some("new")
         )
         .unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn only_finished_automatic_jobs_can_be_cached() {
+        let dir = scratch();
+        let chat = "1555@c.us";
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let state =
+            set_auto_translate_chat(&dir, "default", chat, Some(true), true, 100, &[]).unwrap();
+        save_message_translation(&dir, "default", chat, id, "a", "English", "Hi").unwrap();
+        assert!(!claim_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "English",
+            110
+        )
+        .unwrap());
+        assert!(
+            !auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap(),
+            "a manual translation must not hide a later target-language change"
+        );
+        assert!(claim_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "Spanish",
+            111
+        )
+        .unwrap());
+        assert!(!auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap());
+        assert!(finish_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "Spanish",
+            111,
+            None
+        )
+        .unwrap());
+        assert!(
+            auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap(),
+            "a completed no-translation decision is cacheable"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -1,6 +1,7 @@
 (function () {
   "use strict";
   if (window.location.origin !== "https://web.whatsapp.com") return;
+  var IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
   // Interface language, injected by Rust and re-set live on a language change.
   function L(pt, en) { return window.__WR_LANG === "en" ? en : pt; }
 
@@ -153,6 +154,24 @@
     }
   } catch (e) {}
 
+  // The drawer's scroll area is the body beside its header. Let its nested
+  // lists scroll into that body, but keep momentum there at the outer edges.
+  // CSS contains the gesture without a cancelable wheel handler.
+  function containInfoScroll() {
+    var style = document.createElement("style");
+    style.textContent = '[data-testid="chat-info-drawer"] > div { overscroll-behavior-y: contain; }';
+    if (IS_MAC) {
+      // On WKWebView, repeated scrolling can recompute overlap against the
+      // surrounding WhatsApp layers. Give the clipped group body its own
+      // composited area. The header and unrelated drawers stay out of it.
+      style.textContent += '[data-testid="chat-info-drawer"] > div:has(> [data-testid="group-info-drawer-body"]) {' +
+        'contain: layout paint; will-change: transform; }';
+    }
+    document.head.appendChild(style);
+  }
+  if (document.head) containInfoScroll();
+  else document.addEventListener("DOMContentLoaded", containInfoScroll, { once: true });
+
   // A rejected command used to vanish here without a trace, which is how every
   // notify/set_unread call being refused by the IPC permission check went
   // unnoticed (issues #3, #32). Warn once per command in the page console
@@ -284,7 +303,6 @@
   // account (zoom_step). Native webview zoom is switched off in window.rs, so
   // there is no second zoom to fight with. Only exact modifier combos are taken
   // (never Alt/AltGr, never mid-composition), everything else reaches WhatsApp.
-  var IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || "");
   function zoomKeyAction(e) {
     if (e.isComposing || e.keyCode === 229 || e.altKey) return null;
     if (!(IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) return null;
@@ -322,8 +340,11 @@
   // level: deltas accumulate to a threshold, then a short cooldown swallows the
   // rest of the burst.
   var wheelAcc = 0, wheelBusy = false;
-  window.addEventListener("wheel", function (e) {
-    if (!(IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey) || e.altKey) return;
+  function zoomWheelModifier(e) {
+    return !e.altKey && (IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
+  }
+  function zoomWheel(e) {
+    if (!zoomWheelModifier(e)) return;
     e.preventDefault();
     if (wheelBusy) return;
     wheelAcc += e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
@@ -333,7 +354,27 @@
     wheelBusy = true;
     setTimeout(function () { wheelBusy = false; wheelAcc = 0; }, 150);
     invoke("zoom_step", { action: action });
-  }, { capture: true, passive: false });
+  }
+  var zoomWheelOptions = { capture: true, passive: false };
+  if (IS_MAC) {
+    // A cancelable wheel listener on window makes WebKit wait for the page's
+    // main thread before scrolling. Cmd+wheel is the only gesture we cancel.
+    var zoomWheelListening = false;
+    function updateZoomWheel(e) {
+      var wanted = zoomWheelModifier(e);
+      if (wanted === zoomWheelListening) return;
+      zoomWheelListening = wanted;
+      if (wanted) window.addEventListener("wheel", zoomWheel, zoomWheelOptions);
+      else window.removeEventListener("wheel", zoomWheel, zoomWheelOptions);
+    }
+    window.addEventListener("keydown", updateZoomWheel, true);
+    window.addEventListener("keyup", updateZoomWheel, true);
+    window.addEventListener("blur", updateZoomWheel);
+    window.addEventListener("pagehide", updateZoomWheel);
+  } else {
+    // Chromium sends synthetic Ctrl+wheel for pinch with no preceding keydown.
+    window.addEventListener("wheel", zoomWheel, zoomWheelOptions);
+  }
 
   // A small, keyboard-accessible account switcher owned by whatRust. It exposes
   // account names, unread and schedule review counts, and account navigation.
@@ -422,11 +463,9 @@
     var bannerTimer = 0;
     function hideDownloadBanner() {
       if (typeof window.__whatrustPageBusy === "function" && window.__whatrustPageBusy()) return;
-      var roots = document.querySelectorAll("#side, #pane-side");
-      if (!roots.length && document.body) roots = [document.body];
-      for (var r = 0; r < roots.length; r++) {
-        if (!roots[r].querySelectorAll) continue;
-        var nodes = roots[r].querySelectorAll("span, a, div");
+      var side = document.getElementById("side");
+      if (!side) return;
+      var nodes = side.querySelectorAll("span, a, div");
       for (var i = 0; i < nodes.length; i++) {
         var el = nodes[i];
         if (!el.closest || el.closest("[data-id], [role='row'], [role='listitem'], #main, [data-wr-voice], [data-wr-banner]")) continue;
@@ -448,7 +487,6 @@
         if (box.setAttribute) box.setAttribute("data-wr-banner", "1");
         if (box.style && box.style.setProperty) box.style.setProperty("display", "none", "important");
       }
-      }
     }
     function scheduleBannerHide() {
       if (bannerTimer) return;
@@ -458,7 +496,14 @@
       }, 200);
     }
     if (document.documentElement && typeof MutationObserver === "function") {
-      new MutationObserver(scheduleBannerHide).observe(document.documentElement, { childList: true, subtree: true });
+      new MutationObserver(function (records) {
+        // WhatsApp uses #pane-side for the group participants list as well.
+        var side = document.getElementById("side");
+        if (side && records.some(function (record) {
+          var target = record.target;
+          return side.contains(target) || target.contains(side);
+        })) scheduleBannerHide();
+      }).observe(document.documentElement, { childList: true, subtree: true });
     }
     scheduleBannerHide();
   } catch (e) {}
@@ -934,7 +979,7 @@
       var paneWatched = false;
       function watchPane() {
         if (paneWatched) return;
-        var pane = document.querySelector("#pane-side");
+        var pane = document.querySelector("#side #pane-side");
         if (!pane) return;
         paneWatched = true;
         new MutationObserver(reportSoon).observe(pane, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "class"] });

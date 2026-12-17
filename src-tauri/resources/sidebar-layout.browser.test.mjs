@@ -15,7 +15,10 @@ if (!chrome) {
     const source = readFileSync(new URL("./todo.js", import.meta.url), "utf8")
       .replace('  if (!root.location || root.location.origin !== "https://web.whatsapp.com") return;', "")
       .replace('  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", arm);\n  else arm();',
-        '  root.sidebarTest = { stackUnder: stackUnder, styleTab: styleTab, mountNativeRail: mountNativeRail };');
+        `  root.sidebarTest = { stackUnder: stackUnder, styleTab: styleTab, mountNativeRail: mountNativeRail,
+          setupPaint: function (nodes) { tabBadge = nodes.badge; fallbackLabel = nodes.todo; replyFallbackLabel = nodes.reply;
+            attentionFallback = nodes.attention; attentionFallbackBadge = nodes.attentionBadge; items = [{ done: false }]; },
+          paint: paintBadge };`);
     writeFileSync(join(temp, "todo.js"), source);
     writeFileSync(join(temp, "fixture.html"), `<!doctype html><style>
       body{margin:0}.rail{width:64px;height:480px;position:relative;display:flex;flex-direction:column}
@@ -71,6 +74,20 @@ if (!chrome) {
       check(rect(buttons[0]).top>=rect(nativeMuse).bottom && rect(buttons[3]).bottom<=rect(nativeMedia).top,
         'native rail shortcuts overlap their neighbors');
       check(buttons.every(button=>rect(button).height<40 && rect(button).height>0), 'native rail shortcuts did not shrink');
+      const paintFixture=document.createElement('div');
+      paintFixture.innerHTML='<span class="badge"></span><span class="todo"></span><span class="reply"></span><button class="attention"><span></span><span></span></button>';
+      document.body.append(paintFixture);
+      const attention=paintFixture.querySelector('.attention');
+      window.__WR_LANG='en'; window.__wrAttention={badge:()=>({count:2,overdue:0})};
+      sidebarTest.setupPaint({badge:paintFixture.querySelector('.badge'),todo:paintFixture.querySelector('.todo'),
+        reply:paintFixture.querySelector('.reply'),attention,attentionBadge:attention.lastChild});
+      const changes=new MutationObserver(()=>{});
+      changes.observe(paintFixture,{subtree:true,childList:true,characterData:true});
+      sidebarTest.paint(); changes.takeRecords(); sidebarTest.paint();
+      check(changes.takeRecords().length===0,'unchanged badge labels created mutations that retrigger the page observer');
+      window.__WR_LANG='pt'; sidebarTest.paint();
+      check(paintFixture.querySelector('.todo').textContent==='Tarefas' && attention.firstChild.textContent==='Precisa de atenção',
+        'badge labels did not update when the language changed');
       document.querySelector('#result').textContent=errors.length?'FAIL '+errors.join('; '):'PASS';
       </script>`);
     const result = spawnSync(chrome, ["--headless", "--disable-gpu", "--no-sandbox", `--user-data-dir=${join(temp, "profile")}`, "--window-size=800,800", "--dump-dom", pathToFileURL(join(temp, "fixture.html")).href], { encoding: "utf8", timeout: 30000 });

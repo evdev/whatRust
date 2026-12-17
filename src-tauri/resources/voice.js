@@ -1508,7 +1508,13 @@
   function arm() {
     if (armed) return true;
     if (!root.document || !root.document.documentElement) return false;
-    new MutationObserver(schedule).observe(root.document.documentElement, { childList: true, subtree: true });
+    new MutationObserver(function (records) {
+      var main = root.document.getElementById("main");
+      if (!main || records.some(function (record) {
+        var target = record.target;
+        return target === main || main.contains(target) || (target.contains && target.contains(main));
+      })) schedule();
+    }).observe(root.document.documentElement, { childList: true, subtree: true });
     if (root.document.addEventListener) {
       root.document.addEventListener("pointerdown", noteMenuGesture, true);
       root.document.addEventListener("contextmenu", noteMenuGesture, true);

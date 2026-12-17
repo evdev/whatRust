@@ -1669,7 +1669,14 @@
     }
     document.addEventListener("pointerdown", noteMenuGesture, true);
     document.addEventListener("contextmenu", noteMenuGesture, true);
-    var observer = new MutationObserver(function () {
+    var observer = new MutationObserver(function (records) {
+      var main = document.getElementById("main");
+      var side = document.getElementById("pane-side") || document.getElementById("side");
+      if (main && !records.some(function (record) {
+        var target = record.target;
+        return target === main || main.contains(target) || (target.contains && target.contains(main)) ||
+          (side && (target === side || side.contains(target) || (target.contains && target.contains(side))));
+      })) return;
       if (timer) return;
       timer = setTimeout(function () {
         timer = 0;

@@ -188,11 +188,26 @@ anchor.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, width: 0, hei
 api.placeBeside(placed, anchor);
 assert.equal(placed.style.visibility, "hidden");
 const infoHeading = { textContent: "Group info", closest: () => null, getClientRects: () => [1] };
-assert.equal(api.infoDrawerOpen({ querySelectorAll: () => [infoHeading] }), true, "an open info drawer hides the floating composer control");
+const headingDoc = { querySelector: () => null, querySelectorAll: () => [infoHeading] };
+assert.equal(api.openInfoDrawer(headingDoc), infoHeading, "an open info drawer hides the floating composer control");
 infoHeading.textContent = "Contact info";
-assert.equal(api.infoDrawerOpen({ querySelectorAll: () => [infoHeading] }), true, "contact info also hides the composer control");
+assert.equal(api.openInfoDrawer(headingDoc), infoHeading, "contact info also hides the composer control");
 infoHeading.closest = () => ({});
-assert.equal(api.infoDrawerOpen({ querySelectorAll: () => [infoHeading] }), false, "a hidden drawer does not suppress the control");
+assert.equal(api.openInfoDrawer(headingDoc), undefined, "a hidden drawer does not suppress the control");
+const infoDrawer = { closest: () => null, getClientRects: () => [1], isConnected: true, matches: () => true };
+assert.equal(api.openInfoDrawer({ querySelector: () => infoDrawer }), infoDrawer, "the native drawer can be found without scanning headings");
+const memberList = { contains: () => false };
+const memberChanges = [{ type: "childList", target: memberList }, { type: "attributes", target: memberList }];
+assert.equal(api.drawerMayHaveClosed(infoDrawer, memberChanges), false, "virtualized member and avatar changes do not remount the composer control");
+const wrapper = { contains: node => node === infoDrawer };
+assert.equal(api.drawerMayHaveClosed(infoDrawer, [{ type: "attributes", target: wrapper }]), true, "hiding an ancestor can close the drawer");
+infoDrawer.isConnected = false;
+assert.equal(api.drawerMayHaveClosed(infoDrawer, memberChanges), true, "removing the drawer restores composer updates");
+const positionAnchor = {};
+const scrollDocument = {};
+assert.equal(api.scrollMovesAnchor({ contains: () => false }, positionAnchor, scrollDocument), false, "scrolling the group info drawer does not reposition the composer control");
+assert.equal(api.scrollMovesAnchor({ contains: node => node === positionAnchor }, positionAnchor, scrollDocument), true, "scrolling an ancestor of the composer still repositions the control");
+assert.equal(api.scrollMovesAnchor(scrollDocument, positionAnchor, scrollDocument), true, "document scrolling still repositions the control");
 
 // Schedule page regression: readiness changes update existing controls, not rows.
 let focused;

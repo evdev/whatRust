@@ -265,7 +265,14 @@
   }, true);
 
   let mountTimer;
-  new MutationObserver(() => {
+  new MutationObserver(records => {
+    const side = doc.getElementById("side");
+    // The launcher only depends on the sidebar. Message and info-drawer
+    // mutations do not change its search field or insertion point.
+    if (side && !records.some(record => {
+      const target = record.target;
+      return target === side || side.contains(target) || (target.contains && target.contains(side));
+    })) return;
     if (mountTimer) return;
     mountTimer = setTimeout(() => {
       mountTimer = 0;

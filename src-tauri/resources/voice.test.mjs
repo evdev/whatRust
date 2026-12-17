@@ -527,7 +527,7 @@ assert(latestVoiceRow.querySelector("[data-wr-voice]") && !firstVoiceRow.querySe
 // Simulate an upgrade relaunch where registration, settings IPC, and the DOM
 // observer each fail once. A retry must recover without a second app restart.
 const timers = new Map();
-let timerId = 0, registrations = 0, preferenceRequests = 0, observations = 0;
+let timerId = 0, registrations = 0, preferenceRequests = 0, observations = 0, recoveryObserver;
 const recoveryListeners = {};
 const recoveryDomListeners = {};
 let recoveryMain = null;
@@ -542,7 +542,7 @@ const recovery = {
     downloadMedia: async () => new Blob(["audio"]),
   } },
   document: { documentElement: {}, addEventListener(name, fn) { recoveryDomListeners[name] = fn; }, getElementById() { return recoveryMain; }, querySelectorAll() { return []; } },
-  MutationObserver: class { observe() { if (++observations === 1) throw new Error("document still starting"); } },
+  MutationObserver: class { constructor(callback) { recoveryObserver = callback; } observe() { if (++observations === 1) throw new Error("document still starting"); } },
   __TAURI__: { core: { invoke: async (cmd, args) => {
     recoveryCalls.push(cmd);
     if (cmd === "voice_prefs") {
@@ -567,12 +567,18 @@ for (let n = 0; n < 8; n++) {
 assert(registrations === 2 && !!recoveryListeners["chat.new_message"], "listener registration recovers after a transient startup error");
 assert(preferenceRequests === 2, "a failed preferences request is retried");
 assert(observations === 2, "a failed page observer is retried");
-recoveryMain = { contains: node => node.insideChat };
+recoveryMain = { contains: node => node.insideChat, querySelectorAll: () => [] };
 const timersBeforeSidebar = timers.size;
+recoveryObserver([{ target: { insideChat: false, contains: () => false } }]);
+assert(timers.size === timersBeforeSidebar, "group info mutations do not schedule a voice scan");
+recoveryObserver([{ target: { insideChat: true } }]);
+assert(timers.size > timersBeforeSidebar, "message mutations still schedule a voice scan");
+for (const [id, timer] of [...timers.entries()]) if (timer.ms === 300) { timers.delete(id); timer.fn(); }
+const timersBeforeScroll = timers.size;
 recoveryDomListeners.scroll({ target: { insideChat: false, querySelector: () => null } });
-assert(timers.size === timersBeforeSidebar, "sidebar scrolling does not schedule a voice scan");
+assert(timers.size === timersBeforeScroll, "sidebar scrolling does not schedule a voice scan");
 recoveryDomListeners.scroll({ target: { insideChat: true, querySelector: () => ({}) } });
-assert(timers.size > timersBeforeSidebar, "scrolling the message list still schedules a voice scan");
+assert(timers.size > timersBeforeScroll, "scrolling the message list still schedules a voice scan");
 recoveryMain = null;
 recoveryListeners["chat.new_message"]({ id: "false_456@c.us_RECOVERED", type: "ptt" });
 for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));

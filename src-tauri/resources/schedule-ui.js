@@ -25,9 +25,18 @@
   function visible(node) {
     return node && !node.closest("[hidden],[aria-hidden='true']") && node.getClientRects().length > 0;
   }
-  function infoDrawerOpen(doc) {
-    return Array.from(doc.querySelectorAll("h1,h2,[role=heading]")).some(function (heading) {
+  var INFO_DRAWER = '[data-testid="chat-info-drawer"]';
+  function openInfoDrawer(doc) {
+    var drawer = doc.querySelector(INFO_DRAWER);
+    if (visible(drawer)) return drawer;
+    return Array.from(doc.querySelectorAll("h1,h2,[role=heading]")).find(function (heading) {
       return /^(group info|contact info|dados do grupo|dados do contato|informações do grupo|informações do contato)$/i.test(String(heading.textContent || "").trim()) && visible(heading);
+    });
+  }
+  function drawerMayHaveClosed(drawer, records) {
+    return !drawer || !drawer.isConnected || records.some(function (record) {
+      return (record.type === "attributes" && record.target.contains(drawer)) ||
+        (record.target === drawer && !drawer.matches(INFO_DRAWER));
     });
   }
   function nativeAction(scope, selector) {
@@ -83,6 +92,9 @@
     node.style.margin = "0";
     if (node.style.left !== left) node.style.left = left;
     if (node.style.top !== top) node.style.top = top;
+  }
+  function scrollMovesAnchor(target, anchor, doc) {
+    return !!(anchor && target && (target === doc || target === anchor || (target.contains && target.contains(anchor))));
   }
   function draftText(input) {
     if (!input) return "";
@@ -219,10 +231,12 @@
   if (root.__WHATRUST_TEST) {
     root.__whatrustScheduleUiApi = { chatId: chatId, scheduleChat: scheduleChat, draftText: draftText, latestReview: latestReview, reviewActions: reviewActions, messagePreview: messagePreview, validTime: validTime, splitLocal: splitLocal, joinLocal: joinLocal, originalFiles: originalFiles, clearSavedDraft: clearSavedDraft, stageFiles: stageFiles, attachmentMime: attachmentMime, captureObjectURLs: captureObjectURLs, verifyNativePreview: verifyNativePreview, otherAccountPending: otherAccountPending, errorText: errorText, composerContext: composerContext, actionSlot: actionSlot, placeBeside: placeBeside };
     root.__whatrustScheduleUiApi.reviewActionAvailable = reviewActionAvailable;
-    root.__whatrustScheduleUiApi.infoDrawerOpen = infoDrawerOpen;
+    root.__whatrustScheduleUiApi.openInfoDrawer = openInfoDrawer;
+    root.__whatrustScheduleUiApi.drawerMayHaveClosed = drawerMayHaveClosed;
+    root.__whatrustScheduleUiApi.scrollMovesAnchor = scrollMovesAnchor;
     return;
   }
-  var doc = root.document, snapshot = { schedules: [], review: [] }, panel, panelCleanup, shadow, controls, previewButton, nudge, listView, refreshIssued = 0, refreshApplied = 0, captured = null, refreshPending = false, dismissedReview = "";
+  var doc = root.document, snapshot = { schedules: [], review: [] }, panel, panelCleanup, shadow, controls, previewButton, positionAnchor, nudge, listView, refreshIssued = 0, refreshApplied = 0, captured = null, refreshPending = false, dismissedReview = "";
   var pdfPreviewQueue = Promise.resolve();
   var pendingReview = Object.create(null);
   var originalURLs = captureObjectURLs(root.URL);
@@ -800,9 +814,12 @@
     var svg = doc.createElementNS("http://www.w3.org/2000/svg", "svg"); svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("width", "24"); svg.setAttribute("height", "24"); svg.setAttribute("aria-hidden", "true");
     var path = doc.createElementNS("http://www.w3.org/2000/svg", "path"); path.setAttribute("d", "M12 8v5l3 2 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0"); path.setAttribute("fill", "none"); path.setAttribute("stroke", "currentColor"); path.setAttribute("stroke-width", "1.8"); svg.appendChild(path); b.appendChild(svg); return b;
   }
+  var infoDrawer;
   function mount() {
+    positionAnchor = null;
     if (root.__whatrustLocked) { if (controls) controls.remove(); if (previewButton) previewButton.remove(); if (nudge) nudge.remove(); return; }
-    if (infoDrawerOpen(doc)) {
+    infoDrawer = openInfoDrawer(doc);
+    if (infoDrawer) {
       if (controls) controls.style.visibility = "hidden";
       if (previewButton) previewButton.style.visibility = "hidden";
       return;
@@ -824,7 +841,8 @@
         }));
       }
       var slot = context.action && actionSlot(context.action, context.scope, controls);
-      placeBeside(controls, slot || context.scope);
+      positionAnchor = slot || context.scope;
+      placeBeside(controls, positionAnchor);
     } else if (controls) controls.remove();
     if (chat && nativePreview) {
       if (!previewButton) previewButton = clockButton(L("Agendar arquivos", "Schedule files"), function () { var source = verifiedPreview(preview()); openEditor(null, source || { chat: activeChat(), text: "", files: [], captions: [], fromPreview: true, previewFallback: true }); });
@@ -920,9 +938,15 @@
   };
   function ready() {
     if (!doc.body) return;
-    new MutationObserver(scheduleMount).observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "contenteditable", "data-icon", "hidden"] });
+    new MutationObserver(function (records) {
+      // With the button already hidden, work only when the drawer can close.
+      if (drawerMayHaveClosed(infoDrawer, records)) scheduleMount();
+    }).observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "contenteditable", "data-icon", "hidden", "data-testid"] });
     root.addEventListener("resize", scheduleMount);
-    doc.addEventListener("scroll", scheduleMount, true);
+    doc.addEventListener("scroll", function (event) {
+      var target = event.target;
+      if (scrollMovesAnchor(target, positionAnchor, doc)) scheduleMount();
+    }, true);
     mount(); root.__wrScheduleChanged();
   }
   if (doc.body) ready(); else doc.addEventListener("DOMContentLoaded", ready, { once: true });

@@ -6,6 +6,12 @@
   var doc = root.document;
   var states = Object.create(null);
   var pending = Object.create(null);
+  // Keep a bounded working set of completed messages in this webview. The
+  // database remains authoritative after a restart or an edited message.
+  var completed = new Map();
+  var COMPLETED_LIMIT = 512;
+  var COMPLETED_TEXT_LIMIT = 4096;
+  var cacheEpoch = 0;
   var scanning = false;
   var watching = false;
   var promptChat = "";
@@ -57,7 +63,8 @@
     if (type && type !== "chat" && type !== "text") return "";
     return String(message && (message.body || message.text) || attrs.body || "");
   }
-  async function processMessage(message, expectedChat) {
+  async function processMessage(message, expectedChat, live) {
+    if (root.__whatrustLocked) return;
     var id = messageId(message);
     if (!incoming(message, id)) return;
     var chat = messageChat(message, id);
@@ -67,16 +74,32 @@
     var key = chat + "\n" + id;
     if (pending[key]) return;
     pending[key] = true;
+    var epoch = cacheEpoch;
     try {
       var text = messageText(message);
       if (text === null) text = await invoke("voice_transcript_text", { id: id });
       if (!text || !String(text).trim()) return;
-      var translated = await invoke("auto_translate_message", { chatId: chat, id: id, text: String(text), timestampMs: at });
-      if (translated && typeof root.__whatrustTranslationChanged === "function") root.__whatrustTranslationChanged(chat, id, translated);
+      text = String(text);
+      var cached = completed.get(key);
+      if (cached && cached.generation === state.generation && cached.text === text) return;
+      if (cached) completed.delete(key);
+      var result = await invoke("auto_translate_message", { chatId: chat, id: id, text: text, timestampMs: at });
+      var current = states[chat];
+      if (result && result.done && !root.__whatrustLocked && epoch === cacheEpoch && current && current.enabled && current.generation === state.generation && text.length <= COMPLETED_TEXT_LIMIT) {
+        if (completed.has(key)) completed.delete(key);
+        // Catch-up visits older pages repeatedly. Once full, preserve the
+        // newest working set instead of evicting it on every historical scan.
+        if (live && completed.size >= COMPLETED_LIMIT) completed.delete(completed.keys().next().value);
+        if (completed.size < COMPLETED_LIMIT) completed.set(key, { generation: state.generation, text: text });
+      }
+      if (result && result.translation && !root.__whatrustLocked && epoch === cacheEpoch && current && current.enabled && current.generation === state.generation && typeof root.__whatrustTranslationChanged === "function") root.__whatrustTranslationChanged(chat, id, result.translation);
     } finally {
       delete pending[key];
     }
   }
+  root.__wrAutoTranslateLockChanged = function () {
+    if (root.__whatrustLocked) { cacheEpoch++; completed.clear(); }
+  };
   async function scanChat(chat, state) {
     var api = root.WPP && root.WPP.chat;
     if (!api || typeof api.getMessages !== "function") return;
@@ -86,7 +109,7 @@
       var args = before ? { count: 100, direction: "before", id: before } : { count: 100 };
       var messages = await api.getMessages(chat, args);
       if (!Array.isArray(messages) || !messages.length) {
-        await invoke("auto_translate_cursor", { chatId: chat, generation: state.generation, beforeId: null });
+        if (state.cursor) await invoke("auto_translate_cursor", { chatId: chat, generation: state.generation, beforeId: null });
         state.cursor = null;
         return;
       }
@@ -99,7 +122,7 @@
         await processMessage(item, chat);
       }
       if (!oldest || oldest.at < Math.floor(state.since_ms / 1000) * 1000 || oldest.id === before || messages.length < 100) {
-        await invoke("auto_translate_cursor", { chatId: chat, generation: state.generation, beforeId: null });
+        if (state.cursor) await invoke("auto_translate_cursor", { chatId: chat, generation: state.generation, beforeId: null });
         state.cursor = null;
         return;
       }
@@ -113,6 +136,10 @@
     scanning = true;
     try {
       states = await invoke("auto_translate_chats") || Object.create(null);
+      completed.forEach(function (item, key) {
+        var chat = key.slice(0, key.indexOf("\n")), state = states[chat];
+        if (!state || !state.enabled || state.generation !== item.generation) completed.delete(key);
+      });
       var chats = Object.keys(states);
       for (var i = 0; i < chats.length; i++) {
         try { await scanChat(chats[i], states[chats[i]]); } catch (_) { /* Retry on the next scan. */ }
@@ -126,7 +153,7 @@
         root.WPP.on("chat.new_message", function (message) {
           var id = messageId(message);
           var chat = messageChat(message, id);
-          processMessage(message, chat).catch(function () {});
+          processMessage(message, chat, true).catch(function () {});
         });
         root.WPP.on("chat.active_chat", function (chat) {
           if (typeof root.__whatrustReplacementChatChanged === "function") root.__whatrustReplacementChatChanged(wid(chat && (chat.id || chat)));

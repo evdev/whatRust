@@ -74,9 +74,9 @@ const root = {
     }
     if (command === "voice_transcript_text") return Promise.resolve("Olá, tudo bem?");
     if (command === "auto_translate_message") {
-      if (boundary.includes(args.id)) return Promise.resolve(null);
+      if (boundary.includes(args.id)) return Promise.resolve({ done: false, translation: null });
       jobs.push(args);
-      return Promise.resolve("Hello");
+      return Promise.resolve({ done: true, translation: "Hello" });
     }
     return Promise.resolve(null);
   } } },
@@ -102,6 +102,8 @@ assert.equal(body.children.length, 0, "the offer appears once");
 timers.shift()();
 await flush();
 assert.ok(onMessage, "listener is armed");
+assert.equal(calls.some(([command, args]) => command === "auto_translate_cursor" && args.beforeId === null), false,
+  "an empty scan does not rewrite a cursor that was never set");
 const msg = { id: { _serialized: "false_123@g.us_ABCDEFGHIJKLMNOP", fromMe: false }, t: 2, type: "chat", body: "Olá, tudo bem?" };
 onMessage(msg);
 await flush();
@@ -163,6 +165,8 @@ chat = "123@g.us";
 let pages = [];
 let transcript = null;
 let completed = new Set();
+let attempted = [];
+let cursors = [];
 root.WPP.chat.getMessages = (id, args) => {
   pages.push(args.id || "newest");
   if (!args.id) return Promise.resolve(Array.from({ length: 100 }, (_, i) => ({
@@ -175,9 +179,11 @@ root.WPP.chat.getMessages = (id, args) => {
 root.__TAURI__.core.invoke = (command, args = {}) => {
   if (command === "auto_translate_chats") return Promise.resolve({ [chat]: { ...state } });
   if (command === "voice_transcript_text") return Promise.resolve(transcript);
+  if (command === "auto_translate_cursor") { cursors.push(args.beforeId); return Promise.resolve(null); }
   if (command === "auto_translate_message") {
+    attempted.push(args.id);
     if (!completed.has(args.id)) { completed.add(args.id); jobs.push(args); }
-    return Promise.resolve(null);
+    return Promise.resolve({ done: true, translation: null });
   }
   return Promise.resolve(null);
 };
@@ -188,9 +194,108 @@ assert.equal(completed.has("false_123@g.us_VOICE0000000001"), false, "catch-up d
 transcript = "Olá, como vai?";
 await root.__whatrustAutoTranslateTest.refresh();
 assert.equal(completed.size, 101, "a later transcript becomes eligible");
+assert.equal(attempted.length, 101, "later catch-up scans skip unchanged completed messages");
 assert.equal(completed.has("false_123@g.us_VOICE0000000001"), true);
 state.cursor = "false_123@g.us_SAVEDCURSOR00001";
 pages = [];
 await root.__whatrustAutoTranslateTest.refresh();
 assert.equal(pages[0], state.cursor, "catch-up resumes from the saved cursor after startup");
+assert.equal(cursors.at(-1), null, "a completed resumed scan clears its persisted cursor");
+
+const retry = { id: { _serialized: "false_123@g.us_RETRY00000000001", fromMe: false }, t: 2, type: "chat", body: "retry me" };
+let retryCalls = 0;
+root.__TAURI__.core.invoke = (command) => {
+  if (command !== "auto_translate_message") return Promise.resolve(null);
+  retryCalls++;
+  if (retryCalls === 1) return Promise.reject(new Error("temporary failure"));
+  return Promise.resolve({ done: retryCalls >= 3, translation: null });
+};
+await assert.rejects(root.__whatrustAutoTranslateTest.processMessage(retry, chat));
+await root.__whatrustAutoTranslateTest.processMessage(retry, chat);
+await root.__whatrustAutoTranslateTest.processMessage(retry, chat);
+await root.__whatrustAutoTranslateTest.processMessage(retry, chat);
+assert.equal(retryCalls, 3, "failed and running jobs retry, while confirmed completion is cached");
+retry.body = "edited text";
+await root.__whatrustAutoTranslateTest.processMessage(retry, chat);
+assert.equal(retryCalls, 4, "editing a completed message invalidates its cached result");
+
+let editCalls = 0;
+const edited = { ...retry, id: { _serialized: "false_123@g.us_EDITREVERT000001", fromMe: false }, body: "original" };
+root.__TAURI__.core.invoke = command => {
+  if (command !== "auto_translate_message") return Promise.resolve(null);
+  editCalls++;
+  return editCalls === 2 ? Promise.reject(new Error("edit failed")) : Promise.resolve({ done: true, translation: null });
+};
+await root.__whatrustAutoTranslateTest.processMessage(edited, chat);
+edited.body = "changed";
+await assert.rejects(root.__whatrustAutoTranslateTest.processMessage(edited, chat));
+edited.body = "original";
+await root.__whatrustAutoTranslateTest.processMessage(edited, chat);
+assert.equal(editCalls, 3, "a failed edit invalidates the old cache even if the text is later reverted");
+
+state.generation++;
+root.__TAURI__.core.invoke = (command, args = {}) => {
+  if (command === "auto_translate_chats") return Promise.resolve({ [chat]: { ...state, cursor: null } });
+  if (command === "voice_transcript_text") return Promise.resolve(transcript);
+  if (command === "auto_translate_message") { attempted.push(args.id); return Promise.resolve({ done: true, translation: null }); }
+  return Promise.resolve(null);
+};
+const beforeNewGeneration = attempted.length;
+await root.__whatrustAutoTranslateTest.refresh();
+assert.equal(attempted.length - beforeNewGeneration, 101, "re-enabling the feature invalidates the previous generation's cache");
+
+let finishLocked;
+let lockCalls = 0;
+const lockMessage = { ...retry, id: { _serialized: "false_123@g.us_LOCKED0000000001", fromMe: false } };
+root.__TAURI__.core.invoke = command => {
+  if (command !== "auto_translate_message") return Promise.resolve(null);
+  lockCalls++;
+  return lockCalls === 1 ? new Promise(resolve => { finishLocked = resolve; }) : Promise.resolve({ done: true, translation: null });
+};
+const notificationsBeforeLock = changes.length;
+const pendingDuringLock = root.__whatrustAutoTranslateTest.processMessage(lockMessage, chat);
+root.__whatrustLocked = true;
+root.__wrAutoTranslateLockChanged();
+await root.__whatrustAutoTranslateTest.processMessage(lockMessage, chat);
+root.__whatrustLocked = false;
+finishLocked({ done: true, translation: "stale" });
+await pendingDuringLock;
+assert.equal(changes.length, notificationsBeforeLock, "a response from before locking cannot repaint after unlock");
+await root.__whatrustAutoTranslateTest.processMessage(lockMessage, chat);
+assert.equal(lockCalls, 2, "locking clears the cache and invalidates in-flight results");
+
+let bulkCalls = 0;
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_message") bulkCalls++;
+  return Promise.resolve({ done: true, translation: null });
+};
+const bulk = Array.from({ length: 600 }, (_, i) => ({
+  id: { _serialized: "false_123@g.us_BULK" + String(i).padStart(16, "0"), fromMe: false },
+  t: 2, type: "chat", body: "hello"
+}));
+for (const message of bulk) await root.__whatrustAutoTranslateTest.processMessage(message, chat);
+const firstBulkCalls = bulkCalls;
+for (const message of bulk) await root.__whatrustAutoTranslateTest.processMessage(message, chat);
+assert.ok(bulkCalls - firstBulkCalls < 100, "a full cache keeps recent results instead of thrashing during history scans");
+
+let finishOldGeneration, generationCalls = 0;
+const generationMessage = { ...retry, id: { _serialized: "false_123@g.us_GENERATION000001", fromMe: false } };
+root.WPP.chat.getMessages = () => Promise.resolve([]);
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_chats") return Promise.resolve({ [chat]: { ...state, cursor: null } });
+  if (command === "auto_translate_message") {
+    generationCalls++;
+    return generationCalls === 1 ? new Promise(resolve => { finishOldGeneration = resolve; }) : Promise.resolve({ done: true, translation: null });
+  }
+  return Promise.resolve(null);
+};
+const priorNotifications = changes.length;
+const oldGeneration = root.__whatrustAutoTranslateTest.processMessage(generationMessage, chat);
+state.generation++;
+await root.__whatrustAutoTranslateTest.refresh();
+finishOldGeneration({ done: true, translation: "stale" });
+await oldGeneration;
+assert.equal(changes.length, priorNotifications, "a response from an earlier opt-in cannot repaint the current generation");
+await root.__whatrustAutoTranslateTest.processMessage(generationMessage, chat);
+assert.equal(generationCalls, 2, "a stale response does not suppress work for the new generation");
 console.log("automatic translation controls and listener passed");

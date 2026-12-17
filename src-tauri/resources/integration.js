@@ -132,7 +132,7 @@
   function mount(){
     // Issue #95: with page overlays off we never touch WhatsApp's header; only
     // the message adapter below keeps running (native notifications need it).
-    if(window.__WHATRUST_NO_OVERLAY){if(host&&host.isConnected)host.remove();report(false,messageRows().length>0);scanMessages();if(observer)observer.takeRecords();return;}
+    if(window.__WHATRUST_NO_OVERLAY){if(host&&host.isConnected)host.remove();var rows=messageRows();report(false,rows.length>0);scanMessages(rows);if(observer)observer.takeRecords();return;}
     var target=anchor();if(!host)create();
     var resizeNode=document.getElementById("side")||document.documentElement;
     if(resizeObserver&&resizeTarget!==resizeNode){resizeObserver.disconnect();resizeObserver.observe(resizeNode);resizeTarget=resizeNode;}
@@ -145,8 +145,9 @@
       // the top bar flicker; only give up after several consecutive misses.
       if(!fits(target)){if(host.isConnected&&++misses<4)schedule();else{host.remove();target=null;misses=0;}}else misses=0;
     }else if(host.isConnected){if(++misses<4)schedule();else{host.remove();misses=0;}}
-    report(!!target,messageRows().length>0);
-    scanMessages();
+    var rows=messageRows();
+    report(!!target,rows.length>0);
+    scanMessages(rows);
     if(menu.open)positionMenu();
     // Consume our own insertion/removal records after processing this layout.
     // Otherwise an unsuitable header causes append/remove retries every 200ms.
@@ -177,8 +178,8 @@
     var key=Array.from(new Uint8Array(bytes)).map(function(b){return b.toString(16).padStart(2,"0");}).join("");
     await call("report_message_signal",{signal:{id:key,active:true,muted:muted}});
   }
-  function scanMessages(){
-    var rows=messageRows();if(!rows.length){cursor=null;chat=null;return;}
+  function scanMessages(rows){
+    if(!rows.length){cursor=null;chat=null;return;}
     var end=rows[rows.length-1].getAttribute("data-id"), current=end.split("_")[1];
     if(current!==chat){chat=current;cursor=end;baseline=Date.now();muteKnown=null;lastMenuText="";rows.forEach(function(r){sent.add(r.getAttribute("data-id"));});return;}
     var muted=muteState();

@@ -1573,7 +1573,7 @@
     var text = info.count > 99 ? "99+" : info.count ? String(info.count) : "";
     badges.forEach(function (badge) {
       if (!badge) return;
-      badge.textContent = text;
+      if (badge.textContent !== text) badge.textContent = text;
       badge.style.display = text ? "inline-block" : "none";
       badge.style.background = info.overdue ? "#d34545" : (calm || "#1daa61");
       badge.style.color = info.overdue ? "#fff" : "#042";
@@ -1600,8 +1600,8 @@
     var text = paintCount([tabBadge, fallbackBadge], info, dark);
     var replies = replyBadge(items);
     var replyText = paintCount([replyBadgeEl, replyFallbackBadge], replies, dark, "#53bdeb");
-    if (fallbackLabel) fallbackLabel.textContent = L("Tarefas", "To-Do");
-    if (replyFallbackLabel) replyFallbackLabel.textContent = L("Respostas", "Replies");
+    if (fallbackLabel && fallbackLabel.textContent !== L("Tarefas", "To-Do")) fallbackLabel.textContent = L("Tarefas", "To-Do");
+    if (replyFallbackLabel && replyFallbackLabel.textContent !== L("Respostas", "Replies")) replyFallbackLabel.textContent = L("Respostas", "Replies");
     paintRailButton(tabButton, L("Lista de tarefas", "To-Do") + (text ? " (" + text + ")" : ""), open && page === "todo");
     paintRailButton(replyButton, L("Respostas", "Replies") + (replyText ? " (" + replyText + ")" : ""), open && page === "replies", "#53bdeb");
     var attention = root.__wrAttention;
@@ -1610,7 +1610,7 @@
       var label = attentionLabel() + (count ? " (" + count + ")" : "");
       paintRailButton(attentionButton, label, open && page === "attention", "#f0bd68");
       paintRailButton(attentionFallback, label, open && page === "attention", "#30230b");
-      if (attentionFallback) attentionFallback.firstChild.textContent = attentionLabel();
+      if (attentionFallback && attentionFallback.firstChild.textContent !== attentionLabel()) attentionFallback.firstChild.textContent = attentionLabel();
     }
     paintScheduleTab();
   }
@@ -5116,12 +5116,21 @@
 
   function arm() {
     if (!document.documentElement) return;
-    new MutationObserver(schedule).observe(document.documentElement, { childList: true, characterData: true, subtree: true });
+    new MutationObserver(function (records) {
+      // Group/contact info has its own scrolling and virtualized contents;
+      // updates there cannot move the rail or change conversation markers.
+      var info = '[data-testid="chat-info-drawer"],[aria-label="Group info" i],[aria-label="Contact info" i],[aria-label="Dados do grupo" i],[aria-label="Dados do contato" i],[aria-label="Informações do grupo" i],[aria-label="Informações do contato" i]';
+      if (records.some(function (record) {
+        var target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
+        return !target || !target.closest || !target.closest(info);
+      })) schedule();
+    }).observe(document.documentElement, { childList: true, characterData: true, subtree: true });
     document.addEventListener("scroll", function (event) {
       if (activeTranslationPopover && !activeTranslationPopover.contains(event.target)) closeTranslationPopover();
       var menu = pending && locateMenu();
       if (pending && companion && !companion.contains(event.target) && !(menu && menu.contains(event.target))) stopMenuWatch();
-      schedule();
+      var main = document.getElementById("main"), target = event.target;
+      if (main && target && (target === main || (main.contains(target) && target.querySelector && target.querySelector('[data-id],[data-testid="msg-container"]')))) schedule();
     }, true);
     root.addEventListener("resize", function () { closeTranslationPopover(); schedule(); });
     schedule();

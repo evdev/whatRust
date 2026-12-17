@@ -1958,7 +1958,13 @@
     watchChat();
     setInterval(watchChat, 700);
     if (typeof MutationObserver === "function") {
-      new MutationObserver(schedulePaint).observe(document.documentElement, { childList: true, subtree: true });
+      new MutationObserver(function (records) {
+        var main = document.getElementById("main");
+        if (!main || records.some(function (record) {
+          var target = record.target;
+          return target === main || main.contains(target) || (target.contains && target.contains(main));
+        })) schedulePaint();
+      }).observe(document.documentElement, { childList: true, subtree: true });
     }
     document.addEventListener("scroll", function (event) {
       var main = document.getElementById("main"), target = event.target;

@@ -198,7 +198,7 @@ function makeHarness(options = {}) {
     },
     querySelector(sel) {
       if (sel === "title") return options.titleEl || null;
-      if (sel === "#pane-side") return options.paneEl || null;
+      if (sel === "#side #pane-side") return options.paneEl || null;
       if (options.lazyInputs) {
         if (sel === '[data-icon="plus"]') return plusButton;
         const first = this.querySelectorAll(sel)[0];
@@ -221,6 +221,7 @@ function makeHarness(options = {}) {
     Audio: FakeAudio,
     HTMLMediaElement: FakeMediaElement,
     addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    removeEventListener(type, fn) { listeners[type] = (listeners[type] || []).filter(listener => listener !== fn); },
     __TAURI__: {
       core: {
         invoke(cmd, args) {
@@ -923,6 +924,17 @@ async function testZoomWheelCoalesces() {
   await sleep(200);
   wheel({ deltaY: 5, ctrlKey: true });
   assert(zooms(h).length === 2, "tiny deltas below the threshold do not step");
+  const mac = makeHarness({ navigator: { platform: "MacIntel" } });
+  assert(!mac.listeners.wheel?.length, "ordinary Mac scrolling has no zoom listener on window");
+  press(mac, { key: "Meta", metaKey: true });
+  const modified = keyEvent({ deltaY: -100, metaKey: true });
+  for (const fn of mac.listeners.wheel || []) fn(modified);
+  assert(modified.defaultPrevented && zooms(mac).join() === "in", "Cmd+wheel still cancels scrolling and zooms");
+  for (const fn of mac.listeners.keyup || []) fn(keyEvent({ key: "Meta" }));
+  assert(!mac.listeners.wheel?.length, "releasing Cmd removes the blocking wheel listener");
+  press(mac, { key: "Meta", metaKey: true });
+  for (const fn of mac.listeners.blur || []) fn({});
+  assert(!mac.listeners.wheel?.length, "losing focus also removes the blocking wheel listener");
 }
 
 async function testNativeBranchSendsNotificationIcon() {

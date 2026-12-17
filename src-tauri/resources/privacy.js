@@ -95,7 +95,7 @@
   }
   function onActivity() { if (cfg.on && cfg.idle.on) armIdle(); }
   ["mousemove", "mousedown", "keydown", "wheel", "touchstart"].forEach(function (ev) {
-    window.addEventListener(ev, onActivity, true);
+    window.addEventListener(ev, onActivity, { capture: true, passive: true });
   });
   document.addEventListener("visibilitychange", function () {
     if (document.hidden && cfg.on && cfg.idle.on) document.documentElement.setAttribute("data-wr-idle", "on");
