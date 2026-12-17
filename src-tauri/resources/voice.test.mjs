@@ -41,6 +41,9 @@ class El {
     (this.listeners[type] ||= []).push(fn);
   }
   get firstChild() { return this.children[0] || null; }
+  contains(node) {
+    return node === this || this.children.some((child) => child.contains(node));
+  }
   querySelectorAll(selector) {
     const out = [];
     const walk = (node) => {
@@ -144,6 +147,29 @@ const secondsLo = (seconds[secondsAt + 4] * 16777216) + (seconds[secondsAt + 5] 
 assert(secondsHi * 4294967296 + secondsLo === 5000, "a WhatsApp second timestamp is stored as milliseconds");
 
 const view = { id, status: "ready", text: "olá", translation: "hello" };
+const outer = new El("div");
+const inner = new El("div");
+outer.appendChild(inner);
+api.renderBox(outer, view, { translate: false });
+api.renderBox(inner, view, { translate: false });
+assert(outer.querySelectorAll("[data-wr-voice]").length === 2, "the old nested-row rendering can duplicate a transcript");
+api.renderRows([outer, inner], view, { translate: false });
+assert(outer.querySelectorAll("[data-wr-voice]").length === 1 && inner.querySelector("[data-wr-voice]"), "nested matching rows keep only the inner transcript");
+api.renderRows([outer, inner], view, { translate: false });
+assert(outer.querySelectorAll("[data-wr-voice]").length === 1, "repeated scans do not duplicate nested transcripts");
+const separate = new El("div");
+api.renderRows([outer, inner, separate], view, { translate: false });
+assert(separate.querySelector("[data-wr-voice]"), "separate message instances each retain a transcript");
+const sibling = new El("div");
+outer.appendChild(sibling);
+api.renderRows([outer, inner, sibling], view, { translate: false });
+api.renderRows([outer, inner, sibling], view, { translate: false });
+assert(inner.querySelector("[data-wr-voice]") && sibling.querySelector("[data-wr-voice]") && outer.querySelectorAll("[data-wr-voice]").length === 2, "nested sibling instances retain their transcripts across scans");
+const duplicate = new El("div");
+duplicate.setAttribute("data-wr-voice", id);
+inner.appendChild(duplicate);
+api.renderRows([outer, inner, sibling], view, { translate: false });
+assert(inner.querySelectorAll("[data-wr-voice]").length === 1 && sibling.querySelector("[data-wr-voice]"), "duplicate panels in one row are removed without affecting its sibling");
 api.renderBox(row, view, { translate: true });
 api.renderBox(row, view, { translate: true });
 assert(row.querySelectorAll("[data-wr-voice]").length === 1, "rendering twice keeps a single box");

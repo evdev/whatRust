@@ -612,7 +612,7 @@
     var existing = row.querySelectorAll("[data-wr-voice]");
     var box = null;
     for (var i = 0; i < existing.length; i++) {
-      if (existing[i].getAttribute("data-wr-voice") === view.id) box = existing[i];
+      if (existing[i].getAttribute("data-wr-voice") === view.id && !box) box = existing[i];
       else if (existing[i].parentNode) existing[i].parentNode.removeChild(existing[i]);
     }
     if (!box) {
@@ -753,6 +753,33 @@
     }
   }
 
+  // WhatsApp can put the same data-id on nested wrappers. Paint only the
+  // innermost wrapper and remove panels left on its outer wrappers by an
+  // earlier scan, while keeping separate instances of the message intact.
+  function renderRows(rows, view, prefs) {
+    var leaves = [];
+    for (var i = 0; i < rows.length; i++) {
+      var hasNested = false;
+      for (var j = 0; j < rows.length; j++) {
+        if (i !== j && rows[i].contains(rows[j])) { hasNested = true; break; }
+      }
+      if (!hasNested) leaves.push(rows[i]);
+    }
+    for (var a = 0; a < rows.length; a++) {
+      if (leaves.indexOf(rows[a]) !== -1) continue;
+      var boxes = rows[a].querySelectorAll("[data-wr-voice]");
+      for (var b = 0; b < boxes.length; b++) {
+        if (boxes[b].getAttribute("data-wr-voice") !== view.id) continue;
+        var insideLeaf = false;
+        for (var l = 0; l < leaves.length; l++) {
+          if (leaves[l].contains(boxes[b])) { insideLeaf = true; break; }
+        }
+        if (!insideLeaf && boxes[b].parentNode) boxes[b].parentNode.removeChild(boxes[b]);
+      }
+    }
+    for (var n = 0; n < leaves.length; n++) renderBox(leaves[n], view, prefs);
+  }
+
   if (root.__WHATRUST_TEST) {
     root.__whatrustVoiceApi = {
       isMessageId: isMessageId,
@@ -773,6 +800,7 @@
       enqueueMissing: enqueueMissing,
       releasedView: releasedView,
       renderBox: renderBox,
+      renderRows: renderRows,
       panelStyle: panelStyle,
       parseColor: parseColor,
       pcmWav: pcmWav,
@@ -851,7 +879,7 @@
     var view = known[id];
     if (!view || view.skip || view.status === "hidden") return;
     var rows = findRows(id);
-    for (var i = 0; i < rows.length; i++) renderBox(rows[i], view, prefs);
+    renderRows(rows, view, prefs);
     if (!skipTranslationRefresh && rows.length && view.status === "ready" && prefs.translate
         && prefs.translation_key && view.translation_key !== prefs.translation_key) {
       refreshTranslation(id, view);
