@@ -62,12 +62,12 @@ Write-Host "CPU architecture: $arch"
 # Update these together with the checked-in installers and SHA256SUMS.
 $installers = @{
   arm64 = @{
-    name = 'whatRust_0.7.9_arm64-setup.exe'
-    sha256 = 'eb28fe305135a495b986a526246bff9066decfa67349e74e1b0e4a1a320123f4'
+    name = 'whatRust_0.7.10_arm64-setup.exe'
+    sha256 = '8406ab84dcf70a3dde00203be336a5a79ddf20fd3a720e28ea97807ee87515c3'
   }
   x64 = @{
-    name = 'whatRust_0.7.9_x64-setup.exe'
-    sha256 = '390cb8831cfdbc75b15aae417e4d96c79d31b857f1deed06b8caab2d76890a90'
+    name = 'whatRust_0.7.10_x64-setup.exe'
+    sha256 = '7f0e424f9d403350ba88a57d7a360b337d116d3bb92a76e6ffd3c02753d61445'
   }
 }
 $name = $installers[$arch].name
