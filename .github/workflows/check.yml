@@ -111,7 +111,7 @@ jobs:
 
       - name: quick reply tests
         if: matrix.js
-        run: node src-tauri/resources/quick-reply.test.mjs
+        run: node --test src-tauri/resources/quick-reply.test.mjs src-tauri/resources/quick-reply.browser.test.mjs
 
       - name: todo.js tests — message capture, rail, filters
         if: matrix.js
@@ -177,6 +177,10 @@ jobs:
       - name: installer publish includes the macOS update archive
         if: matrix.js
         run: node --test scripts/update-built-installers.test.mjs scripts/sync-github-release.test.mjs
+
+      - name: Transcription setup interface and installer checks
+        if: matrix.js
+        run: node --test settings-ui/transcription-setup.test.mjs scripts/transcription-installer.test.mjs
 
       - name: notification tests
         if: matrix.js

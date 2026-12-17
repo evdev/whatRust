@@ -74,7 +74,11 @@ export function publishBuiltInstallers(rootDir, sourceDir, { windowsOnly = false
   writeFileSync(readme, docs);
   const installerReadme = join(installers, 'README.md');
   let installerDocs = readFileSync(installerReadme, 'utf8');
-  if (!windowsOnly) installerDocs = installerDocs.replace(/whatRust_\d+\.\d+\.\d+_aarch64\.dmg/g, `whatRust_${version}_aarch64.dmg`);
+  if (!windowsOnly) {
+    installerDocs = installerDocs.replace(/(https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/releases\/download\/)v\d+\.\d+\.\d+\/whatRust_\d+\.\d+\.\d+_aarch64\.dmg/g,
+      (_, prefix) => `${prefix}v${version}/whatRust_${version}_aarch64.dmg`);
+    installerDocs = installerDocs.replace(/whatRust_\d+\.\d+\.\d+_aarch64\.dmg/g, `whatRust_${version}_aarch64.dmg`);
+  }
   installerDocs = installerDocs.replace(/(install version )\d+\.\d+\.\d+( of this fork)/, `$1${version}$2`);
   writeFileSync(installerReadme, installerDocs);
 }

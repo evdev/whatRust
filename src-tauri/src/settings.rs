@@ -82,7 +82,7 @@ pub struct Settings {
     pub video_transcribe: bool,
     /// FluidVoice local API port. `47733` is FluidVoice's own default.
     pub fluidvoice_port: u16,
-    /// Translate each transcript into `translate_target_lang`.
+    /// Retained for compatibility with older settings; automatic transcript translation is retired.
     pub translate_enabled: bool,
     /// Show available translations in place of the original message text.
     pub translate_replace_original: bool,

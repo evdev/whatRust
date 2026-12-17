@@ -21,7 +21,7 @@ fn state() -> &'static Mutex<Option<Server>> {
     SERVER.get_or_init(|| Mutex::new(None))
 }
 
-fn executable() -> Option<PathBuf> {
+fn standard_candidates() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         candidates.push(PathBuf::from(local).join("GenieX CLI").join("geniex.exe"));
@@ -33,6 +33,15 @@ fn executable() -> Option<PathBuf> {
                 .join("geniex.exe"),
         );
     }
+    candidates
+}
+
+pub(crate) fn standard_executable_present() -> bool {
+    standard_candidates().iter().any(|path| path.is_file())
+}
+
+pub(crate) fn executable() -> Option<PathBuf> {
+    let mut candidates = standard_candidates();
     if let Some(path) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&path).map(|dir| dir.join("geniex.exe")));
     }

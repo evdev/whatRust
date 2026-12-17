@@ -866,6 +866,84 @@ pub fn open_fluidvoice_windows(window: Webview, app: AppHandle) -> Result<(), St
 }
 
 #[tauri::command]
+pub async fn claim_transcription_offer(window: Webview, app: AppHandle) -> Result<bool, String> {
+    settings_window(&window, &app)?;
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            Ok(crate::transcription_setup::should_offer(&app))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(false)
+    }
+}
+
+#[tauri::command]
+pub fn complete_transcription_offer(window: Webview, app: AppHandle) -> Result<(), String> {
+    settings_window(&window, &app)?;
+    #[cfg(windows)]
+    {
+        crate::transcription_setup::complete_offer(&app)
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(())
+    }
+}
+
+#[tauri::command]
+pub async fn setup_transcription(
+    window: Webview,
+    app: AppHandle,
+    model: String,
+    replace: bool,
+) -> Result<(), String> {
+    settings_window(&window, &app)?;
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            use tauri::Emitter;
+            static SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = SETUP
+                .try_lock()
+                .map_err(|_| "Transcription setup is already running".to_string())?;
+            #[cfg(target_arch = "aarch64")]
+            {
+                let _ = (model, replace);
+                if crate::cohere_asr::configured(&app) {
+                    return Err("Existing transcription is already configured".to_string());
+                }
+                crate::transcription_setup::install_geniex(|message| {
+                    let _ = window.emit("transcription-setup-progress", message);
+                })
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                crate::transcription_setup::install_cohere(&app, &model, replace, |message| {
+                    let _ = window.emit("transcription-setup-progress", message);
+                })
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                let _ = (app, model, replace);
+                Err("This Windows architecture is not supported".to_string())
+            }
+        })
+        .await
+        .map_err(|e| format!("Transcription setup stopped: {e}"))?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (model, replace);
+        Err("Transcription setup is only available on Windows".into())
+    }
+}
+
+#[tauri::command]
 pub async fn geniex_download(window: Webview, app: AppHandle) -> Result<(), String> {
     settings_window(&window, &app)?;
     #[cfg(all(windows, target_arch = "aarch64"))]
@@ -1319,15 +1397,17 @@ async fn transcribe_locked(
 async fn ready_note(
     app: &AppHandle,
     settings: &Settings,
-    dir: &Path,
+    _dir: &Path,
     account: &str,
     id: String,
     note: transcript_store::Note,
 ) -> Result<VoiceView, String> {
     crate::attention::transcript_ready(app, account, &note.id, &note.chat);
-    let (translation, notice) = match ensure_translation(app, settings, dir, account, &note).await {
-        Ok(translation) => (translation, None),
-        Err(code) => (None, Some(code.to_string())),
+    let key = translation_key(settings);
+    let translation = if note.translation_key.as_deref() == Some(key.as_str()) {
+        note.translation.clone()
+    } else {
+        None
     };
     Ok(VoiceView {
         id,
@@ -1335,76 +1415,9 @@ async fn ready_note(
         text: note.text,
         summary: note.summary,
         translation,
-        translation_key: settings
-            .translate_enabled
-            .then(|| translation_key(settings)),
-        notice,
+        translation_key: Some(key),
+        notice: None,
     })
-}
-
-/// `Ok(None)` when translation is off, otherwise return the translation or error code.
-async fn ensure_translation(
-    app: &AppHandle,
-    settings: &Settings,
-    dir: &Path,
-    account: &str,
-    note: &transcript_store::Note,
-) -> Result<Option<String>, &'static str> {
-    if !settings.translate_enabled {
-        return Ok(None);
-    }
-    let key = translation_key(settings);
-    if note.translation_key.as_deref() == Some(key.as_str()) {
-        return Ok(note.translation.clone());
-    }
-    let text = llm::clip(&note.text).to_string();
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    let owned = transcript_store::claim_translation(dir, account, &note.token, &key, now_ms())
-        .map_err(|_| "llm")?;
-    if !owned {
-        return wait_translation(dir, account, &note.token, &key).await;
-    }
-    let (system, user) = llm::translate_prompt(&settings.translate_target_lang, &text);
-    let result = match TextBackend::load(app, settings) {
-        Ok(backend) => {
-            backend
-                .complete(settings.translation_model(), &system, &user, 2048, None)
-                .await
-        }
-        Err(code) => Err(code),
-    };
-    let translated = match result {
-        Ok(text) => text,
-        Err(code) => {
-            let _ = transcript_store::clear_translation_claim(dir, account, &note.token, &key);
-            return Err(code);
-        }
-    };
-    if transcript_store::save_translation(dir, account, &note.token, &key, &translated).is_err() {
-        let _ = transcript_store::clear_translation_claim(dir, account, &note.token, &key);
-        return Err("llm");
-    }
-    Ok(Some(translated))
-}
-
-async fn wait_translation(
-    dir: &Path,
-    account: &str,
-    token: &str,
-    key: &str,
-) -> Result<Option<String>, &'static str> {
-    for _ in 0..60 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let Ok(Some(note)) = transcript_store::load(dir, account, token) else {
-            continue;
-        };
-        if note.translation_key.as_deref() == Some(key) {
-            return Ok(note.translation);
-        }
-    }
-    Ok(None)
 }
 
 async fn run_summary(app: &AppHandle, settings: &Settings, text: &str) -> Result<String, String> {

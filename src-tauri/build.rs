@@ -105,6 +105,9 @@ fn main() {
             "paste_clipboard",
             // settings window
             "get_settings",
+            "setup_transcription",
+            "claim_transcription_offer",
+            "complete_transcription_offer",
             "set_settings",
             "restart_app",
             "export_backup",

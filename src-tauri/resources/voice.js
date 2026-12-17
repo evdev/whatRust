@@ -322,8 +322,12 @@
       var value = node.getAttribute && node.getAttribute("data-id");
       if (!value) continue;
       if (isMessageId(value)) {
-        return value === id || (id.indexOf("true_") === 0 &&
-          (id === value + "_out" || value === id + "_out"));
+        var rowParts = /^(true|false)_([^_]+)_(.+)$/.exec(value);
+        var rowToken = rowParts[3];
+        var rowParticipant = rowToken.lastIndexOf("_");
+        if (rowParticipant > 0 && /^[^_@]+@[^_]+$/.test(rowToken.slice(rowParticipant + 1))) rowToken = rowToken.slice(0, rowParticipant);
+        if (!compound || rowParts[1] !== compound[1] || rowParts[2] !== compound[2]) return false;
+        return rowToken === token || (compound[1] === "true" && (rowToken === token + "_out" || token === rowToken + "_out"));
       }
       return token === value || (id.indexOf("true_") === 0 && token === value + "_out");
     }
@@ -621,7 +625,7 @@
     box.style.cssText = view.status === "offer" ? "margin-top:6px;" : panelStyle(view.id, bubblePaint(row));
     var savedTranslation = prefs && (!prefs.translation_key || view.translation_key === prefs.translation_key)
       ? view.translation : "";
-    var translation = prefs && prefs.translate ? savedTranslation : "";
+    var translation = savedTranslation;
     if (savedTranslation && view._wrTranslationSource === undefined) view._wrTranslationSource = view.text;
     var matchingTranscriptTranslation = view._wrTranslationSource === view.text ? savedTranslation : "";
     var replacement = view.status === "ready" && view.media !== "video" && typeof root.__whatrustVoiceReplacement === "function"
@@ -1412,7 +1416,10 @@
       root.document.addEventListener("pointerdown", noteMenuGesture, true);
       root.document.addEventListener("contextmenu", noteMenuGesture, true);
     }
-    root.document.addEventListener("scroll", schedule, true);
+    root.document.addEventListener("scroll", function (event) {
+      var main = root.document.getElementById("main"), target = event.target;
+      if (main && target && (target === main || (main.contains(target) && target.querySelector && target.querySelector('[data-id],[data-testid="msg-container"]')))) schedule();
+    }, true);
     armed = true;
     schedule();
     crumb("voice: watching");

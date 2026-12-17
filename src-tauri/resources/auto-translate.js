@@ -10,6 +10,19 @@
   var watching = false;
   var promptChat = "";
   var promptHost = null;
+  var mountedInfo = null;
+
+  function beforeAnchor(control, anchor) {
+    if (!anchor || control.parentElement !== anchor.parentElement) return false;
+    for (var next = control.nextElementSibling; next; next = next.nextElementSibling) if (next === anchor) return true;
+    return false;
+  }
+
+  function infoIsSettled() {
+    var item = mountedInfo;
+    if (!item || item.chat !== activeChat() || !item.control.isConnected || !item.panel.isConnected || item.awaitingMembers) return false;
+    return !item.anchor || (item.anchor.isConnected && beforeAnchor(item.control, item.anchor));
+  }
 
   function L(pt, en) { return root.__WR_LANG === "en" ? en : pt; }
   function invoke(command, args) {
@@ -182,6 +195,33 @@
       promptHost = host;
     }).catch(function () { promptChat = ""; });
   };
+  function infoInsertionPoint(panel, isGroup) {
+    var headings = panel.querySelectorAll ? panel.querySelectorAll("h1,h2,[role=heading]") : [];
+    var members = null;
+    var about = null;
+    for (var i = 0; i < headings.length; i++) {
+      if (/^\s*[\d,.]+\s+(?:members|membros|participantes)\s*$/i.test(headings[i].textContent || "")) { members = headings[i]; break; }
+      if (/^\s*(?:about|sobre|recado)\s*$/i.test(headings[i].textContent || "")) about = headings[i];
+    }
+    var items = panel.querySelectorAll("button,[role=button]");
+    var description = null;
+    var media = null;
+    for (var j = 0; j < items.length; j++) {
+      var node = items[j];
+      var label = [node.textContent, node.getAttribute("aria-label"), node.getAttribute("data-testid")].join(" ");
+      if (/group.description|descri(?:ção|cao).*grupo|descri(?:pción|pcion).*grupo/i.test(label)) description = node;
+      if (/media,? links and docs|m[ií]dia,? links e docs|m[ií]dia,? links e documentos/i.test(label)) media = node;
+    }
+    var anchor = isGroup ? members : media;
+    var preceding = isGroup ? description : about;
+    if (!anchor) return null;
+    if (preceding) {
+      while (anchor.parentElement && anchor.parentElement !== panel && !anchor.parentElement.contains(preceding)) anchor = anchor.parentElement;
+    } else {
+      while (anchor.parentElement && anchor.parentElement !== panel && anchor.parentElement.children.length === 1) anchor = anchor.parentElement;
+    }
+    return anchor.parentElement ? { parent: anchor.parentElement, before: anchor } : null;
+  }
   function mountInfo() {
     if (!doc.querySelectorAll || root.__whatrustLocked) return;
     var chat = activeChat();
@@ -197,36 +237,62 @@
       if (!/^(group info|contact info|dados do grupo|dados do contato|informações do grupo|informações do contato)$/i.test(String(heading.textContent || "").trim())) continue;
       var container = heading.closest('[role="dialog"],[data-testid*="drawer"],[aria-label="Group info"],[aria-label="Contact info"]') || heading.parentElement && heading.parentElement.parentElement;
       if (!container || !container.querySelector) continue;
+      var isGroup = /group|grupo/i.test(heading.textContent || "");
       var existing = container.querySelector("[data-wr-auto-translate]");
       if (existing && existing.getAttribute("data-wr-auto-translate") !== chat) existing.remove();
-      else if (existing) continue;
-      (function (parent, chatId) {
+      else if (existing) {
+        var desired = infoInsertionPoint(container, isGroup);
+        if (desired && !beforeAnchor(existing, desired.before)) desired.parent.insertBefore(existing, desired.before);
+        mountedInfo = { chat: chat, panel: container, control: existing, anchor: desired && desired.before,
+          awaitingMembers: !desired };
+        continue;
+      }
+      (function (parent, chatId, isGroup) {
         invoke("auto_translate_state", { chatId: chatId }).then(function (state) {
           if (!parent.isConnected || activeChat() !== chatId || parent.querySelector("[data-wr-auto-translate]")) return;
-          var label = doc.createElement("label");
+          var label = doc.createElement("div");
           label.setAttribute("data-wr-auto-translate", chatId);
-          label.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;padding:14px 18px;font:14px system-ui;color:var(--primary,#111)";
+          label.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:16px;margin:8px 0;padding:18px 24px;background:var(--panel-background,transparent);color:var(--primary,inherit);font:15px/1.4 system-ui";
           var text = doc.createElement("span");
           text.textContent = L("Traduzir sempre", "Always translate");
-          var toggle = doc.createElement("input");
-          toggle.type = "checkbox";
-          toggle.checked = !!state.enabled;
-          toggle.addEventListener("change", function () {
-            var previous = !toggle.checked;
+          text.style.cssText = "font-weight:600";
+          var description = doc.createElement("div");
+          description.textContent = L("Traduzir mensagens recebidas nesta conversa", "Translate incoming messages in this chat");
+          description.style.cssText = "font-size:13px;font-weight:400;color:var(--secondary,inherit);margin-top:2px";
+          text.appendChild(description);
+          var toggle = doc.createElement("button");
+          toggle.type = "button";
+          toggle.setAttribute("role", "switch");
+          toggle.setAttribute("aria-label", L("Traduzir sempre", "Always translate"));
+          var knob = doc.createElement("span");
+          knob.style.cssText = "display:block;width:18px;height:18px;border-radius:50%;background:white;box-shadow:0 1px 3px #0004;transition:transform .15s";
+          toggle.appendChild(knob);
+          function paint(enabled) {
+            toggle.setAttribute("aria-checked", enabled ? "true" : "false");
+            toggle.style.cssText = "display:flex;align-items:center;flex:none;width:44px;height:26px;padding:4px;border:0;border-radius:999px;cursor:pointer;background:" + (enabled ? "#00a884" : "#8696a0");
+            knob.style.transform = enabled ? "translateX(18px)" : "translateX(0)";
+          }
+          paint(!!state.enabled);
+          toggle.addEventListener("click", function () {
+            var previous = toggle.getAttribute("aria-checked") === "true";
+            paint(!previous);
             toggle.disabled = true;
-            setEnabled(chatId, toggle.checked).catch(function () { toggle.checked = previous; }).finally(function () { toggle.disabled = false; });
+            setEnabled(chatId, !previous).catch(function () { paint(previous); }).finally(function () { toggle.disabled = false; });
           });
           label.appendChild(text);
           label.appendChild(toggle);
-          parent.appendChild(label);
+          var point = infoInsertionPoint(parent, isGroup);
+          if (point) point.parent.insertBefore(label, point.before);
+          else parent.appendChild(label);
+          mountedInfo = { chat: chatId, panel: parent, control: label, anchor: point && point.before, awaitingMembers: !point };
         }).catch(function () {});
-      })(container, chat);
+      })(container, chat, isGroup);
     }
   }
   if (typeof MutationObserver === "function" && doc.documentElement) {
     var timer = 0;
     new MutationObserver(function () {
-      if (timer) return;
+      if (timer || infoIsSettled()) return;
       timer = root.setTimeout(function () { timer = 0; mountInfo(); }, 300);
     }).observe(doc.documentElement, { childList: true, subtree: true });
   }

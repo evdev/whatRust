@@ -166,10 +166,25 @@
             <span class="row-text"><span class="row-title">Qwen3-ASR 0.6B Q8</span><span class="row-subtitle">Download the local model (about 1.1 GiB). It may use about 2 GiB of memory while running.</span></span>
             <button type="button" id="download_geniex_model" class="secondary">Download model</button>
           </div>
+          <div class="row" id="transcription_setup_row" hidden>
+            <span class="row-text"><span class="row-title">Set up transcription</span>
+              <span class="row-subtitle">Downloads and checks the local transcription tools. Existing setups are kept unless you choose repair.</span></span>
+            <button type="button" id="setup_transcription" class="secondary">Set up</button>
+          </div>
+          <label class="row" id="transcription_model_choice_row" hidden>
+            <span class="row-text"><span class="row-title">Transcription model</span>
+              <span class="row-subtitle">The larger model needs a supported GPU, at least 24 GB of installed RAM, and more storage. Otherwise setup uses Nano.</span></span>
+            <select id="transcription_model_choice" aria-label="Transcription model"><option value="nano">Nano (CPU)</option><option value="full">Larger model (GPU)</option></select>
+          </label>
+          <label class="row" id="transcription_repair_row" hidden>
+            <span class="row-text"><span class="row-title">Repair or replace transcription setup</span>
+              <span class="row-subtitle">The existing setup is preserved until the new setup succeeds.</span></span>
+            <input type="checkbox" id="transcription_repair" />
+          </label>
           <label class="row">
-            <span class="row-text"><span class="row-title">Translate transcripts</span>
-              <span class="row-subtitle">Sends only the transcript text to the chosen provider.</span></span>
-            <input type="checkbox" class="switch" id="translate_enabled" />
+            <span class="row-text"><span class="row-title">Replace original text with translations</span>
+              <span class="row-subtitle">Reopen a chat to apply this setting. Hover over a translation to see the original.</span></span>
+            <input type="checkbox" class="switch" id="translate_replace_original" />
           </label>
           <label class="row">
             <span class="row-text"><span class="row-title">Replace original text with translations</span>

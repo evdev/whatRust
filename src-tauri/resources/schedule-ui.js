@@ -25,6 +25,11 @@
   function visible(node) {
     return node && !node.closest("[hidden],[aria-hidden='true']") && node.getClientRects().length > 0;
   }
+  function infoDrawerOpen(doc) {
+    return Array.from(doc.querySelectorAll("h1,h2,[role=heading]")).some(function (heading) {
+      return /^(group info|contact info|dados do grupo|dados do contato|informações do grupo|informações do contato)$/i.test(String(heading.textContent || "").trim()) && visible(heading);
+    });
+  }
   function nativeAction(scope, selector) {
     if (!scope) return null;
     for (var match of scope.querySelectorAll(selector)) {
@@ -214,6 +219,7 @@
   if (root.__WHATRUST_TEST) {
     root.__whatrustScheduleUiApi = { chatId: chatId, scheduleChat: scheduleChat, draftText: draftText, latestReview: latestReview, reviewActions: reviewActions, messagePreview: messagePreview, validTime: validTime, splitLocal: splitLocal, joinLocal: joinLocal, originalFiles: originalFiles, clearSavedDraft: clearSavedDraft, stageFiles: stageFiles, attachmentMime: attachmentMime, captureObjectURLs: captureObjectURLs, verifyNativePreview: verifyNativePreview, otherAccountPending: otherAccountPending, errorText: errorText, composerContext: composerContext, actionSlot: actionSlot, placeBeside: placeBeside };
     root.__whatrustScheduleUiApi.reviewActionAvailable = reviewActionAvailable;
+    root.__whatrustScheduleUiApi.infoDrawerOpen = infoDrawerOpen;
     return;
   }
   var doc = root.document, snapshot = { schedules: [], review: [] }, panel, panelCleanup, shadow, controls, previewButton, nudge, listView, refreshIssued = 0, refreshApplied = 0, captured = null, refreshPending = false, dismissedReview = "";
@@ -796,6 +802,11 @@
   }
   function mount() {
     if (root.__whatrustLocked) { if (controls) controls.remove(); if (previewButton) previewButton.remove(); if (nudge) nudge.remove(); return; }
+    if (infoDrawerOpen(doc)) {
+      if (controls) controls.style.visibility = "hidden";
+      if (previewButton) previewButton.style.visibility = "hidden";
+      return;
+    }
     var context = composerContext(doc), chat = activeChat(), nativePreview = preview();
     if (context && !nativePreview) {
       if (!controls) {
@@ -817,6 +828,7 @@
     } else if (controls) controls.remove();
     if (chat && nativePreview) {
       if (!previewButton) previewButton = clockButton(L("Agendar arquivos", "Schedule files"), function () { var source = verifiedPreview(preview()); openEditor(null, source || { chat: activeChat(), text: "", files: [], captions: [], fromPreview: true, previewFallback: true }); });
+      previewButton.style.visibility = "";
       var send = nativeAction(nativePreview, SEND);
       if (send) {
         previewButton.style.position = "static";

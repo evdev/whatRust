@@ -187,6 +187,12 @@ assert.equal(placed.style.left, "244px");
 anchor.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, width: 0, height: 0 });
 api.placeBeside(placed, anchor);
 assert.equal(placed.style.visibility, "hidden");
+const infoHeading = { textContent: "Group info", closest: () => null, getClientRects: () => [1] };
+assert.equal(api.infoDrawerOpen({ querySelectorAll: () => [infoHeading] }), true, "an open info drawer hides the floating composer control");
+infoHeading.textContent = "Contact info";
+assert.equal(api.infoDrawerOpen({ querySelectorAll: () => [infoHeading] }), true, "contact info also hides the composer control");
+infoHeading.closest = () => ({});
+assert.equal(api.infoDrawerOpen({ querySelectorAll: () => [infoHeading] }), false, "a hidden drawer does not suppress the control");
 
 // Schedule page regression: readiness changes update existing controls, not rows.
 let focused;
