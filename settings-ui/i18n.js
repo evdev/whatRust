@@ -563,8 +563,6 @@
     "FluidVoice is a separate app, and the Windows version is still in beta. whatRust opens the official installer in the browser. Then turn on the local API in FluidVoice.": "O FluidVoice é um aplicativo separado, e a versão para Windows ainda é beta. O whatRust abre o instalador oficial no navegador. Depois, ative a API local no FluidVoice.",
     "Install FluidVoice?": "Instalar o FluidVoice?",
     "Open installer": "Abrir instalador",
-    "Translate transcripts": "Traduzir transcrições",
-    "Sends only the transcript text to the chosen provider.": "Envia só o texto da transcrição para o provedor escolhido.",
     "Translation language": "Idioma da tradução",
     "Uses your existing CLI sign-in. Enter the full program path if needed. This path is shared with Stand-in.": "Usa a sessão já iniciada na linha de comando. Informe o caminho completo do programa, se necessário. Esse caminho também é usado nas respostas automáticas.",
     "AI provider": "Provedor de IA",

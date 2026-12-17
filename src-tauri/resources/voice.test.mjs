@@ -174,7 +174,7 @@ assert(box.children.some(child => child.children.some(part => part.textContent =
 delete globalThis.__whatrustVoiceReplacement;
 delete globalThis.__whatrustTranslationPopover;
 api.renderBox(row, view, { translate: false });
-assert(!box.children.some((child) => child.textContent === "hello"), "translation hides when the setting is off");
+assert(box.children.some((child) => child.textContent === "hello"), "an existing transcript translation remains visible without automatic translation");
 assert(row.querySelectorAll("[data-wr-voice]").length === 1, "updating the box does not duplicate it");
 const earlyButtons = box.children.filter((child) => child.tagName === "button");
 assert(earlyButtons.length === 0, "a transcript no longer has a Summarize button");
@@ -445,6 +445,8 @@ assert(latestVoiceRow.querySelector("[data-wr-voice]") && !firstVoiceRow.querySe
 const timers = new Map();
 let timerId = 0, registrations = 0, preferenceRequests = 0, observations = 0;
 const recoveryListeners = {};
+const recoveryDomListeners = {};
+let recoveryMain = null;
 const recoveryCalls = [];
 const recovery = {
   location: { origin: "https://web.whatsapp.com" },
@@ -455,7 +457,7 @@ const recovery = {
     getMessageById: async () => null,
     downloadMedia: async () => new Blob(["audio"]),
   } },
-  document: { documentElement: {}, addEventListener() {}, getElementById() { return null; }, querySelectorAll() { return []; } },
+  document: { documentElement: {}, addEventListener(name, fn) { recoveryDomListeners[name] = fn; }, getElementById() { return recoveryMain; }, querySelectorAll() { return []; } },
   MutationObserver: class { observe() { if (++observations === 1) throw new Error("document still starting"); } },
   __TAURI__: { core: { invoke: async (cmd, args) => {
     recoveryCalls.push(cmd);
@@ -481,6 +483,13 @@ for (let n = 0; n < 8; n++) {
 assert(registrations === 2 && !!recoveryListeners["chat.new_message"], "listener registration recovers after a transient startup error");
 assert(preferenceRequests === 2, "a failed preferences request is retried");
 assert(observations === 2, "a failed page observer is retried");
+recoveryMain = { contains: node => node.insideChat };
+const timersBeforeSidebar = timers.size;
+recoveryDomListeners.scroll({ target: { insideChat: false, querySelector: () => null } });
+assert(timers.size === timersBeforeSidebar, "sidebar scrolling does not schedule a voice scan");
+recoveryDomListeners.scroll({ target: { insideChat: true, querySelector: () => ({}) } });
+assert(timers.size > timersBeforeSidebar, "scrolling the message list still schedules a voice scan");
+recoveryMain = null;
 recoveryListeners["chat.new_message"]({ id: "false_456@c.us_RECOVERED", type: "ptt" });
 for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
 assert(recoveryCalls.includes("transcribe_voice"), "a voice note is transcribed after startup recovers");

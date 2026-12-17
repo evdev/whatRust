@@ -13,18 +13,31 @@ class Element {
   }
   setAttribute(key, value) { this.attributes[key] = String(value); }
   getAttribute(key) { return this.attributes[key] || null; }
+  get nextElementSibling() { const siblings = this.parentElement?.children || []; return siblings[siblings.indexOf(this) + 1] || null; }
   appendChild(child) { child.parentElement = this; this.children.push(child); return child; }
+  insertBefore(child, before) { if (child.parentElement) child.parentElement.children = child.parentElement.children.filter(x => x !== child); child.parentElement = this; this.children.splice(this.children.indexOf(before), 0, child); return child; }
+  contains(node) { while (node) { if (node === this) return true; node = node.parentElement; } return false; }
   remove() { this.isConnected = false; if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(x => x !== this); }
   addEventListener(name, fn) { this.listeners[name] = fn; }
   querySelector(selector) {
-    if (selector === "[data-wr-auto-translate]") return this.children.find(x => x.getAttribute("data-wr-auto-translate")) || null;
+    if (selector === "[data-wr-auto-translate]") return this.querySelectorAll("*").find(x => x.getAttribute("data-wr-auto-translate")) || null;
     return null;
+  }
+  querySelectorAll(selector) {
+    const all = []; const visit = n => n.children.forEach(c => { all.push(c); visit(c); }); visit(this);
+    if (selector === "h1,h2,[role=heading]") return all.filter(n => n.tagName === "h2");
+    if (selector === "button,[role=button]") return all.filter(n => n.tagName === "button");
+    return all;
   }
   closest() { return this.parentElement; }
 }
 const info = new Element("section");
 const heading = info.appendChild(new Element("h2"));
 heading.textContent = "Group info";
+const description = info.appendChild(new Element("button"));
+description.textContent = "Add group description";
+const memberHeading = info.appendChild(new Element("h2"));
+memberHeading.textContent = "8 members";
 const body = new Element("body");
 const doc = {
   body,
@@ -103,17 +116,50 @@ timers.at(-1)();
 await flush();
 const control = info.querySelector("[data-wr-auto-translate]");
 assert.ok(control, "group info receives a switch");
-assert.equal(control.children[1].checked, true);
-control.children[1].checked = false;
-control.children[1].listeners.change();
+assert.ok(info.children.indexOf(control) > info.children.indexOf(description) && info.children.indexOf(control) < info.children.indexOf(memberHeading), "the switch sits between the description and members");
+assert.equal(control.children[1].getAttribute("role"), "switch");
+assert.equal(control.children[1].getAttribute("aria-checked"), "true");
+const timersAfterMount = timers.length;
+for (let i = 0; i < 100; i++) observer();
+assert.equal(timers.length, timersAfterMount, "ordinary page mutations do not schedule repeated panel scans");
+const transient = new Element("div");
+info.insertBefore(transient, memberHeading);
+for (let i = 0; i < 100; i++) observer();
+assert.equal(timers.length, timersAfterMount, "new siblings between the control and members do not trigger repeated reordering");
+assert.match(control.style.cssText, /background:var\(--panel-background,transparent\)/, "control uses the active panel theme without a white fallback");
+control.children[1].listeners.click();
 await flush();
 assert.equal(state.enabled, false);
 onMessage(msg);
 await flush();
 assert.equal(jobs.length, 1, "disabled chats are skipped");
-control.children[1].checked = true;
-control.children[1].listeners.change();
+control.children[1].listeners.click();
 await flush();
+const originalInvoke = root.__TAURI__.core.invoke;
+root.__TAURI__.core.invoke = (command, args) => command === "auto_translate_set" ? Promise.reject(new Error("save failed")) : originalInvoke(command, args);
+control.children[1].listeners.click();
+await flush();
+assert.equal(control.children[1].getAttribute("aria-checked"), "true", "a failed save restores the previous switch state");
+root.__TAURI__.core.invoke = originalInvoke;
+const contact = new Element("section");
+const contactHeading = contact.appendChild(new Element("h2"));
+contactHeading.textContent = "Contact info";
+const about = contact.appendChild(new Element("h2"));
+about.textContent = "About";
+const aboutText = contact.appendChild(new Element("div"));
+aboutText.textContent = "Available";
+const media = contact.appendChild(new Element("button"));
+media.textContent = "Media, links and docs";
+doc.querySelectorAll = () => [contactHeading];
+chat = "123@c.us";
+root.__whatrustAutoTranslateTest.mountInfo();
+await flush();
+const contactControl = contact.querySelector("[data-wr-auto-translate]");
+assert.ok(contactControl && contact.children.indexOf(contactControl) > contact.children.indexOf(aboutText) && contact.children.indexOf(contactControl) < contact.children.indexOf(media), "contact switch follows About and precedes media");
+const contactTimers = timers.length;
+for (let i = 0; i < 100; i++) observer();
+assert.equal(timers.length, contactTimers, "contact panel also avoids repeated scans");
+chat = "123@g.us";
 let pages = [];
 let transcript = null;
 let completed = new Set();

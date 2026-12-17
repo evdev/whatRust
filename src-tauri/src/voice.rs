@@ -169,7 +169,7 @@ fn prefs_for(app: &AppHandle, settings: &Settings) -> VoicePrefs {
             && TextBackend::load(app, settings).is_ok(),
         geniex: cfg!(windows),
         video: settings.video_transcribe && crate::lock::is_unlocked(app),
-        translate: settings.translate_enabled,
+        translate: false,
         replace_original: settings.translate_replace_original,
         target: settings.translate_target_lang.clone(),
         translation_key: translation_key(settings),
@@ -1397,15 +1397,17 @@ async fn transcribe_locked(
 async fn ready_note(
     app: &AppHandle,
     settings: &Settings,
-    dir: &Path,
+    _dir: &Path,
     account: &str,
     id: String,
     note: transcript_store::Note,
 ) -> Result<VoiceView, String> {
     crate::attention::transcript_ready(app, account, &note.id, &note.chat);
-    let (translation, notice) = match ensure_translation(app, settings, dir, account, &note).await {
-        Ok(translation) => (translation, None),
-        Err(code) => (None, Some(code.to_string())),
+    let key = translation_key(settings);
+    let translation = if note.translation_key.as_deref() == Some(key.as_str()) {
+        note.translation.clone()
+    } else {
+        None
     };
     Ok(VoiceView {
         id,
@@ -1413,76 +1415,9 @@ async fn ready_note(
         text: note.text,
         summary: note.summary,
         translation,
-        translation_key: settings
-            .translate_enabled
-            .then(|| translation_key(settings)),
-        notice,
+        translation_key: Some(key),
+        notice: None,
     })
-}
-
-/// `Ok(None)` when translation is off, otherwise return the translation or error code.
-async fn ensure_translation(
-    app: &AppHandle,
-    settings: &Settings,
-    dir: &Path,
-    account: &str,
-    note: &transcript_store::Note,
-) -> Result<Option<String>, &'static str> {
-    if !settings.translate_enabled {
-        return Ok(None);
-    }
-    let key = translation_key(settings);
-    if note.translation_key.as_deref() == Some(key.as_str()) {
-        return Ok(note.translation.clone());
-    }
-    let text = llm::clip(&note.text).to_string();
-    if text.trim().is_empty() {
-        return Ok(None);
-    }
-    let owned = transcript_store::claim_translation(dir, account, &note.token, &key, now_ms())
-        .map_err(|_| "llm")?;
-    if !owned {
-        return wait_translation(dir, account, &note.token, &key).await;
-    }
-    let (system, user) = llm::translate_prompt(&settings.translate_target_lang, &text);
-    let result = match TextBackend::load(app, settings) {
-        Ok(backend) => {
-            backend
-                .complete(settings.translation_model(), &system, &user, 2048, None)
-                .await
-        }
-        Err(code) => Err(code),
-    };
-    let translated = match result {
-        Ok(text) => text,
-        Err(code) => {
-            let _ = transcript_store::clear_translation_claim(dir, account, &note.token, &key);
-            return Err(code);
-        }
-    };
-    if transcript_store::save_translation(dir, account, &note.token, &key, &translated).is_err() {
-        let _ = transcript_store::clear_translation_claim(dir, account, &note.token, &key);
-        return Err("llm");
-    }
-    Ok(Some(translated))
-}
-
-async fn wait_translation(
-    dir: &Path,
-    account: &str,
-    token: &str,
-    key: &str,
-) -> Result<Option<String>, &'static str> {
-    for _ in 0..60 {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        let Ok(Some(note)) = transcript_store::load(dir, account, token) else {
-            continue;
-        };
-        if note.translation_key.as_deref() == Some(key) {
-            return Ok(note.translation);
-        }
-    }
-    Ok(None)
 }
 
 async fn run_summary(app: &AppHandle, settings: &Settings, text: &str) -> Result<String, String> {

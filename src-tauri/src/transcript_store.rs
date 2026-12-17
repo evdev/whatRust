@@ -22,9 +22,6 @@ pub const LEGACY_JSON: &str = "voice-transcripts.json";
 pub const LEGACY_MARKER: &str = "voice-transcripts.imported";
 
 const LEGACY_DB: &str = "legacy.sqlite";
-/// A translation claim older than this is taken over. The model call is not
-/// supposed to run that long.
-const TRANSLATION_STALE_MS: u64 = 120_000;
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS note (
@@ -445,73 +442,6 @@ pub fn release(dir: &Path, account: &str, id: &str, generation: u64) -> Result<b
         )
         .map_err(|err| err.to_string())?;
     Ok(updated == 1)
-}
-
-pub fn claim_translation(
-    dir: &Path,
-    account: &str,
-    token: &str,
-    key: &str,
-    now: u64,
-) -> Result<bool, String> {
-    // A new target or model can replace an in-flight claim. Completion still
-    // checks the pending key, so the old request cannot overwrite the result.
-    let pending = format!("pending:{key}");
-    let stale_before = now.saturating_sub(TRANSLATION_STALE_MS);
-    let conn = open_account(dir, account)?;
-    let updated = conn
-        .execute(
-            "UPDATE note SET translation_key = ?1, translation_claim_ms = ?2
-             WHERE token = ?3 AND state = 'ready'
-             AND COALESCE(translation_key, '') != ?4
-             AND (
-               translation_claim_ms = 0
-               OR COALESCE(translation_key, '') != ?1
-               OR translation_claim_ms < ?5
-             )",
-            params![pending, now, token, key, stale_before],
-        )
-        .map_err(|err| err.to_string())?;
-    Ok(updated == 1)
-}
-
-pub fn save_translation(
-    dir: &Path,
-    account: &str,
-    token: &str,
-    key: &str,
-    text: &str,
-) -> Result<(), String> {
-    let pending = format!("pending:{key}");
-    let conn = open_account(dir, account)?;
-    conn.execute(
-        "UPDATE note SET translation = ?1, translation_key = ?2, translation_claim_ms = 0
-         WHERE token = ?3 AND translation_key = ?4",
-        params![text, key, token, pending],
-    )
-    .map_err(|err| err.to_string())?;
-    Ok(())
-}
-
-pub fn clear_translation_claim(
-    dir: &Path,
-    account: &str,
-    token: &str,
-    key: &str,
-) -> Result<(), String> {
-    let pending = format!("pending:{key}");
-    let path = db_path(dir, account)?;
-    if !path.exists() {
-        return Ok(());
-    }
-    let conn = open_path(&path)?;
-    conn.execute(
-        "UPDATE note SET translation_key = NULL, translation_claim_ms = 0
-         WHERE token = ?1 AND translation_key = ?2",
-        params![token, pending],
-    )
-    .map_err(|err| err.to_string())?;
-    Ok(())
 }
 
 pub fn save_summary(
@@ -1761,24 +1691,6 @@ mod tests {
         let conn = open_path(&legacy_path(&dir)).unwrap();
         assert!(load_token(&conn, "ABCDEFGHIJKLMNOP").unwrap().is_none());
         assert!(load_token(&conn, "BBBBBBBBBBBBBBBB").unwrap().is_some());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn one_translation_claim_wins() {
-        let dir = scratch();
-        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
-        claim(&dir, "default", &seed(id, 5), 1, 1_000).unwrap();
-        finish(&dir, "default", id, "olá", 5, 2, 1).unwrap();
-        let token = "ABCDEFGHIJKLMNOP";
-        assert!(claim_translation(&dir, "default", token, "openai|m|en", 10).unwrap());
-        assert!(!claim_translation(&dir, "default", token, "openai|m|en", 11).unwrap());
-        save_translation(&dir, "default", token, "openai|m|en", "hello").unwrap();
-        let note = load(&dir, "default", id).unwrap().unwrap();
-        assert_eq!(note.translation.as_deref(), Some("hello"));
-        assert_eq!(note.translation_key.as_deref(), Some("openai|m|en"));
-        assert!(!claim_translation(&dir, "default", token, "openai|m|en", 12).unwrap());
-        assert!(claim_translation(&dir, "default", token, "openai|m|pt", 13).unwrap());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

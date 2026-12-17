@@ -625,7 +625,7 @@
     box.style.cssText = view.status === "offer" ? "margin-top:6px;" : panelStyle(view.id, bubblePaint(row));
     var savedTranslation = prefs && (!prefs.translation_key || view.translation_key === prefs.translation_key)
       ? view.translation : "";
-    var translation = prefs && prefs.translate ? savedTranslation : "";
+    var translation = savedTranslation;
     if (savedTranslation && view._wrTranslationSource === undefined) view._wrTranslationSource = view.text;
     var matchingTranscriptTranslation = view._wrTranslationSource === view.text ? savedTranslation : "";
     var replacement = view.status === "ready" && view.media !== "video" && typeof root.__whatrustVoiceReplacement === "function"
@@ -1413,7 +1413,10 @@
       root.document.addEventListener("pointerdown", noteMenuGesture, true);
       root.document.addEventListener("contextmenu", noteMenuGesture, true);
     }
-    root.document.addEventListener("scroll", schedule, true);
+    root.document.addEventListener("scroll", function (event) {
+      var main = root.document.getElementById("main"), target = event.target;
+      if (main && target && (target === main || (main.contains(target) && target.querySelector && target.querySelector('[data-id],[data-testid="msg-container"]')))) schedule();
+    }, true);
     armed = true;
     schedule();
     crumb("voice: watching");

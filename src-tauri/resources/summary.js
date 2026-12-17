@@ -1958,9 +1958,12 @@
     watchChat();
     setInterval(watchChat, 700);
     if (typeof MutationObserver === "function") {
-      new MutationObserver(function () { setTimeout(schedulePaint, 300); }).observe(document.documentElement, { childList: true, subtree: true });
+      new MutationObserver(schedulePaint).observe(document.documentElement, { childList: true, subtree: true });
     }
-    document.addEventListener("scroll", function () { ensureEntries(); }, true);
+    document.addEventListener("scroll", function (event) {
+      var main = document.getElementById("main"), target = event.target;
+      if (main && target && (target === main || (main.contains(target) && target.querySelector && target.querySelector('[data-id],[data-testid="msg-container"]')))) ensureEntries();
+    }, true);
   }
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot);
