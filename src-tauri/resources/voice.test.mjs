@@ -94,6 +94,17 @@ const thumbnailRow = {
 assert(api.mayContainVideo(thumbnailRow), "an unmarked thumbnail is checked against the message model");
 const reactRow = { parentElement: null, getAttribute: () => null, __reactProps$test: { message: { id: { _serialized: id } } } };
 assert(api.messageIdOf(reactRow) === id, "a message ID can be recovered from React props when the row has no data-id");
+const bareRow = { parentElement: null, getAttribute: key => key === "data-id" ? "BARE1234567890" : null };
+globalThis.WPP = { chat: { getActiveChat: () => ({ msgs: { models: [
+  { id: { id: "BARE1234567890", _serialized: "false_123@c.us_BARE1234567890" } }
+] } }) } };
+assert(api.messageIdOf(bareRow) === "false_123@c.us_BARE1234567890", "a bare message ID is resolved from the active chat");
+globalThis.WPP.chat.getActiveChat = () => ({ msgs: { models: [
+  { id: { id: "BARE1234567890", _serialized: "false_123@c.us_BARE1234567890" } },
+  { id: { id: "BARE1234567890", _serialized: "true_123@c.us_BARE1234567890" } }
+] } });
+assert(api.messageIdOf(bareRow) === "", "ambiguous bare IDs are not guessed");
+delete globalThis.WPP;
 
 const row = new El("div");
 row.setAttribute("data-id", id);
@@ -376,6 +387,14 @@ const bareVoiceBox = bareVoiceRow.appendChild(new El("div"));
 bareVoiceBox.setAttribute("data-wr-voice", "true_123@c.us_BAREID_out");
 storedLive.__whatrustPruneVoiceRow(bareVoiceRow);
 assert(bareVoiceRow.querySelector("[data-wr-voice]"), "an outgoing bare row retains its matching suffixed voice transcript");
+bareVoiceRow.setAttribute("data-id", "GROUPMESSAGE12345");
+bareVoiceBox.setAttribute("data-wr-voice", "false_123@g.us_GROUPMESSAGE12345_456@lid");
+storedLive.__whatrustPruneVoiceRow(bareVoiceRow);
+assert(bareVoiceRow.querySelector("[data-wr-voice]"), "a group voice row matches an ID containing the sender suffix");
+bareVoiceRow.setAttribute("data-id", "false_123@g.us_GROUPMESSAGE12345");
+storedLive.__whatrustPruneVoiceRow(bareVoiceRow);
+assert(bareVoiceRow.querySelector("[data-wr-voice]"), "a full group row matches the same ID with a sender suffix");
+bareVoiceBox.setAttribute("data-wr-voice", "true_123@c.us_BAREID_out");
 bareVoiceRow.setAttribute("data-id", "true_456@c.us_BAREID");
 storedLive.__whatrustPruneVoiceRow(bareVoiceRow);
 assert(!bareVoiceRow.querySelector("[data-wr-voice]"), "a complete ID in another chat cannot keep a recycled transcript");

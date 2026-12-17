@@ -281,28 +281,55 @@
 
   function messageIdOf(row) {
     var node = row;
+    var token = "";
     for (var depth = 0; node && depth < 8; depth++) {
       if (node.getAttribute) {
         var id = node.getAttribute("data-id");
         if (isMessageId(id)) return id;
+        if (!token && id) token = id;
       }
       node = node.parentElement;
     }
-    return idFromFiber(row);
+    var recovered = idFromFiber(row);
+    if (recovered) return recovered;
+    try {
+      var chat = root.WPP && root.WPP.chat && root.WPP.chat.getActiveChat && root.WPP.chat.getActiveChat();
+      var collection = chat && chat.msgs;
+      var models = collection && (typeof collection.getModelsArray === "function" ? collection.getModelsArray() : collection.models || collection._models);
+      var found = "";
+      for (var i = 0; token && models && i < models.length; i++) {
+        var model = models[i];
+        var key = model && (model.id || (model.attributes && model.attributes.id));
+        var full = serializedId(key);
+        var bare = key && key.id;
+        if (!full || !(bare === token || full.endsWith("_" + token) || (full.indexOf("true_") === 0 && (bare === token + "_out" || full.endsWith("_" + token + "_out"))))) continue;
+        if (found && found !== full) return "";
+        found = full;
+      }
+      return found;
+    } catch (_) { return ""; }
   }
 
   // WhatsApp can recycle a row while asynchronous work is still in flight.
   // Rows may use either a complete message ID or only its message token.
   function rowMatchesMessage(row, id) {
+    var compound = /^(true|false)_([^_]+)_(.+)$/.exec(id || "");
+    var token = compound ? compound[3] : "";
+    var participant = token.lastIndexOf("_");
+    if (participant > 0 && /^[^_@]+@[^_]+$/.test(token.slice(participant + 1))) token = token.slice(0, participant);
     var node = row;
     for (var depth = 0; node && depth < 8; depth++, node = node.parentElement) {
       var value = node.getAttribute && node.getAttribute("data-id");
       if (!value) continue;
       if (isMessageId(value)) {
-        return value === id || (id.indexOf("true_") === 0 &&
-          (id === value + "_out" || value === id + "_out"));
+        var rowParts = /^(true|false)_([^_]+)_(.+)$/.exec(value);
+        var rowToken = rowParts[3];
+        var rowParticipant = rowToken.lastIndexOf("_");
+        if (rowParticipant > 0 && /^[^_@]+@[^_]+$/.test(rowToken.slice(rowParticipant + 1))) rowToken = rowToken.slice(0, rowParticipant);
+        if (!compound || rowParts[1] !== compound[1] || rowParts[2] !== compound[2]) return false;
+        return rowToken === token || (compound[1] === "true" && (rowToken === token + "_out" || token === rowToken + "_out"));
       }
-      return id.endsWith("_" + value) || (id.indexOf("true_") === 0 && id.endsWith("_" + value + "_out"));
+      return token === value || (id.indexOf("true_") === 0 && token === value + "_out");
     }
     var recovered = messageIdOf(row);
     return !!recovered && (recovered === id || (id.indexOf("true_") === 0 &&
@@ -1298,8 +1325,9 @@
     var rows = main.querySelectorAll("[data-id]");
     if (prefs.enabled) {
       for (var i = 0; i < rows.length; i++) {
-        var id = rows[i].getAttribute("data-id");
-        if (!isMessageId(id) || !looksLikeVoiceRow(rows[i]) || !intersectsViewport(rows[i])) continue;
+        if (!looksLikeVoiceRow(rows[i]) || !intersectsViewport(rows[i])) continue;
+        var id = messageIdOf(rows[i]);
+        if (!isMessageId(id)) continue;
         anchors[id] = rows[i];
         noteChat(id);
         consider(id);
@@ -1308,7 +1336,7 @@
     var controls = prefs.enabled ? main.querySelectorAll("button,[role='button']") : [];
     for (var c = 0; c < controls.length; c++) {
       if (!isVoiceControl(controls[c].getAttribute("aria-label") || "")) continue;
-      var voiceRow = controls[c].closest('[data-testid="msg-container"]');
+      var voiceRow = controls[c].closest('[data-testid="msg-container"]') || controls[c].closest('[data-id]');
       if (!voiceRow || !intersectsViewport(voiceRow)) continue;
       var voiceId = messageIdOf(voiceRow);
       if (!isMessageId(voiceId)) continue;
