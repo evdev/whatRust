@@ -41,6 +41,7 @@ class El {
     (this.listeners[type] ||= []).push(fn);
   }
   get firstChild() { return this.children[0] || null; }
+  get parentElement() { return this.parentNode; }
   contains(node) {
     return node === this || this.children.some((child) => child.contains(node));
   }
@@ -425,6 +426,42 @@ await new Promise(resolve => setImmediate(resolve));
 const storedBox = storedRow.querySelector("[data-wr-voice]");
 assert(storedBox && storedBox.children.some(child => child.children.some(part => part.textContent === "hello")), "saved voice translation appears with transcription and automatic translation disabled");
 assert(storedCalls.filter(cmd => cmd === "voice_saved_view").length === 1 && !storedCalls.includes("voice_lookup"), "saved voice replacement only reads local data");
+const translatedGroupRow = new El("div");
+translatedGroupRow.setAttribute("data-id", groupAlias);
+let finishGroupSaved;
+readStoredVoice = () => new Promise(resolve => { finishGroupSaved = resolve; });
+const groupReadsBefore = storedCalls.filter(cmd => cmd === "voice_saved_view").length;
+storedLive.__whatrustShowStoredVoice(groupId, translatedGroupRow, false);
+storedLive.__whatrustShowStoredVoice(groupAlias, translatedGroupRow, false);
+finishGroupSaved({ id: groupId, status: "ready", text: "hola", translation: "hello", translation_key: "same" });
+await new Promise(resolve => setImmediate(resolve));
+storedLive.__whatrustRepaintVoice(groupAlias);
+const translatedGroupBox = translatedGroupRow.querySelector("[data-wr-voice]");
+assert(storedCalls.filter(cmd => cmd === "voice_saved_view").length === groupReadsBefore + 1, "replacement shares a saved voice read across group ID variants");
+assert(translatedGroupRow.querySelectorAll("[data-wr-voice]").length === 1 && translatedGroupBox.querySelector("[data-wr-voice-text]").style.display === "none" && translatedGroupBox.children.some(child => child.children.some(part => part.textContent === "hello")), "replacement displays one translation and hides the transcript across ID variants");
+const movingId = "false_123@g.us_REPLACEMENTANCHOR";
+const movingOuter = new El("div");
+movingOuter.setAttribute("data-id", "REPLACEMENTANCHOR");
+const movingInner = movingOuter.appendChild(new El("div"));
+readStoredVoice = async () => ({ id: movingId, status: "ready", text: "hola", translation: "hello", translation_key: "same" });
+storedLive.__whatrustShowStoredVoice(movingId, movingOuter, false);
+await new Promise(resolve => setImmediate(resolve));
+storedLive.__whatrustShowStoredVoice(movingId, movingInner, false);
+assert(movingOuter.querySelectorAll("[data-wr-voice]").length === 1, "replacement changing to a nested anchor retains one transcript panel");
+const exactId = "false_123@g.us_EXACTANCHOR";
+const exactOuter = new El("div");
+exactOuter.setAttribute("data-id", exactId);
+const exactInner = exactOuter.appendChild(new El("div"));
+storedLive.document.querySelectorAll = selector => selector === `[data-id="${exactId}"]` ? [exactOuter] : [];
+readStoredVoice = async () => ({ id: exactId, status: "ready", text: "hola", translation: "hello", translation_key: "same" });
+storedLive.__whatrustShowStoredVoice(exactId, exactOuter, false);
+await new Promise(resolve => setImmediate(resolve));
+const exactBox = exactOuter.querySelector("[data-wr-voice]");
+storedLive.__whatrustShowStoredVoice(exactId, exactInner, false);
+storedLive.__whatrustShowStoredVoice(exactId, exactOuter, false);
+storedLive.__whatrustShowStoredVoice(exactId, exactInner, false);
+assert(exactOuter.querySelectorAll("[data-wr-voice]").length === 1 && exactOuter.querySelector("[data-wr-voice]") === exactBox, "an exact outer ID preserves its panel as the anchor alternates");
+storedLive.document.querySelectorAll = () => [];
 storedRow.setAttribute("data-id", "false_123@c.us_NEWROW");
 storedLive.__whatrustRepaintVoice(savedVoiceId);
 assert(!storedRow.querySelector("[data-wr-voice]"), "a voice repaint removes a translation from a recycled message row");

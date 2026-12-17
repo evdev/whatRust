@@ -883,6 +883,30 @@
     }
     return id;
   }
+  function setAnchor(id, row) {
+    var previous = anchors[id];
+    if (previous && previous !== row && previous.isConnected !== false &&
+        previous.contains(row) && rowMatchesMessage(row, id)) {
+      var matches = root.document && root.document.querySelectorAll
+        ? root.document.querySelectorAll('[data-id="' + cssEscape(id) + '"]') : [];
+      for (var m = 0; m < matches.length; m++) {
+        // The next paint will still search the old anchor or a parent of it.
+        if (matches[m] === previous || matches[m].contains(previous)) {
+          anchors[id] = row;
+          return;
+        }
+      }
+      // A panel appended to the old outer anchor is invisible to a lookup
+      // inside the new anchor. Remove it before the next paint.
+      var children = previous.children || [];
+      for (var i = children.length - 1; i >= 0; i--) {
+        if (children[i].getAttribute && children[i].getAttribute("data-wr-voice") === id) {
+          previous.removeChild(children[i]);
+        }
+      }
+    }
+    anchors[id] = row;
+  }
   function invoke(cmd, args) {
     var tauri = root.__TAURI__;
     if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") {
@@ -932,7 +956,7 @@
   root.__whatrustShowStoredVoice = function (id, row, required) {
     if (!id || !row || row.isConnected === false) return;
     id = resolveVoiceId(id);
-    anchors[id] = row;
+    setAnchor(id, row);
     if (storedVoiceChecked[id]) {
       var cached = storedVoiceChecked[id];
       if (required && cached !== true && (!known[id] || known[id].skip || known[id].status === "hidden")) known[id] = cached;
@@ -1143,7 +1167,7 @@
   root.__whatrustVoiceTranscript = function (id, row) {
     if (!isMessageId(id)) return Promise.reject(new Error("bad_id"));
     id = resolveVoiceId(id);
-    if (row && row.isConnected !== false) anchors[id] = row;
+    if (row && row.isConnected !== false) setAnchor(id, row);
     var started = Date.now();
     return invoke("voice_transcript_text", { id: id }).then(function (stored) {
       if (stored) return stored;
@@ -1170,7 +1194,7 @@
   root.__whatrustVoiceSummarize = function (id, row) {
     if (!isMessageId(id)) return Promise.reject(new Error("bad_id"));
     id = resolveVoiceId(id);
-    if (row && row.isConnected !== false) anchors[id] = row;
+    if (row && row.isConnected !== false) setAnchor(id, row);
     if (summaryRequests[id]) return summaryRequests[id];
     if (known[id] && known[id].status === "error" && prefs.enabled) {
       delete known[id];
@@ -1401,7 +1425,7 @@
         var id = messageIdOf(rows[i]);
         if (!isMessageId(id)) continue;
         id = resolveVoiceId(id);
-        anchors[id] = rows[i];
+        setAnchor(id, rows[i]);
         noteChat(id);
         consider(id);
       }
@@ -1414,7 +1438,7 @@
       var voiceId = messageIdOf(voiceRow);
       if (!isMessageId(voiceId)) continue;
       voiceId = resolveVoiceId(voiceId);
-      anchors[voiceId] = voiceRow;
+      setAnchor(voiceId, voiceRow);
       noteChat(voiceId);
       consider(voiceId);
     }
@@ -1423,7 +1447,7 @@
         var videoId = rows[v].getAttribute("data-id");
         if (!isMessageId(videoId) || !mayContainVideo(rows[v]) || !intersectsViewport(rows[v])) continue;
         videoId = resolveVoiceId(videoId);
-        anchors[videoId] = rows[v];
+        setAnchor(videoId, rows[v]);
         noteChat(videoId);
         considerVideo(videoId);
       }
@@ -1435,7 +1459,7 @@
         var fallbackId = messageIdOf(videoRows[vr]);
         if (!isMessageId(fallbackId)) continue;
         fallbackId = resolveVoiceId(fallbackId);
-        anchors[fallbackId] = videoRows[vr];
+        setAnchor(fallbackId, videoRows[vr]);
         noteChat(fallbackId);
         considerVideo(fallbackId);
       }
