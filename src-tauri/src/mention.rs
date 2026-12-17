@@ -2253,6 +2253,20 @@ fn layout(app: &AppHandle, placements: &[Placement], _scale: f64) {
 fn close_popup(app: &AppHandle, label: &str) {
     forget(app, label, true);
     if let Some(win) = app.get_webview_window(label) {
+        // Let the popup's in-flight IPC response and WebKit display updates
+        // finish before releasing its webview on macOS.
+        #[cfg(target_os = "macos")]
+        {
+            let _ = win.hide();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let handle = win.app_handle().clone();
+                let _ = handle.run_on_main_thread(move || {
+                    let _ = win.destroy();
+                });
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
         let _ = win.destroy();
     }
 }
