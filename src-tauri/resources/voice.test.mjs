@@ -81,6 +81,10 @@ assert(wavView.getInt16(44, true) === -32768 && wavView.getInt16(46, true) === 0
 const id = "false_123@c.us_ABC";
 assert(api.isMessageId(id), "accepts a WhatsApp message id");
 assert(!api.isMessageId("false_short"), "rejects an id without a message part");
+assert(api.sameVoiceId("false_123@g.us_TOKEN_456@lid", "false_123@g.us_TOKEN"), "group IDs with and without a participant identify the same note");
+assert(api.sameVoiceId("true_123@c.us_TOKEN_out", "true_123@c.us_TOKEN"), "outgoing IDs with and without the suffix identify the same note");
+assert(!api.sameVoiceId("false_123@g.us_TOKEN_456@lid", "false_123@g.us_TOKEN_789@lid"), "different explicit group participants remain distinct");
+assert(!api.sameVoiceId("false_123@g.us_TOKEN", "false_999@g.us_TOKEN"), "the same token in a different chat remains distinct");
 assert(api.isVoiceMessage({ type: "ptt" }), "ptt is a voice note");
 assert(api.isVoiceMessage({ attributes: { type: "audio" } }), "audio messages count");
 assert(!api.isVoiceMessage({ type: "chat" }), "text messages are skipped");
@@ -368,6 +372,16 @@ assert(!calls.some(([cmd, noteId]) => cmd === "download" && noteId === savedId),
 assert(calls.filter(([cmd, noteId]) => cmd === "download" && noteId === newId).length === 1, "a new note is downloaded once without opening its chat");
 assert(calls.some(([cmd, noteId]) => cmd === "download" && noteId === sentId), "an outgoing note is downloaded without opening its chat");
 assert(calls.filter(([cmd]) => cmd === "transcribe_voice").length === 2, "incoming and outgoing notes are sent for transcription");
+const groupId = "false_123@g.us_SAMEGROUPMESSAGE_456@lid";
+const groupAlias = "false_123@g.us_SAMEGROUPMESSAGE";
+listeners["chat.new_message"]({ id: groupId, type: "ptt" });
+listeners["chat.new_message"]({ id: groupAlias, type: "ptt" });
+for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
+assert(calls.filter(([cmd, noteId]) => cmd === "voice_lookup" && (noteId === groupId || noteId === groupAlias)).length === 1, "group ID variants share one live lookup");
+assert(calls.filter(([cmd, noteId]) => cmd === "download" && (noteId === groupId || noteId === groupAlias)).length === 1, "group ID variants start one transcription");
+listeners["chat.new_message"]({ id: groupAlias, type: "ptt" });
+await new Promise((resolve) => setImmediate(resolve));
+assert(calls.filter(([cmd, noteId]) => cmd === "voice_lookup" && (noteId === groupId || noteId === groupAlias)).length === 1, "a later alias reuses the finished transcript");
 const firstSummary = live.__whatrustVoiceSummarize(savedId);
 const secondSummary = live.__whatrustVoiceSummarize(savedId);
 assert(firstSummary === secondSummary, "repeated requests share the same voice summary operation");

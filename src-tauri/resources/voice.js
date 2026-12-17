@@ -19,6 +19,27 @@
     return typeof id === "string" && id.length >= 12 && id.length <= 180 && /^(true|false)_[^_]+_.+$/.test(id);
   }
 
+  function voiceIdParts(id) {
+    var parts = /^(true|false)_([^_]+)_(.+)$/.exec(id || "");
+    if (!parts) return null;
+    var token = parts[3];
+    var participant = "";
+    var split = token.lastIndexOf("_");
+    if (split > 0 && /^[^_@]+@[^_]+$/.test(token.slice(split + 1))) {
+      participant = token.slice(split + 1);
+      token = token.slice(0, split);
+    }
+    if (parts[1] === "true" && token.endsWith("_out")) token = token.slice(0, -4);
+    return { direction: parts[1], chat: parts[2], token: token, participant: participant };
+  }
+
+  function sameVoiceId(a, b) {
+    if (a === b) return true;
+    var x = voiceIdParts(a), y = voiceIdParts(b);
+    return !!x && !!y && x.direction === y.direction && x.chat === y.chat && x.token === y.token &&
+      (!x.participant || !y.participant || x.participant === y.participant);
+  }
+
   function isVoiceMessage(msg) {
     if (!msg) return false;
     var type = msg.type || (msg.attributes && msg.attributes.type) || "";
@@ -783,6 +804,7 @@
   if (root.__WHATRUST_TEST) {
     root.__whatrustVoiceApi = {
       isMessageId: isMessageId,
+      sameVoiceId: sameVoiceId,
       isVoiceMessage: isVoiceMessage,
       liveVoiceId: liveVoiceId,
       isVideoMessage: isVideoMessage,
@@ -850,6 +872,17 @@
   var summaryRequests = Object.create(null);
   var armed = false;
   var scheduled = false;
+  // Reuse the first live ID when WhatsApp reports the same message with or
+  // without its group participant (or outgoing suffix).
+  function resolveVoiceId(id) {
+    if (!isMessageId(id)) return id;
+    var maps = [known, checking, anchors, storedVoiceRequests];
+    for (var m = 0; m < maps.length; m++) {
+      var ids = Object.keys(maps[m] || {});
+      for (var i = 0; i < ids.length; i++) if (sameVoiceId(ids[i], id)) return ids[i];
+    }
+    return id;
+  }
   function invoke(cmd, args) {
     var tauri = root.__TAURI__;
     if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") {
@@ -886,7 +919,7 @@
     }
   }
 
-  root.__whatrustRepaintVoice = function (id) { paint(id, true); };
+  root.__whatrustRepaintVoice = function (id) { paint(resolveVoiceId(id), true); };
   root.__whatrustRefreshVoiceReplacement = function () {
     Object.keys(known).forEach(function (id) { paint(id, true); });
   };
@@ -898,6 +931,7 @@
   };
   root.__whatrustShowStoredVoice = function (id, row, required) {
     if (!id || !row || row.isConnected === false) return;
+    id = resolveVoiceId(id);
     anchors[id] = row;
     if (storedVoiceChecked[id]) {
       var cached = storedVoiceChecked[id];
@@ -1019,6 +1053,7 @@
 
   root.__whatrustVideoTranscribe = function (id) {
     if (!prefs.video || !isMessageId(id)) return;
+    id = resolveVoiceId(id);
     var view = known[id];
     if (view && (view.status === "loading" || view.status === "ready")) return;
     if (view && view.bytes > MAX_VIDEO_BYTES) {
@@ -1036,6 +1071,7 @@
 
   root.__whatrustVoiceEnsure = function (id) {
     if (!isMessageId(id)) return;
+    id = resolveVoiceId(id);
     var tries = 0;
     function kick() {
       if (prefs.enabled) {
@@ -1059,6 +1095,7 @@
   };
 
   root.__whatrustVoiceRetry = function (id) {
+    id = resolveVoiceId(id);
     delete retryToken[id];
     delete retryCount[id];
     var view = known[id];
@@ -1105,6 +1142,7 @@
   // Reuse the normal transcription queue, but return only the transcript.
   root.__whatrustVoiceTranscript = function (id, row) {
     if (!isMessageId(id)) return Promise.reject(new Error("bad_id"));
+    id = resolveVoiceId(id);
     if (row && row.isConnected !== false) anchors[id] = row;
     var started = Date.now();
     return invoke("voice_transcript_text", { id: id }).then(function (stored) {
@@ -1131,6 +1169,7 @@
   };
   root.__whatrustVoiceSummarize = function (id, row) {
     if (!isMessageId(id)) return Promise.reject(new Error("bad_id"));
+    id = resolveVoiceId(id);
     if (row && row.isConnected !== false) anchors[id] = row;
     if (summaryRequests[id]) return summaryRequests[id];
     if (known[id] && known[id].status === "error" && prefs.enabled) {
@@ -1220,6 +1259,7 @@
   }
 
   function consider(id, incoming) {
+    id = resolveVoiceId(id);
     if (!prefs.enabled || known[id] || checking[id]) return;
     if (retryAt[id] && Date.now() < retryAt[id]) return;
     var cached = releasedView(released, id);
@@ -1279,6 +1319,7 @@
   }
 
   function considerVideo(id) {
+    id = resolveVoiceId(id);
     if (!prefs.video || known[id] || checking[id]) return;
     if (retryAt[id] && Date.now() < retryAt[id]) return;
     checking[id] = true;
@@ -1359,6 +1400,7 @@
         if (!looksLikeVoiceRow(rows[i]) || !intersectsViewport(rows[i])) continue;
         var id = messageIdOf(rows[i]);
         if (!isMessageId(id)) continue;
+        id = resolveVoiceId(id);
         anchors[id] = rows[i];
         noteChat(id);
         consider(id);
@@ -1371,6 +1413,7 @@
       if (!voiceRow || !intersectsViewport(voiceRow)) continue;
       var voiceId = messageIdOf(voiceRow);
       if (!isMessageId(voiceId)) continue;
+      voiceId = resolveVoiceId(voiceId);
       anchors[voiceId] = voiceRow;
       noteChat(voiceId);
       consider(voiceId);
@@ -1379,6 +1422,7 @@
       for (var v = 0; v < rows.length; v++) {
         var videoId = rows[v].getAttribute("data-id");
         if (!isMessageId(videoId) || !mayContainVideo(rows[v]) || !intersectsViewport(rows[v])) continue;
+        videoId = resolveVoiceId(videoId);
         anchors[videoId] = rows[v];
         noteChat(videoId);
         considerVideo(videoId);
@@ -1390,6 +1434,7 @@
         if (!mayContainVideo(videoRows[vr]) || !intersectsViewport(videoRows[vr])) continue;
         var fallbackId = messageIdOf(videoRows[vr]);
         if (!isMessageId(fallbackId)) continue;
+        fallbackId = resolveVoiceId(fallbackId);
         anchors[fallbackId] = videoRows[vr];
         noteChat(fallbackId);
         considerVideo(fallbackId);
