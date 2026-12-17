@@ -415,6 +415,7 @@ fn merge_backup(
         "video_transcribe",
         "fluidvoice_port",
         "translate_enabled",
+        "translate_replace_original",
         "translate_target_lang",
         "ai_provider",
         "ai_cli_backend",

@@ -2,10 +2,16 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
+// The WhatsApp webview uses individual remote permissions, not the bundled
+// local-window bridge permission. Keep the source verification callable there.
+const remoteCapability = JSON.parse(readFileSync(new URL("../capabilities/main-remote.json", import.meta.url), "utf8"));
+assert.ok(remoteCapability.permissions.includes("allow-matching-translation"));
+assert.ok(remoteCapability.permissions.includes("allow-voice-saved-view"));
+
 // Expose the live controller inside the VM; production code remains unchanged.
 const source = readFileSync(new URL("./todo.js", import.meta.url), "utf8").replace(
   '  if (document.readyState === "loading")',
-  '  root.__menuTest = { armMenuWatch, stopMenuWatch, showCompanionAtPoint, summarizeMessage, paintInlineSummary, paintSavedMessageSummaries, state: function () { return { pending, companion, messageSummaryCard }; } };\n  if (document.readyState === "loading")'
+  '  root.__menuTest = { armMenuWatch, stopMenuWatch, showCompanionAtPoint, summarizeMessage, translateMessage, paintTranslation, paintSavedTranslations, paintInlineSummary, paintSavedMessageSummaries, messageNodeText, translationRowId, resetScheduled: function () { scheduled = false; }, state: function () { return { pending, companion, messageSummaryCard }; } };\n  if (document.readyState === "loading")'
 );
 const listeners = {};
 const windowListeners = {};
@@ -17,7 +23,9 @@ class Element {
   constructor(tag) { this.tagName = tag; this.children = []; this.style = {}; this.attrs = {}; this.listeners = {}; this.parentElement = null; }
   setAttribute(k, v) { this.attrs[k] = String(v); }
   getAttribute(k) { return this.attrs[k] || null; }
-  appendChild(node) { this.children.push(node); node.parentElement = this; node.parentNode = this; return node; }
+  appendChild(node) { if (node.parentNode) node.parentNode.removeChild(node); this.children.push(node); node.parentElement = this; node.parentNode = this; return node; }
+  insertBefore(node, next) { if (node.parentNode) node.parentNode.removeChild(node); const index = this.children.indexOf(next); this.children.splice(index < 0 ? this.children.length : index, 0, node); node.parentElement = this; node.parentNode = this; return node; }
+  get lastChild() { return this.children.at(-1) || null; }
   removeChild(node) { this.children = this.children.filter(child => child !== node); node.parentElement = null; node.parentNode = null; return node; }
   replaceChildren() { this.children = []; }
   addEventListener(name, fn) { this.listeners[name] = fn; }
@@ -40,13 +48,16 @@ const root = {
   __whatrustMenuHold(owner, held) { holds.push([owner, held]); }
 };
 root.window = root;
-const context = { ...root, window: root, document: doc, Date: class extends Date { static now() { return clock; } },
+const context = { ...root, window: root, document: doc, TextEncoder, Date: class extends Date { static now() { return clock; } },
   KeyboardEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
   MouseEvent: class { constructor(type, options) { this.type = type; Object.assign(this, options); } },
   MutationObserver: class { observe() {} disconnect() {} },
   setTimeout(fn) { timers.set(++timerId, fn); return timerId; }, clearTimeout(id) { timers.delete(id); }, setInterval() {} };
 vm.runInNewContext(source, context);
 const api = root.__menuTest;
+const emoji = new Element("img");
+emoji.setAttribute("alt", "👋");
+assert.equal(api.messageNodeText({ childNodes: [{ nodeType: 3, nodeValue: "Olá " }, emoji] }), "Olá 👋", "message source matching includes inline emoji");
 const emit = (group, type, event) => (group[type] || []).forEach(fn => fn(event));
 const textRow = new Element("div");
 textRow.setAttribute("data-id", "false_1@c.us_ABC");
@@ -56,7 +67,7 @@ api.armMenuWatch(extract, 100, 100, true);
 api.showCompanionAtPoint();
 let panel = api.state().companion;
 assert.equal(panel.style.display, "block");
-assert.equal(panel.children.length, 5);
+assert.equal(panel.children.length, 6);
 root.innerWidth = 180;
 root.innerHeight = 100;
 api.showCompanionAtPoint();
@@ -67,6 +78,7 @@ assert.equal(panel.style.top, "8px");
 root.innerWidth = 800;
 root.innerHeight = 800;
 assert.equal(panel.children[0].getAttribute("data-wr-todo-action"), "summarize", "Summarize is the first message action");
+assert.equal(panel.children[1].getAttribute("data-wr-todo-action"), "translate", "Translate follows Summarize");
 emit(listeners, "keydown", event(panel, { key: "Escape" }));
 assert.equal(panel.style.display, "none", "Escape dismisses the custom menu");
 assert.equal(api.state().pending, null);
@@ -74,6 +86,7 @@ assert.deepEqual(holds.at(-1), ["todo", false]);
 api.armMenuWatch({ ...extract, kind: "voice" }, 100, 100, true);
 api.showCompanionAtPoint();
 assert.equal(panel.children[0].getAttribute("data-wr-todo-action"), "summarize", "Summarize is the first voice action");
+assert.equal(panel.children[1].getAttribute("data-wr-todo-action"), "translate", "Translate follows Summarize for voice messages");
 api.stopMenuWatch();
 api.armMenuWatch(extract, 100, 100, true);
 api.showCompanionAtPoint();
@@ -195,6 +208,11 @@ await flush();
 
 let activeChat = "2@c.us";
 const raceToken = "0123456789ABCDEF";
+const bareOutgoing = new Element("div");
+bareOutgoing.setAttribute("data-id", raceToken);
+root.__whatrustVoiceMessageId = () => "true_2@c.us_" + raceToken + "_out";
+assert.equal(api.translationRowId(bareOutgoing, "2@c.us"), "true_2@c.us_" + raceToken, "outgoing direction is recovered when the row has a bare ID");
+delete root.__whatrustVoiceMessageId;
 const recycledRow = new Element("div");
 recycledRow.setAttribute("data-id", "false_2@c.us_" + raceToken);
 main.querySelectorAll = () => [recycledRow];
@@ -281,4 +299,210 @@ api.paintInlineSummary(recycledRow, activeChat, raceToken, "Finished summary", f
 timers.get(deferredTimer)();
 assert.match(recycledRow.children[0].textContent, /Finished summary/, "a delayed loading update cannot overwrite a finished summary");
 delete root.__whatrustPageBusy;
+activeChat = "7@c.us";
+const translationRow = new Element("div");
+translationRow.setAttribute("data-id", "false_7@c.us_" + raceToken);
+let measuredBubbleWidth = 140;
+translationRow.querySelector = () => ({ getBoundingClientRect: () => ({ width: measuredBubbleWidth }) });
+main.querySelectorAll = () => [translationRow];
+let translationCalls = 0;
+let offeredChat = "";
+root.__whatrustOfferAutoTranslate = chatId => { offeredChat = chatId; };
+root.__TAURI__.core.invoke = (cmd, args) => {
+  if (cmd === "translate_message") {
+    translationCalls++;
+    assert.equal(args.text, "Olá");
+    return Promise.resolve("Hello");
+  }
+  if (cmd === "message_translations") return Promise.resolve({ [raceToken]: "Hello" });
+  return Promise.resolve({});
+};
+const selected = { msg_id: "false_7@c.us_" + raceToken, msg_token: raceToken, chat_id: activeChat, kind: "text", summary_text: "Olá", summary_row: translationRow };
+api.translateMessage(selected);
+api.translateMessage(selected);
+await flush();
+assert.equal(translationCalls, 1, "repeated clicks share an in-flight translation");
+assert.equal(offeredChat, activeChat, "a successful manual translation offers automatic translation for that chat");
+assert.equal(translationRow.children[0].children[0].textContent, "Translation");
+assert.equal(translationRow.children[0].children[0].style.fontStyle, "italic", "the label is italic");
+assert.match(translationRow.children[0].children[1].textContent, /Hello/, "translation appears alongside the message");
+assert.equal(translationRow.children[0].style.maxWidth, "min(100%, 140px)", "translation is constrained to the message bubble");
+assert.match(translationRow.children[0].style.cssText, /rgba\(180,220,255,0\.7\)/, "the blue background is translucent");
+assert.equal(translationRow.children[0].style.marginLeft, "0", "incoming translations align with their message");
+measuredBubbleWidth = 100;
+api.paintTranslation(translationRow, activeChat, raceToken, "Hello", false);
+assert.equal(translationRow.children[0].style.maxWidth, "min(100%, 100px)", "translation width follows a resized bubble");
+root.__WR_LANG = "pt";
+api.paintTranslation(translationRow, activeChat, raceToken, "Hello", false);
+assert.equal(translationRow.children[0].children[0].textContent, "Tradução", "the label follows the app language");
+root.__WR_LANG = "en";
+const reopenedRow = new Element("div");
+reopenedRow.setAttribute("data-id", selected.msg_id);
+main.querySelectorAll = () => [reopenedRow];
+api.paintSavedTranslations();
+await flush();
+api.paintSavedTranslations();
+assert.match(reopenedRow.children[0].children[1].textContent, /Hello/, "saved translation is restored");
+assert.equal(reopenedRow.children[0].style.maxWidth, "min(80%, 32rem)", "fallback prevents a full-width translation");
+const outgoingRow = new Element("div");
+outgoingRow.setAttribute("data-id", "true_7@c.us_" + raceToken);
+outgoingRow.querySelector = selector => selector === ".copyable-text" ? { getBoundingClientRect: () => ({ width: 125 }) } : null;
+api.paintTranslation(outgoingRow, activeChat, raceToken, "Hello", false);
+assert.equal(outgoingRow.children[0].style.marginLeft, "auto", "outgoing translations align with their message");
+assert.equal(outgoingRow.children[0].style.maxWidth, "min(100%, 125px)", "text bubble width is used when a wider wrapper is absent");
+// Discard an already queued repaint so the next one must come from completion.
+timers.clear();
+api.resetScheduled();
+const delayedToken = "DELAYED1234567890";
+const originalRow = new Element("div");
+originalRow.setAttribute("data-id", "false_7@c.us_" + delayedToken);
+let finishTranslation;
+root.__TAURI__.core.invoke = (cmd) => cmd === "translate_message"
+  ? new Promise(resolve => { finishTranslation = resolve; })
+  : Promise.resolve({});
+main.querySelectorAll = () => [originalRow];
+api.translateMessage({ ...selected, msg_id: "false_7@c.us_" + delayedToken, msg_token: delayedToken, summary_row: originalRow });
+await flush();
+const replacementRow = new Element("div");
+replacementRow.setAttribute("data-id", "false_7@c.us_" + delayedToken);
+originalRow.isConnected = false;
+main.querySelectorAll = () => [replacementRow];
+finishTranslation("Hello again");
+await flush();
+const repaint = [...timers.entries()].find(([, fn]) => String(fn).includes("scheduled = false"));
+assert.ok(repaint, "finishing a translation schedules a repaint after its original row is recycled");
+api.paintSavedTranslations();
+assert.equal(replacementRow.children[0].children[1].textContent, "Hello again", "the replacement row receives the finished translation");
+activeChat = "8@c.us";
+root.__whatrustReplacementPrefs({ replace_original: true });
+const replacementMessage = { id: { id: raceToken }, type: "chat", body: "Olá" };
+root.WPP.chat.getActiveChat = () => ({ id: { _serialized: activeChat }, msgs: { models: [replacementMessage] } });
+const replaceRow = new Element("div");
+replaceRow.setAttribute("data-id", "false_8@c.us_" + raceToken);
+const textParent = replaceRow.appendChild(new Element("div"));
+const original = textParent.appendChild(new Element("span"));
+original.textContent = "Olá";
+replaceRow.querySelector = selector => selector === ".selectable-text" ? original : null;
+main.querySelectorAll = () => [replaceRow];
+root.__TAURI__.core.invoke = (cmd, args) => {
+  if (cmd === "message_translations") return Promise.resolve({ [raceToken]: "Hello" });
+  if (cmd === "matching_translation") return Promise.resolve(args.text === "Olá" ? "Hello" : null);
+  return Promise.resolve({});
+};
+api.paintSavedTranslations();
+await flush();
+api.paintSavedTranslations();
+await flush();
+api.paintSavedTranslations();
+assert.equal(original.style.display, "none", "a verified translation hides the original text");
+assert.equal(textParent.children[1].children[1].textContent, "Hello", "replacement appears within the original bubble");
+const translatedCard = textParent.children[1];
+const originalPopup = translatedCard.lastChild;
+translatedCard.onmouseenter();
+assert.equal(originalPopup.textContent, "Olá", "hover reveals the original message");
+assert.equal(originalPopup.style.display, "block");
+translatedCard.onmouseleave();
+assert.equal(originalPopup.style.display, "none", "leaving the translation hides the original");
+api.paintTranslation(replaceRow, activeChat, raceToken, "   ", false);
+assert.equal(original.style.display, "", "a blank translation never hides the original");
+api.paintTranslation(replaceRow, activeChat, raceToken, "Hello", false);
+root.__whatrustReplacementPrefs({ replace_original: false });
+api.paintSavedTranslations();
+assert.equal(original.style.display, "none", "changing the preference preserves the display during the current chat visit");
+replacementMessage.body = "Adeus";
+original.textContent = "Adeus";
+api.paintSavedTranslations();
+assert.equal(original.style.display, "", "editing the message restores the original while validation runs");
+await flush();
+api.paintSavedTranslations();
+assert.equal(original.style.display, "", "a translation of the previous text cannot replace the edited message");
+root.__whatrustReplacementChatChanged("9@c.us");
+root.__whatrustReplacementChatChanged("8@c.us");
+api.paintSavedTranslations();
+assert.equal(original.style.display, "", "reopening a chat applies the updated preference");
+
+// A source edit can arrive while a saved translation is being verified.
+// Completing that older lookup must not hide the edited original.
+activeChat = "11@c.us";
+root.__whatrustReplacementPrefs({ replace_original: true });
+root.__whatrustReplacementChatChanged(activeChat);
+const editedDuringLookup = { id: { id: raceToken }, type: "chat", body: "Antes" };
+root.WPP.chat.getActiveChat = () => ({ id: { _serialized: activeChat }, msgs: { models: [editedDuringLookup] } });
+const editedRow = new Element("div");
+editedRow.setAttribute("data-id", "false_11@c.us_" + raceToken);
+const editedParent = editedRow.appendChild(new Element("div"));
+const editedOriginal = editedParent.appendChild(new Element("span"));
+editedOriginal.textContent = "Antes";
+editedRow.querySelector = selector => selector === ".selectable-text" ? editedOriginal : null;
+main.querySelectorAll = () => [editedRow];
+let finishOldSourceVerification;
+root.__TAURI__.core.invoke = (cmd, args) => {
+  if (cmd === "matching_translation" && args.text === "Antes") return new Promise(resolve => { finishOldSourceVerification = resolve; });
+  if (cmd === "matching_translation") return Promise.resolve(null);
+  return Promise.resolve({});
+};
+api.paintTranslation(editedRow, activeChat, raceToken, "Before", false);
+assert.equal(editedOriginal.style.display, undefined, "the source stays visible while verification is pending");
+editedDuringLookup.body = "Después";
+editedOriginal.textContent = "Después";
+api.paintTranslation(editedRow, activeChat, raceToken, "Before", false);
+finishOldSourceVerification("Before");
+await flush();
+api.paintTranslation(editedRow, activeChat, raceToken, "Before", false);
+assert.notEqual(editedOriginal.style.display, "none", "a late lookup cannot replace the edited source");
+
+activeChat = "10@c.us";
+root.__whatrustReplacementPrefs({ replace_original: true });
+root.__whatrustReplacementChatChanged(activeChat);
+const voiceMessageId = "false_10@c.us_0123456789ABCDEF";
+let finishVoiceMatch;
+root.__TAURI__.core.invoke = cmd => cmd === "matching_translation"
+  ? new Promise(resolve => { finishVoiceMatch = resolve; }) : Promise.resolve({});
+assert.equal(root.__whatrustVoiceReplacement(voiceMessageId, "Olá", "fallback").translation, "", "voice replacement waits for the saved message translation lookup");
+finishVoiceMatch("Hello");
+await flush();
+assert.equal(root.__whatrustVoiceReplacement(voiceMessageId, "Olá", "fallback").translation, "Hello", "a verified message translation takes priority over the transcript translation");
+assert.equal(root.__whatrustVoiceReplacement(voiceMessageId, "Changed", "fallback").translation, "", "a changed transcript invalidates the previous lookup");
+finishVoiceMatch(null);
+await flush();
+assert.equal(root.__whatrustVoiceReplacement(voiceMessageId, "Changed", "   ").translation, "", "a blank voice translation never hides the transcript");
+assert.equal(root.__whatrustVoiceReplacement(voiceMessageId, "Changed", "Updated translation").translation, "Updated translation", "a valid transcript translation is used when no matching message translation exists");
+const storedVoiceRow = new Element("div");
+storedVoiceRow.setAttribute("data-id", voiceMessageId);
+main.querySelectorAll = () => [storedVoiceRow];
+root.WPP.chat.getActiveChat = () => ({ id: { _serialized: activeChat }, msgs: { models: [{ id: { id: "0123456789ABCDEF", _serialized: voiceMessageId }, type: "ptt" }] } });
+const savedVoiceReads = [];
+root.__whatrustShowStoredVoice = (id, row, required) => savedVoiceReads.push({ id, row, required });
+root.__TAURI__.core.invoke = () => Promise.resolve({});
+api.paintSavedTranslations();
+api.paintSavedTranslations();
+assert.equal(savedVoiceReads.length, 1, "a voice note is checked for a saved transcript translation once per chat visit");
+assert.equal(savedVoiceReads[0].id, voiceMessageId);
+assert.equal(savedVoiceReads[0].required, false, "a missing saved translation does not force a transcript to appear");
+const bareVoiceRow = new Element("div");
+bareVoiceRow.setAttribute("data-id", "BAREVOICE1234567");
+bareVoiceRow.querySelector = selector => selector.includes("audio-play") ? {} : null;
+main.querySelectorAll = () => [bareVoiceRow];
+root.WPP.chat.getActiveChat = () => ({ id: { _serialized: activeChat }, msgs: { models: [] } });
+root.__whatrustVoiceMessageId = () => "true_10@c.us_BAREVOICE1234567";
+api.paintSavedTranslations();
+assert.equal(savedVoiceReads.at(-1).id, "true_10@c.us_BAREVOICE1234567", "a bare voice row is recovered even without a loaded message model");
+delete root.__whatrustVoiceMessageId;
+delete root.__whatrustShowStoredVoice;
+let outgoingChecks = 0;
+root.__TAURI__.core.invoke = cmd => {
+  if (cmd === "matching_translation") { outgoingChecks++; return Promise.resolve("Hello"); }
+  return Promise.resolve({});
+};
+const outgoingVoiceId = "true_10@c.us_ABCDEF1234567890_out";
+root.__whatrustVoiceReplacement(outgoingVoiceId, "Olá", "");
+await flush();
+root.__whatrustTranslationChanged(activeChat, "true_10@c.us_ABCDEF1234567890", "Updated");
+root.__whatrustVoiceReplacement(outgoingVoiceId, "Olá", "");
+assert.equal(outgoingChecks, 2, "a new outgoing translation invalidates checks made with a suffixed voice ID");
+const replacementVoiceRow = new Element("div");
+replacementVoiceRow.setAttribute("data-id", voiceMessageId);
+root.WPP.chat.getActiveChat = () => ({ id: { _serialized: activeChat }, msgs: { models: [{ id: { id: raceToken }, type: "ptt" }] } });
+api.paintTranslation(replacementVoiceRow, activeChat, raceToken, "Could not translate", true);
+assert.equal(replacementVoiceRow.children[0].children[0].textContent, "Could not translate", "voice translation errors remain visible in replacement mode");
 console.log("message menu lifecycle passed");

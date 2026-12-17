@@ -51,6 +51,42 @@ CREATE TABLE IF NOT EXISTS message_summary (
   summary TEXT NOT NULL,
   PRIMARY KEY(chat, token)
 );
+CREATE TABLE IF NOT EXISTS message_translation (
+  chat TEXT NOT NULL,
+  token TEXT NOT NULL,
+  source_hash TEXT NOT NULL,
+  target TEXT NOT NULL,
+  translation TEXT NOT NULL,
+  PRIMARY KEY(chat, token)
+);
+CREATE TABLE IF NOT EXISTS auto_translate_chat (
+  chat TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  offered INTEGER NOT NULL DEFAULT 0,
+  since_ms INTEGER NOT NULL DEFAULT 0,
+  generation INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS auto_translate_job (
+  chat TEXT NOT NULL,
+  token TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  source_hash TEXT NOT NULL,
+  target TEXT NOT NULL,
+  state TEXT NOT NULL,
+  claimed_ms INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(chat, token)
+);
+CREATE TABLE IF NOT EXISTS auto_translate_scan (
+  chat TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL,
+  before_id TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_translate_boundary (
+  chat TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  token TEXT NOT NULL,
+  PRIMARY KEY(chat, generation, token)
+);
 ";
 
 #[derive(Clone, Debug)]
@@ -495,6 +531,350 @@ pub fn save_summary(
     Ok(())
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct AutoTranslateChat {
+    pub enabled: bool,
+    pub offered: bool,
+    pub since_ms: u64,
+    pub generation: u64,
+    pub cursor: Option<String>,
+}
+
+pub fn auto_translate_chat(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+) -> Result<AutoTranslateChat, String> {
+    let conn = open_account(dir, account)?;
+    conn.query_row(
+        "SELECT enabled, offered, since_ms, generation, (SELECT before_id FROM auto_translate_scan WHERE chat = auto_translate_chat.chat AND generation = auto_translate_chat.generation) FROM auto_translate_chat WHERE chat = ?1",
+        [chat],
+        |row| {
+            Ok(AutoTranslateChat {
+                enabled: row.get(0)?,
+                offered: row.get(1)?,
+                since_ms: row.get(2)?,
+                generation: row.get(3)?,
+                cursor: row.get(4)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(|e| e.to_string())
+    .map(|state| {
+        state.unwrap_or(AutoTranslateChat {
+            enabled: false,
+            offered: false,
+            since_ms: 0,
+            generation: 0,
+            cursor: None,
+        })
+    })
+}
+
+pub fn auto_translate_enabled_chats(
+    dir: &Path,
+    account: &str,
+) -> Result<BTreeMap<String, AutoTranslateChat>, String> {
+    let conn = open_account(dir, account)?;
+    let mut stmt = conn.prepare("SELECT chat, enabled, offered, since_ms, generation, (SELECT before_id FROM auto_translate_scan WHERE chat = auto_translate_chat.chat AND generation = auto_translate_chat.generation) FROM auto_translate_chat WHERE enabled = 1")
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                AutoTranslateChat {
+                    enabled: row.get(1)?,
+                    offered: row.get(2)?,
+                    since_ms: row.get(3)?,
+                    generation: row.get(4)?,
+                    cursor: row.get(5)?,
+                },
+            ))
+        })
+        .map_err(|e| e.to_string())?;
+    let mut result = BTreeMap::new();
+    for row in rows {
+        let (chat, state) = row.map_err(|e| e.to_string())?;
+        result.insert(chat, state);
+    }
+    Ok(result)
+}
+
+pub fn set_auto_translate_chat(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    enabled: Option<bool>,
+    offered: bool,
+    now: u64,
+    boundary_ids: &[String],
+) -> Result<AutoTranslateChat, String> {
+    let mut conn = open_account(dir, account)?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let was_enabled: bool = tx
+        .query_row(
+            "SELECT enabled FROM auto_translate_chat WHERE chat = ?1",
+            [chat],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+    tx.execute(
+        "INSERT INTO auto_translate_chat(chat, enabled, offered, since_ms, generation)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(chat) DO UPDATE SET
+           offered = MAX(offered, excluded.offered),
+           since_ms = CASE WHEN ?6 IS NOT NULL AND enabled != ?2 AND ?2 THEN ?4 ELSE since_ms END,
+           generation = CASE WHEN ?6 IS NOT NULL AND enabled != ?2 THEN generation + 1 ELSE generation END,
+           enabled = CASE WHEN ?6 IS NULL THEN enabled ELSE ?2 END",
+        params![chat, enabled.unwrap_or(false), offered, if enabled == Some(true) { now } else { 0 }, u64::from(enabled == Some(true)), enabled],
+    ).map_err(|e| e.to_string())?;
+    if enabled == Some(true) && !was_enabled {
+        let generation: u64 = tx
+            .query_row(
+                "SELECT generation FROM auto_translate_chat WHERE chat = ?1",
+                [chat],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM auto_translate_boundary WHERE chat = ?1 AND generation != ?2",
+            params![chat, generation],
+        )
+        .map_err(|e| e.to_string())?;
+        for id in boundary_ids {
+            tx.execute("INSERT OR IGNORE INTO auto_translate_boundary(chat, generation, token) VALUES (?1, ?2, ?3)", params![chat, generation, token_of(id)?]).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    auto_translate_chat(dir, account, chat)
+}
+
+pub fn auto_translate_eligible(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    id: &str,
+    timestamp_ms: u64,
+) -> Result<bool, String> {
+    let conn = open_account(dir, account)?;
+    let token = token_of(id)?;
+    conn.query_row(
+        "SELECT enabled = 1 AND ?3 >= (since_ms / 1000 * 1000) AND NOT EXISTS (
+          SELECT 1 FROM auto_translate_boundary WHERE chat = ?1 AND generation = auto_translate_chat.generation AND token = ?2
+        ) FROM auto_translate_chat WHERE chat = ?1",
+        params![chat, token, timestamp_ms], |row| row.get(0)
+    ).optional().map(|value| value.unwrap_or(false)).map_err(|e| e.to_string())
+}
+
+pub fn set_auto_translate_cursor(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    generation: u64,
+    before_id: Option<&str>,
+) -> Result<(), String> {
+    let conn = open_account(dir, account)?;
+    if let Some(id) = before_id {
+        token_of(id)?;
+        conn.execute("INSERT INTO auto_translate_scan(chat, generation, before_id)
+          SELECT ?1, ?2, ?3 WHERE EXISTS (SELECT 1 FROM auto_translate_chat WHERE chat = ?1 AND enabled = 1 AND generation = ?2)
+          ON CONFLICT(chat) DO UPDATE SET generation = excluded.generation, before_id = excluded.before_id",
+          params![chat, generation, id]).map_err(|e| e.to_string())?;
+    } else {
+        conn.execute(
+            "DELETE FROM auto_translate_scan WHERE chat = ?1 AND generation = ?2",
+            params![chat, generation],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn claim_auto_translation(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    id: &str,
+    generation: u64,
+    source_hash: &str,
+    target: &str,
+    now: u64,
+) -> Result<bool, String> {
+    let conn = open_account(dir, account)?;
+    let token = token_of(id)?;
+    let count = conn.execute(
+        "INSERT INTO auto_translate_job(chat, token, generation, source_hash, target, state, claimed_ms)
+         SELECT ?1, ?2, ?3, ?4, ?5, 'running', ?6
+         WHERE EXISTS (SELECT 1 FROM auto_translate_chat WHERE chat = ?1 AND enabled = 1 AND generation = ?3)
+           AND NOT EXISTS (SELECT 1 FROM message_translation WHERE chat = ?1 AND token = ?2 AND source_hash = ?4 AND target = ?5)
+         ON CONFLICT(chat, token) DO UPDATE SET generation = excluded.generation,
+           source_hash = excluded.source_hash, target = excluded.target, state = 'running', claimed_ms = excluded.claimed_ms
+         WHERE auto_translate_job.generation != excluded.generation
+           OR auto_translate_job.source_hash != excluded.source_hash
+           OR (auto_translate_job.state = 'running' AND auto_translate_job.claimed_ms < ?7)",
+        params![chat, token, generation, source_hash, target, now, now.saturating_sub(120_000)],
+    ).map_err(|e| e.to_string())?;
+    Ok(count == 1)
+}
+
+pub fn finish_auto_translation(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    id: &str,
+    generation: u64,
+    source_hash: &str,
+    target: &str,
+    claim_ms: u64,
+    translation: Option<&str>,
+) -> Result<bool, String> {
+    let mut conn = open_account(dir, account)?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let token = token_of(id)?;
+    let changed = tx.execute(
+        "UPDATE auto_translate_job SET state = 'done', claimed_ms = 0 WHERE chat = ?1 AND token = ?2 AND generation = ?3 AND source_hash = ?4 AND target = ?5 AND state = 'running' AND claimed_ms = ?6
+         AND EXISTS (SELECT 1 FROM auto_translate_chat WHERE chat = ?1 AND enabled = 1 AND generation = ?3)",
+        params![chat, token, generation, source_hash, target, claim_ms],
+    ).map_err(|e| e.to_string())?;
+    if changed == 1 {
+        if let Some(text) = translation {
+            tx.execute("INSERT INTO message_translation(chat, token, source_hash, target, translation) VALUES (?1, ?2, ?3, ?4, ?5)
+                ON CONFLICT(chat, token) DO UPDATE SET source_hash=excluded.source_hash, target=excluded.target, translation=excluded.translation",
+                params![chat, token, source_hash, target, text]).map_err(|e| e.to_string())?;
+        }
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+    Ok(changed == 1)
+}
+
+pub fn release_auto_translation(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    id: &str,
+    generation: u64,
+    source_hash: &str,
+    target: &str,
+    claim_ms: u64,
+) -> Result<(), String> {
+    let conn = open_account(dir, account)?;
+    conn.execute("DELETE FROM auto_translate_job WHERE chat = ?1 AND token = ?2 AND generation = ?3 AND source_hash = ?4 AND target = ?5 AND state = 'running' AND claimed_ms = ?6",
+        params![chat, token_of(id)?, generation, source_hash, target, claim_ms]).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+pub fn save_message_translation(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    id: &str,
+    source_hash: &str,
+    target: &str,
+    translation: &str,
+) -> Result<(), String> {
+    let token = token_of(id)?;
+    let conn = open_account(dir, account)?;
+    conn.execute(
+        "INSERT INTO message_translation(chat, token, source_hash, target, translation)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(chat, token) DO UPDATE SET source_hash = excluded.source_hash,
+         target = excluded.target, translation = excluded.translation",
+        params![chat, token, source_hash, target, translation],
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
+pub fn matching_message_translation(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    id: &str,
+    source_hash: &str,
+    target: &str,
+) -> Result<Option<String>, String> {
+    let path = db_path(dir, account)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = open_path(&path)?;
+    let (token, alternate) = translation_tokens(id)?;
+    conn.query_row(
+        "SELECT translation FROM message_translation WHERE chat = ?1 AND (token = ?2 OR token = ?3) AND source_hash = ?4 AND target = ?5 ORDER BY token = ?2 DESC LIMIT 1",
+        params![chat, token, alternate, source_hash, target],
+        |row| row.get(0),
+    ).optional().map_err(|err| err.to_string())
+}
+
+/// Return a saved translation only when it was made from this exact source.
+pub fn source_matched_translation(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    id: &str,
+    source_hash: &str,
+) -> Result<Option<String>, String> {
+    let path = db_path(dir, account)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let conn = open_path(&path)?;
+    let (token, alternate) = translation_tokens(id)?;
+    conn.query_row(
+        "SELECT translation FROM message_translation WHERE chat = ?1 AND (token = ?2 OR token = ?3) AND source_hash = ?4 ORDER BY token = ?2 DESC LIMIT 1",
+        params![chat, token, alternate, source_hash],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(|err| err.to_string())
+}
+
+// WA-JS has returned an `_out` suffix for some outgoing message IDs even
+// though the corresponding WhatsApp row uses the unsuffixed ID.
+fn translation_tokens(id: &str) -> Result<(String, String), String> {
+    let token = token_of(id)?;
+    let alternate = if id.starts_with("true_") {
+        match token.strip_suffix("_out") {
+            Some(base) => base.to_owned(),
+            None => format!("{token}_out"),
+        }
+    } else {
+        token.clone()
+    };
+    Ok((token, alternate))
+}
+
+pub fn message_translations(
+    dir: &Path,
+    account: &str,
+    chat: &str,
+    ids: &[String],
+) -> Result<BTreeMap<String, String>, String> {
+    let path = db_path(dir, account)?;
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let conn = open_path(&path)?;
+    let mut stmt = conn
+        .prepare("SELECT translation FROM message_translation WHERE chat = ?1 AND (token = ?2 OR token = ?3) ORDER BY token = ?2 DESC LIMIT 1")
+        .map_err(|err| err.to_string())?;
+    let mut found = BTreeMap::new();
+    for id in ids {
+        let (token, alternate) = translation_tokens(id)?;
+        let translation: Option<String> = stmt
+            .query_row(params![chat, token, alternate], |row| row.get(0))
+            .optional()
+            .map_err(|err| err.to_string())?;
+        if let Some(translation) = translation {
+            found.insert(token, translation);
+        }
+    }
+    Ok(found)
+}
+
 pub fn save_message_summary(
     dir: &Path,
     account: &str,
@@ -854,6 +1234,279 @@ mod tests {
             at_ms: at,
             media: "voice",
         }
+    }
+
+    #[test]
+    fn opt_in_boundary_and_catchup_cursor_survive_restart() {
+        let dir = scratch();
+        let chat = "1555@c.us";
+        let old = "false_1555@c.us_OLDMESSAGE000001";
+        let new = "false_1555@c.us_NEWMESSAGE000001";
+        let state = set_auto_translate_chat(
+            &dir,
+            "default",
+            chat,
+            Some(true),
+            true,
+            12_345,
+            &[old.into()],
+        )
+        .unwrap();
+        assert!(!auto_translate_eligible(&dir, "default", chat, old, 12_000).unwrap());
+        assert!(auto_translate_eligible(&dir, "default", chat, new, 12_000).unwrap());
+        assert!(!auto_translate_eligible(&dir, "default", chat, new, 11_000).unwrap());
+        set_auto_translate_cursor(&dir, "default", chat, state.generation, Some(new)).unwrap();
+        let reloaded = auto_translate_enabled_chats(&dir, "default").unwrap();
+        assert_eq!(reloaded[chat].cursor.as_deref(), Some(new));
+        set_auto_translate_chat(&dir, "default", chat, Some(false), true, 13_000, &[]).unwrap();
+        let next =
+            set_auto_translate_chat(&dir, "default", chat, Some(true), true, 14_000, &[]).unwrap();
+        assert_eq!(next.cursor, None);
+        set_auto_translate_cursor(&dir, "default", chat, state.generation, Some(old)).unwrap();
+        assert_eq!(
+            auto_translate_chat(&dir, "default", chat).unwrap().cursor,
+            None
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn automatic_translation_claims_are_scoped_and_respect_opt_out() {
+        let dir = scratch();
+        let chat = "1555@c.us";
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let state =
+            set_auto_translate_chat(&dir, "default", chat, Some(true), true, 100, &[]).unwrap();
+        assert!(state.enabled);
+        assert_eq!(state.since_ms, 100);
+        assert!(claim_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "English",
+            110
+        )
+        .unwrap());
+        assert!(!claim_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "English",
+            111
+        )
+        .unwrap());
+        set_auto_translate_chat(&dir, "default", chat, Some(false), true, 112, &[]).unwrap();
+        assert!(!finish_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "English",
+            110,
+            Some("Hi")
+        )
+        .unwrap());
+        let state =
+            set_auto_translate_chat(&dir, "default", chat, Some(true), true, 120, &[]).unwrap();
+        assert_eq!(state.since_ms, 120);
+        assert!(claim_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "English",
+            121
+        )
+        .unwrap());
+        assert!(finish_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "English",
+            121,
+            Some("Hi")
+        )
+        .unwrap());
+        assert!(
+            !claim_auto_translation(
+                &dir,
+                "default",
+                chat,
+                id,
+                state.generation,
+                "a",
+                "Spanish",
+                123
+            )
+            .unwrap(),
+            "changing target does not retranslate a completed message"
+        );
+        assert!(!claim_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "English",
+            122
+        )
+        .unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_automatic_claim_cannot_finish_or_release_its_replacement() {
+        let dir = scratch();
+        let chat = "1555@c.us";
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let state =
+            set_auto_translate_chat(&dir, "default", chat, Some(true), true, 1, &[]).unwrap();
+        assert!(claim_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "hash",
+            "English",
+            100
+        )
+        .unwrap());
+        assert!(claim_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "hash",
+            "English",
+            120_101
+        )
+        .unwrap());
+        assert!(!finish_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "hash",
+            "English",
+            100,
+            Some("old")
+        )
+        .unwrap());
+        release_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "hash",
+            "English",
+            100,
+        )
+        .unwrap();
+        assert!(finish_auto_translation(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "hash",
+            "English",
+            120_101,
+            Some("new")
+        )
+        .unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn outgoing_translation_finds_legacy_suffixed_message_id() {
+        let dir = scratch();
+        let chat = "1555@c.us";
+        let old_id = "true_1555@c.us_ABCDEFGHIJKLMNOP_out";
+        let row_id = "true_1555@c.us_ABCDEFGHIJKLMNOP";
+        save_message_translation(&dir, "default", chat, old_id, "hash", "English", "Hello")
+            .unwrap();
+        let found = message_translations(&dir, "default", chat, &[row_id.to_string()]).unwrap();
+        assert_eq!(found.get("ABCDEFGHIJKLMNOP").map(String::as_str), Some("Hello"));
+        assert_eq!(
+            source_matched_translation(&dir, "default", chat, row_id, "hash").unwrap().as_deref(),
+            Some("Hello")
+        );
+        assert!(source_matched_translation(&dir, "default", chat, row_id, "changed")
+            .unwrap()
+            .is_none());
+        assert!(message_translations(
+            &dir,
+            "default",
+            chat,
+            &["false_1555@c.us_ABCDEFGHIJKLMNOP".to_string()]
+        )
+        .unwrap()
+        .is_empty());
+        save_message_translation(&dir, "default", chat, row_id, "new-hash", "English", "Updated")
+            .unwrap();
+        assert_eq!(
+            source_matched_translation(&dir, "default", chat, old_id, "new-hash")
+                .unwrap()
+                .as_deref(),
+            Some("Updated")
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn message_translations_are_scoped_to_account_and_chat() {
+        let dir = scratch();
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let ids = vec!["ABCDEFGHIJKLMNOP".to_string()];
+        save_message_translation(&dir, "default", "1555@c.us", id, "hash", "English", "Hello")
+            .unwrap();
+        assert_eq!(
+            source_matched_translation(&dir, "default", "1555@c.us", id, "hash")
+                .unwrap()
+                .as_deref(),
+            Some("Hello")
+        );
+        assert!(source_matched_translation(&dir, "default", "1555@c.us", id, "edited")
+            .unwrap()
+            .is_none());
+        assert!(source_matched_translation(&dir, "acct-1", "1555@c.us", id, "hash")
+            .unwrap()
+            .is_none());
+        assert!(source_matched_translation(&dir, "default", "1666@c.us", id, "hash")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            message_translations(&dir, "default", "1555@c.us", &ids)
+                .unwrap()
+                .get("ABCDEFGHIJKLMNOP")
+                .map(String::as_str),
+            Some("Hello")
+        );
+        assert!(message_translations(&dir, "default", "1666@c.us", &ids)
+            .unwrap()
+            .is_empty());
+        assert!(message_translations(&dir, "acct-1", "1555@c.us", &ids)
+            .unwrap()
+            .is_empty());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

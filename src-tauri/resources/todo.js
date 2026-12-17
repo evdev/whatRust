@@ -3495,7 +3495,10 @@
       var id = msg && msg.id;
       var bare = id && typeof id.id === "string" ? id.id : "";
       var serialized = serializedOf(id);
-      if (bare === token || (serialized && messageToken(serialized) === token)) return msg;
+      var serializedToken = serialized && messageToken(serialized);
+      if (bare === token || serializedToken === token) return msg;
+      if ((id && id.fromMe || serialized.indexOf("true_") === 0)
+          && (bare === token + "_out" || serializedToken === token + "_out")) return msg;
     }
     return null;
   }
@@ -3605,6 +3608,7 @@
 
   function menuLabel(action) {
     if (action === "summarize") return L("Resumir", "Summarize");
+    if (action === "translate") return L("Traduzir", "Translate");
     if (action === "add") return L("Adicionar à lista de tarefas", "Add to To-Do");
     if (action === "remind") return L("Lembrar desta mensagem…", "Remind me about this…");
     if (action === "open") return L("Abrir na lista de tarefas", "Open in To-Do");
@@ -3643,7 +3647,7 @@
     var tasks = matches.filter(isTask);
     var watches = matches.filter(isWatch);
     var actions = menuActions(tasks[0], watches[0], mine);
-    if (extract && (extract.kind === "text" || extract.kind === "voice" || extract.kind === "other")) actions.unshift("summarize");
+    if (extract && (extract.kind === "text" || extract.kind === "voice" || extract.kind === "other")) actions.unshift("summarize", "translate");
     if (root.__wrAttention) actions.push("attention");
     return actions.flatMap(function (action) {
       var isTaskAction = action === "open" || action === "complete";
@@ -3661,14 +3665,14 @@
   function runMenuAction(action, extract, existing) {
     var nativeMenu = menuFound && locateMenu();
     stopMenuWatch();
-    if (nativeMenu && action === "summarize" && document.body && typeof MouseEvent === "function") {
+    if (nativeMenu && (action === "summarize" || action === "translate") && document.body && typeof MouseEvent === "function") {
       // An Escape at document level can close the conversation after WhatsApp
       // has already closed its menu. An outside press only dismisses the menu.
       var OutsideEvent = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
       document.body.dispatchEvent(new OutsideEvent("pointerdown", { bubbles: true, button: 0 }));
       document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
       document.body.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }));
-    } else if (nativeMenu && action !== "summarize" && typeof KeyboardEvent === "function") {
+    } else if (nativeMenu && action !== "summarize" && action !== "translate" && typeof KeyboardEvent === "function") {
       closingNativeMenu = true;
       try {
         document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
@@ -3676,6 +3680,7 @@
       } finally { closingNativeMenu = false; }
     }
     if (action === "summarize") withExtract(extract, summarizeMessage);
+    else if (action === "translate") withExtract(extract, translateMessage);
     else if (action === "add") withExtract(extract, function (next) { addExtract(next, null); });
     else if (action === "remind") withExtract(extract, function (next) { addExtract(next, { remind: true }); });
     else if (action === "waiting" || action === "owe") withExtract(extract, function (next) { addWatch(next, action); });
@@ -3702,6 +3707,376 @@
   var deferredInlineSummaries = Object.create(null);
   var inlineSummaryRetryAt = 0;
   var inlineSummaryFailures = 0;
+  var translationChat = "";
+  var translationCache = Object.create(null);
+  var translationPending = Object.create(null);
+  var replacementPreference = false;
+  var replacementPrefsReady = false;
+  var replacementPrefsRevision = 0;
+  var replacementChat = "";
+  var replacementEnabled = false;
+  var replacementChecks = Object.create(null);
+  var replacementVisit = 0;
+  var refreshVoiceForVisit = false;
+  var activeTranslationPopover = null;
+
+  function closeTranslationPopover() {
+    if (activeTranslationPopover) activeTranslationPopover.style.display = "none";
+    activeTranslationPopover = null;
+  }
+
+  // Settings can change while a chat is open. Apply them on the next visit.
+  root.__whatrustReplacementPrefs = function (prefs) {
+    replacementPrefsRevision++;
+    replacementPreference = !!(prefs && prefs.replace_original);
+    if (!replacementPrefsReady) {
+      replacementEnabled = replacementPreference;
+      replacementPrefsReady = true;
+      refreshVoiceForVisit = true;
+      schedule();
+    }
+  };
+  var initialReplacementPrefsRevision = replacementPrefsRevision;
+  invoke("voice_prefs").then(function (prefs) {
+    if (replacementPrefsRevision === initialReplacementPrefsRevision) root.__whatrustReplacementPrefs(prefs);
+  }).catch(function () {});
+
+  function updateReplacementChat(chat) {
+    if (replacementChat === chat) return;
+    replacementChat = chat;
+    replacementVisit++;
+    replacementEnabled = replacementPreference;
+    replacementChecks = Object.create(null);
+    if (typeof root.__whatrustResetStoredVoiceChecks === "function") root.__whatrustResetStoredVoiceChecks();
+    refreshVoiceForVisit = true;
+    closeTranslationPopover();
+  }
+  root.__whatrustReplacementChatChanged = function (id) {
+    updateReplacementChat(normalizeChatId(id));
+    schedule();
+  };
+
+  function translationCheckToken(id) {
+    var token = messageToken(id);
+    return /^true_/.test(id) && /_out$/.test(token) ? token.slice(0, -4) : token;
+  }
+
+  root.__whatrustVoiceReplacement = function (id, original, fallback) {
+    var chat = openChatId();
+    updateReplacementChat(chat);
+    var messageChat = normalizeChatId(id);
+    if (!replacementEnabled || !chat || !original || (messageChat && messageChat !== chat)) return { enabled: false };
+    var key = chat + "\n" + translationCheckToken(id);
+    var check = replacementChecks[key];
+    if (!check || check.source !== original) {
+      check = replacementChecks[key] = { source: original, translation: null };
+      invoke("matching_translation", { chatId: chat, id: id, text: original }).then(function (result) {
+        if (replacementChecks[key] !== check) return;
+        check.translation = result || "";
+        if (typeof root.__whatrustRepaintVoice === "function") root.__whatrustRepaintVoice(id);
+      }).catch(function () { if (replacementChecks[key] === check) delete replacementChecks[key]; });
+    }
+    if (check.translation === null) return { enabled: true, translation: "" };
+    var value = check.translation || "";
+    if (!value.trim() || value.trim() === original.trim()) value = fallback || "";
+    if (!value.trim() || value.trim() === original.trim() || new TextEncoder().encode(original).length > 20000) value = "";
+    return { enabled: true, translation: value };
+  };
+
+  function translationBubbleWidth(row) {
+    if (!row || typeof row.querySelector !== "function") return 0;
+    var rowWidth = typeof row.getBoundingClientRect === "function" ? row.getBoundingClientRect().width : 0;
+    var selectors = ['[data-testid="msg-container"]', ".message-in", ".message-out", ".copyable-text"];
+    for (var i = 0; i < selectors.length; i++) {
+      var bubble = row.querySelector(selectors[i]);
+      if (!bubble || typeof bubble.getBoundingClientRect !== "function") continue;
+      var width = bubble.getBoundingClientRect().width;
+      if (width > 0 && (!rowWidth || width < rowWidth)) return Math.ceil(width);
+    }
+    return 0;
+  }
+
+  function translationRowId(row, chat) {
+    var id = attr(row, "data-id");
+    if (/^(?:true|false)_/.test(id)) return id;
+    var recovered = typeof root.__whatrustVoiceMessageId === "function" ? root.__whatrustVoiceMessageId(row) : "";
+    var recoveredToken = messageToken(recovered);
+    if (normalizeChatId(recovered) === chat && (recoveredToken === id || recoveredToken === id + "_out")) {
+      return (recovered.indexOf("true_") === 0 ? "true_" : "false_") + chat + "_" + id;
+    }
+    var model = loadedMessage(id);
+    var mine = model && model.id && typeof model.id.fromMe === "boolean" ? model.id.fromMe : messageOutgoing(row, id);
+    return (mine ? "true_" : "false_") + chat + "_" + id;
+  }
+
+  function restoreTranslationOriginal(card) {
+    var original = card && card._wrOriginal;
+    if (original) {
+      original.style.display = card._wrOriginalDisplay || "";
+      card._wrOriginal = null;
+    }
+  }
+
+  function messageNodeText(node) {
+    if (!node) return "";
+    if (node.nodeType === 3) return node.nodeValue || "";
+    if (tagIs(node, "img")) return attr(node, "data-plain-text") || attr(node, "alt");
+    if (tagIs(node, "br")) return "\n";
+    if (!node.childNodes) return String(node.textContent || "");
+    var text = "";
+    for (var i = 0; i < node.childNodes.length; i++) text += messageNodeText(node.childNodes[i]);
+    return text;
+  }
+
+  function replacementSource(row, token) {
+    var msg = loadedMessage(token);
+    if (!msg) return null;
+    var attrs = msg && msg.attributes || {};
+    var type = msg && (msg.type || attrs.type);
+    if (type !== "chat" && type !== "text") return null;
+    var text = String(msg.body || attrs.body || "");
+    var nodes = row.querySelectorAll ? row.querySelectorAll(".selectable-text") : [];
+    if (!nodes.length && row.querySelector) {
+      var first = row.querySelector(".selectable-text");
+      if (first) nodes = [first];
+    }
+    var match = null;
+    for (var i = 0; i < nodes.length; i++) {
+      if (!text || messageNodeText(nodes[i]) !== text) continue;
+      if (match) return null;
+      match = nodes[i];
+    }
+    return match ? { text: text, node: match } : null;
+  }
+
+  function verifiedReplacement(row, chat, token, text) {
+    var source = replacementSource(row, token);
+    if (!source || !text || !text.trim() || text.trim() === source.text.trim()) return null;
+    var key = chat + "\n" + token;
+    var check = replacementChecks[key];
+    if (!check || check.source !== source.text) {
+      check = replacementChecks[key] = { source: source.text, translation: null };
+      invoke("matching_translation", { chatId: chat, id: translationRowId(row, chat), text: source.text }).then(function (result) {
+        if (replacementChecks[key] !== check) return;
+        check.translation = result || "";
+        schedule();
+      }).catch(function () { if (replacementChecks[key] === check) delete replacementChecks[key]; });
+    }
+    if (check.translation !== text) return null;
+    return source;
+  }
+
+  function addOriginalPopover(card, source) {
+    var popup = el("div", source.text);
+    popup.setAttribute("dir", "auto");
+    popup.style.cssText = "display:none;position:fixed;z-index:10000;min-width:180px;max-width:min(360px,80vw);max-height:40vh;overflow:auto;padding:8px 10px;border-radius:8px;background:#fff;color:#222;box-shadow:0 3px 14px #0005;white-space:pre-wrap;overflow-wrap:anywhere";
+    card.style.position = "relative";
+    card.appendChild(popup);
+    card.onmouseenter = function () {
+      closeTranslationPopover();
+      var rect = card.getBoundingClientRect();
+      popup.style.display = "block";
+      activeTranslationPopover = popup;
+      var bounds = popup.getBoundingClientRect();
+      popup.style.left = Math.max(8, Math.min(rect.left, root.innerWidth - bounds.width - 8)) + "px";
+      popup.style.top = (rect.bottom + bounds.height <= root.innerHeight - 8
+        ? rect.bottom : Math.max(8, rect.top - bounds.height)) + "px";
+    };
+    card.onmouseleave = closeTranslationPopover;
+  }
+  root.__whatrustTranslationPopover = addOriginalPopover;
+
+  function paintTranslation(row, chat, token, text, loading) {
+    if (!row || row.isConnected === false || messageToken(attr(row, "data-id")) !== token || openChatId() !== chat) return;
+    var rowChat = normalizeChatId(attr(row, "data-id"));
+    if (rowChat && rowChat !== chat) return;
+    var model = loadedMessage(token);
+    var kind = model && (model.type || (model.attributes && model.attributes.type));
+    if (!kind && row.querySelector && row.querySelector('[data-wr-voice], [data-icon="audio-play"], [data-testid="audio-player"]')) kind = "audio";
+    if (replacementEnabled && !loading && (kind === "ptt" || kind === "audio")) {
+      var oldVoiceCard = row._wrTranslationCard;
+      if (oldVoiceCard && oldVoiceCard.parentNode) oldVoiceCard.parentNode.removeChild(oldVoiceCard);
+      row._wrTranslationCard = null;
+      var voiceId = serializedOf(model && model.id) || translationRowId(row, chat);
+      if (typeof root.__whatrustShowStoredVoice === "function") root.__whatrustShowStoredVoice(voiceId, row, true);
+      return;
+    }
+    var card = row._wrTranslationCard || null;
+    if (card && card.isConnected === false) {
+      restoreTranslationOriginal(card);
+      card = null;
+    }
+    var children = row.children || [];
+    for (var i = 0; i < children.length; i++) {
+      if (attr(children[i], "data-wr-translation")) { card = children[i]; break; }
+    }
+    var source = replacementEnabled && !loading ? verifiedReplacement(row, chat, token, text) : null;
+    if (card) restoreTranslationOriginal(card);
+    if (replacementEnabled && !loading && !source) {
+      if (card && card.parentNode) card.parentNode.removeChild(card);
+      return;
+    }
+    if (!card) {
+      card = el("div");
+      card.setAttribute("role", "status");
+      card.setAttribute("dir", "auto");
+      card.style.cssText = "margin-top:6px;padding:8px 10px;border-radius:8px;background:rgba(180,220,255,0.7);color:#12324a;font:13px/1.4 system-ui;white-space:pre-wrap;overflow-wrap:anywhere;box-sizing:border-box;width:fit-content";
+      card.addEventListener("pointerdown", function (event) { event.stopPropagation(); });
+      card.addEventListener("click", function (event) { event.stopPropagation(); });
+      row.appendChild(card);
+    }
+    if (!replacementEnabled && card.parentNode !== row) {
+      row.appendChild(card);
+      card.style.marginTop = "6px";
+    }
+    if (!replacementEnabled && card._wrPopoverSource) {
+      card._wrPopoverSource = null;
+      card._wrTranslationText = null;
+      card.onmouseenter = null;
+      card.onmouseleave = null;
+    }
+    row._wrTranslationCard = card;
+    card.setAttribute("data-wr-translation", token);
+    card.setAttribute("data-wr-translation-chat", chat);
+    var bubbleWidth = translationBubbleWidth(row);
+    card.style.maxWidth = bubbleWidth ? "min(100%, " + bubbleWidth + "px)" : "min(80%, 32rem)";
+    card.style.marginLeft = messageOutgoing(row, attr(row, "data-id")) ? "auto" : "0";
+    card.style.alignSelf = messageOutgoing(row, attr(row, "data-id")) ? "flex-end" : "flex-start";
+    var labelText = L("Tradução", "Translation");
+    if (card._wrTranslationText !== text || card._wrTranslationLoading !== loading || card._wrTranslationLabel !== labelText) {
+      card.replaceChildren();
+      card._wrPopoverSource = null;
+      if (!loading) {
+        var label = el("div", labelText);
+        label.style.fontStyle = "italic";
+        card.appendChild(label);
+      }
+      card.appendChild(el("div", text));
+      card._wrTranslationText = text;
+      card._wrTranslationLoading = loading;
+      card._wrTranslationLabel = labelText;
+    }
+    if (source) {
+      if (source.node.parentNode && card.parentNode !== source.node.parentNode) {
+        source.node.parentNode.insertBefore(card, source.node.nextSibling);
+        card.style.marginTop = "0";
+      }
+      card._wrOriginal = source.node;
+      card._wrOriginalDisplay = source.node.style.display;
+      source.node.style.display = "none";
+      if (card._wrPopoverSource !== source.text) {
+        var old = card.querySelector && card.querySelector("[data-wr-translation-original]");
+        if (old && old.parentNode) old.parentNode.removeChild(old);
+        addOriginalPopover(card, source);
+        card.lastChild.setAttribute("data-wr-translation-original", "1");
+        card._wrPopoverSource = source.text;
+      }
+    }
+  }
+
+  function paintSavedTranslations() {
+    var main = document.getElementById("main");
+    var chat = openChatId();
+    updateReplacementChat(chat);
+    if (!main || !main.querySelectorAll || !chat) return;
+    if (translationChat !== chat) {
+      translationChat = chat;
+      translationCache = Object.create(null);
+    }
+    var cache = translationCache;
+    var rows = main.querySelectorAll("[data-id]");
+    var ids = [];
+    for (var i = 0; i < rows.length; i++) {
+      var id = attr(rows[i], "data-id");
+      var token = messageToken(id);
+      if (!token || id.length > 180) continue;
+      var prior = rows[i]._wrTranslationCard;
+      if (prior && (attr(prior, "data-wr-translation") !== token || attr(prior, "data-wr-translation-chat") !== chat)) {
+        restoreTranslationOriginal(prior);
+        if (prior.parentNode) prior.parentNode.removeChild(prior);
+        rows[i]._wrTranslationCard = null;
+      }
+      var children = rows[i].children || [];
+      for (var j = children.length - 1; j >= 0; j--) {
+        var saved = attr(children[j], "data-wr-translation");
+        if (saved && (saved !== token || attr(children[j], "data-wr-translation-chat") !== chat) && children[j].parentNode) { restoreTranslationOriginal(children[j]); children[j].parentNode.removeChild(children[j]); }
+      }
+      var rowChat = normalizeChatId(id);
+      if (rowChat && rowChat !== chat) continue;
+      if (typeof root.__whatrustPruneVoiceRow === "function") root.__whatrustPruneVoiceRow(rows[i]);
+      var storedVisitKey = replacementVisit + "\n" + token;
+      if (replacementEnabled && rows[i]._wrStoredVoiceVisit !== storedVisitKey) {
+        var voiceModel = loadedMessage(token);
+        var voiceKind = voiceModel && (voiceModel.type || (voiceModel.attributes && voiceModel.attributes.type));
+        if (!voiceKind && rows[i].querySelector && rows[i].querySelector('[data-wr-voice], [data-icon="audio-play"], [data-testid="audio-player"]')) voiceKind = "audio";
+        if ((voiceKind === "ptt" || voiceKind === "audio") && typeof root.__whatrustShowStoredVoice === "function") {
+          rows[i]._wrStoredVoiceVisit = storedVisitKey;
+          var storedVoiceId = serializedOf(voiceModel && voiceModel.id) || translationRowId(rows[i], chat);
+          root.__whatrustShowStoredVoice(storedVoiceId, rows[i], false);
+        }
+      }
+      if (translationPending[chat + "\n" + token]) continue;
+      if (typeof cache[token] === "string") paintTranslation(rows[i], chat, token, cache[token], false);
+      else if (!(token in cache) && ids.length < 200) { cache[token] = null; ids.push(translationRowId(rows[i], chat)); }
+    }
+    if (!ids.length) return;
+    invoke("message_translations", { chatId: chat, ids: ids }).then(function (found) {
+      if (cache !== translationCache || chat !== translationChat) return;
+      Object.keys(found || {}).forEach(function (token) {
+        if (cache[token] === null && !translationPending[chat + "\n" + token]) cache[token] = found[token];
+      });
+      schedule();
+    }).catch(function () {
+      if (cache !== translationCache || chat !== translationChat) return;
+      ids.forEach(function (id) { var token = messageToken(id); if (cache[token] === null) delete cache[token]; });
+    });
+  }
+
+  function translateMessage(extract) {
+    var chat = chatForMark(extract.chat_id, "");
+    var token = extract.msg_token || messageToken(extract.msg_id);
+    if (!chat || !token || openChatId() !== chat) return;
+    var pendingKey = chat + "\n" + token;
+    if (translationPending[pendingKey]) return;
+    translationPending[pendingKey] = true;
+    var translated = false;
+    paintTranslation(extract.summary_row, chat, token, L("Traduzindo…", "Translating…"), true);
+    var source;
+    if (extract.kind === "voice") {
+      source = typeof root.__whatrustVoiceTranscript === "function"
+        ? root.__whatrustVoiceTranscript(extract.msg_id, extract.summary_row)
+        : Promise.reject(new Error("no_transcript"));
+    } else {
+      source = Promise.resolve(extract.summary_text || extract.snippet || "");
+    }
+    Promise.resolve(source).then(function (text) {
+      if (!text || !text.trim()) throw new Error("no_text");
+      var rowId = extract.summary_row && messageToken(attr(extract.summary_row, "data-id")) === token
+        ? translationRowId(extract.summary_row, chat) : extract.msg_id;
+      return invoke("translate_message", { chatId: chat, id: rowId, text: text });
+    }).then(function (translation) {
+      delete replacementChecks[chat + "\n" + translationCheckToken(extract.msg_id)];
+      if (translationChat === chat) translationCache[token] = translation;
+      paintTranslation(extract.summary_row, chat, token, translation, false);
+      translated = true;
+      if (typeof root.__whatrustOfferAutoTranslate === "function") root.__whatrustOfferAutoTranslate(chat);
+    }).catch(function () {
+      paintTranslation(extract.summary_row, chat, token, L("Não foi possível traduzir. Verifique a transcrição e o provedor de IA.", "Could not translate. Check transcription and the AI provider."), true);
+    }).then(function () {
+      delete translationPending[pendingKey];
+      // The original row may have been recycled while the provider was working.
+      // Repaint the currently visible rows after removing the pending guard.
+      if (translated) schedule();
+    });
+  }
+
+  root.__whatrustTranslationChanged = function (chat, id, translation) {
+    if (chat !== translationChat) return;
+    var token = messageToken(id);
+    delete replacementChecks[chat + "\n" + translationCheckToken(id)];
+    if (token) translationCache[token] = translation;
+    schedule();
+  };
 
   function paintInlineSummary(row, chat, token, value, loading) {
     if (!row || row.isConnected === false || messageToken(attr(row, "data-id")) !== token) return;
@@ -4631,6 +5006,7 @@
   }, true);
 
   document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape") closeTranslationPopover();
     if (closingNativeMenu) return;
     if (event.key === "Escape" && pending) { stopMenuWatch(); return; }
     if (event.key === "Escape" && open) {
@@ -4673,6 +5049,11 @@
       mountRail();
       paintMarkers();
       paintSavedMessageSummaries();
+      paintSavedTranslations();
+      if (refreshVoiceForVisit && typeof root.__whatrustRefreshVoiceReplacement === "function") {
+        refreshVoiceForVisit = false;
+        root.__whatrustRefreshVoiceReplacement();
+      }
       if (open) placePanel();
     }, 200);
   }
@@ -4722,13 +5103,14 @@
 
   function arm() {
     if (!document.documentElement) return;
-    new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+    new MutationObserver(schedule).observe(document.documentElement, { childList: true, characterData: true, subtree: true });
     document.addEventListener("scroll", function (event) {
+      if (activeTranslationPopover && !activeTranslationPopover.contains(event.target)) closeTranslationPopover();
       var menu = pending && locateMenu();
       if (pending && companion && !companion.contains(event.target) && !(menu && menu.contains(event.target))) stopMenuWatch();
       schedule();
     }, true);
-    root.addEventListener("resize", schedule);
+    root.addEventListener("resize", function () { closeTranslationPopover(); schedule(); });
     schedule();
     armThemeWatch();
     refresh();
