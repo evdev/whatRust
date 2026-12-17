@@ -1,0 +1,7 @@
+:root { color-scheme: light dark; font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+* { box-sizing: border-box; }
+html, body { margin: 0; width: 100%; height: 100%; }
+body { display: grid; place-items: center; background: #111b21; color: #e9edef; }
+video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+video[hidden], #status[hidden] { display: none; }
+#status { padding: 16px; text-align: center; }

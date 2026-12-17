@@ -98,6 +98,8 @@ const PAGE_COMMANDS: &[&str] = &[
     "mention_filter",
     "mention_media",
     "mention_heard",
+    "mention_voice_next_done",
+    "mention_video_feed",
     "paste_clipboard",
 ];
 /// Commands only the local settings window may use.
@@ -398,7 +400,15 @@ fn local_windows_keep_exactly_their_own_commands() {
     for cmd in [
         "mention_reply",
         "mention_card",
+        "mention_resize",
+        "mention_video_load",
+        "mention_video_chunk",
+        "mention_video_release",
+        "mention_video_popout",
         "mention_listen",
+        "mention_voice_begin",
+        "mention_voice_stop",
+        "mention_voice_advance",
         "mention_transcript",
         "mention_open",
         "mention_mark_read",
@@ -422,6 +432,26 @@ fn local_windows_keep_exactly_their_own_commands() {
     ));
     assert!(!allowed(&app, "mention-3", local, "mention_media"));
     assert!(!allowed(&app, "mention-3", local, "mention_heard"));
+    assert!(!allowed(
+        &app,
+        "mention-3",
+        local,
+        "mention_voice_next_done"
+    ));
+    assert!(allowed(&app, "wa-default", PAGE, "mention_voice_next_done"));
+    assert!(!allowed(&app, "mention-3", local, "mention_video_feed"));
+    assert!(allowed(&app, "wa-default", PAGE, "mention_video_feed"));
+    for cmd in ["notification_video_info", "notification_video_chunk"] {
+        assert!(allowed(&app, "video-popout-notification-1", local, cmd));
+        assert!(!allowed(&app, "mention-3", local, cmd));
+        assert!(!allowed(&app, "wa-default", PAGE, cmd));
+    }
+    assert!(!allowed(
+        &app,
+        "video-popout-notification-1",
+        local,
+        "mention_video_popout"
+    ));
     assert!(allowed(&app, "wa-default", PAGE, "mention_heard"));
     assert!(!allowed(&app, "settings", local, "mention_reply"));
     assert!(!allowed(&app, "settings", local, "mention_mark_read"));

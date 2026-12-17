@@ -649,6 +649,11 @@
     return type === "ptt" || type === "audio";
   }
 
+  function isVideo(msg) {
+    var type = String(field(msg, "type") || "").toLowerCase();
+    return type === "video" || type === "ptv" || type === "gif";
+  }
+
   function isMedia(msg) {
     var type = String(field(msg, "type") || "").toLowerCase();
     return type === "image" || type === "sticker" || type === "video" || type === "gif"
@@ -665,9 +670,9 @@
 
   function mediaView(msg) {
     if (isVoice(msg)) {
-      var caption = humanText(field(msg, "caption"));
+      var caption = String(field(msg, "caption") || "").trim();
       return {
-        text: nameMentions(msg, caption).slice(0, 500),
+        text: nameMentions(msg, caption),
         preview: "",
         voice: true,
         seconds: voiceSeconds(msg),
@@ -678,8 +683,10 @@
       || dataUrl(field(msg, "thumbnail"))
       || dataUrl(field(media, "preview"))
       || dataUrl(field(media, "thumbnail"));
-    var text = humanText(field(msg, "caption")) || humanText(field(msg, "body"));
-    return { text: nameMentions(msg, text).slice(0, 500), preview: preview, voice: false, seconds: 0 };
+    var rawBody = String(field(msg, "body") || "").trim();
+    var text = String(field(msg, "caption") || "").trim()
+      || (isMedia(msg) ? humanText(rawBody) : (dataUrl(rawBody) ? "" : rawBody));
+    return { text: nameMentions(msg, text), preview: preview, voice: false, seconds: 0 };
   }
 
   function displayFrom(msg, hit) {
@@ -694,6 +701,7 @@
       body: media.text,
       preview: media.preview,
       voice: media.voice,
+      video: isVideo(msg),
       media: !!(media.preview || media.voice || isMedia(msg)),
       seconds: media.seconds,
       at: atMs(msg),
@@ -898,16 +906,16 @@
 
   // The popup asks for the note. WhatsApp already has the file; this only
   // downloads it and hands the bytes back. Eight megabytes is the cap.
-  root.__whatrustMentionListen = function (msgId, label) {
+  root.__whatrustMentionListen = function (msgId, label, request) {
     function fail() {
-      invoke("mention_heard", { label: label, mime: "", data: "" }).catch(function () {});
+      invoke("mention_heard", { label: label, request: request, mime: "", data: "" }).catch(function () {});
     }
     var wpp = root.WPP;
     if (!wpp || !wpp.chat || typeof wpp.chat.downloadMedia !== "function") {
       fail();
       return;
     }
-    Promise.resolve(wpp.chat.downloadMedia(msgId)).then(function (blob) {
+    Promise.resolve().then(function () { return wpp.chat.downloadMedia(msgId); }).then(function (blob) {
       if (!blob || typeof blob.arrayBuffer !== "function") throw new Error("bad_audio");
       var mime = blob.type || "";
       return blob.arrayBuffer().then(function (buffer) {
@@ -916,8 +924,62 @@
     }).then(function (got) {
       var bytes = new Uint8Array(got.buffer);
       if (!bytes.length || bytes.length > 8 * 1024 * 1024) throw new Error("bad_audio");
-      return invoke("mention_heard", { label: label, mime: got.mime, data: bytesToBase64(bytes) });
+      return invoke("mention_heard", { label: label, request: request, mime: got.mime, data: bytesToBase64(bytes) });
     }).catch(function () { fail(); });
+  };
+
+  // Ask WhatsApp for the next actual chat message, including messages that
+  // did not themselves trigger a notification.
+  root.__whatrustMentionNextVoice = async function (chatId, msgId, request) {
+    var next = null;
+    var failed = false;
+    try {
+      var wpp = root.WPP;
+      if (!wpp || !wpp.chat || typeof wpp.chat.getMessages !== "function") throw new Error("unavailable");
+      var candidates = [];
+      for (var attempt = 0; attempt < 3; attempt++) {
+        var messages = await wpp.chat.getMessages(chatId, { count: 1, direction: "after", id: msgId });
+        if (!Array.isArray(messages)) throw new Error("unavailable");
+        candidates = messages.filter(function (item) {
+          var id = messageId(item);
+          return id && messageToken(id) !== messageToken(msgId);
+        });
+        if (candidates.length || attempt === 2) break;
+        // A just-received message can take a moment to enter WhatsApp's index.
+        await new Promise(function (resolve) { setTimeout(resolve, 300); });
+      }
+      var item = candidates[0];
+      if (item && isVoice(item)) {
+        var chat = chatOf(item);
+        if (chat && chat.serialized !== chatId) throw new Error("wrong_chat");
+        var id = messageId(item);
+        var sender = senderOf(item, chat, isGroup(item, chat));
+        var view = displayFrom(item, { chatId: chatId, senderId: sender, msgId: id });
+        next = { msgId: id, chatId: chatId, senderName: view.senderName, body: view.body, seconds: view.seconds, atMs: view.at || 0 };
+      }
+    } catch (_) { failed = true; }
+    await invoke("mention_voice_next_done", { request: request, next: next, failed: failed }).catch(function () {});
+  };
+
+  // Transfer the selected video in bounded chunks so large videos do not
+  // exceed the native bridge's per-message limit.
+  root.__whatrustMentionVideo = async function (msgId, label, request) {
+    var index = 0;
+    try {
+      var wpp = root.WPP;
+      if (!wpp || !wpp.chat || typeof wpp.chat.downloadMedia !== "function") throw new Error("unavailable");
+      var blob = await wpp.chat.downloadMedia(msgId);
+      if (!blob || typeof blob.slice !== "function" || !blob.size) throw new Error("unavailable");
+      if (blob.size > 64 * 1024 * 1024) throw new Error("too_large");
+      var chunk = 384 * 1024;
+      for (var offset = 0; offset < blob.size; offset += chunk) {
+        var bytes = new Uint8Array(await blob.slice(offset, offset + chunk).arrayBuffer());
+        await invoke("mention_video_feed", { label: label, request: request, index: index++, data: bytesToBase64(bytes), done: false });
+      }
+      await invoke("mention_video_feed", { label: label, request: request, index: index, data: "", done: true });
+    } catch (error) {
+      await invoke("mention_video_feed", { label: label, request: request, index: index, data: "", done: false, error: error && error.message === "too_large" ? "too_large" : "unavailable" }).catch(function () {});
+    }
   };
 
   root.__whatrustMentionChatAction = async function (chatId, request, method) {
@@ -967,6 +1029,7 @@
           body: view.body,
           preview: view.preview,
           voice: !!view.voice,
+          video: !!view.video,
           seconds: view.seconds || 0,
           atMs: view.at,
           mentions: !!hit.mentions,

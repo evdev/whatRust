@@ -15,11 +15,13 @@ use tauri::{
     AppHandle, LogicalPosition, LogicalSize, Manager, Monitor, PhysicalPosition, PhysicalSize,
     WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
+pub(crate) mod video;
+pub(crate) mod voice;
 
 pub const POPUP_W: f64 = 368.0;
-pub const POPUP_H: f64 = 332.0;
+pub const POPUP_H: f64 = 100.0;
 const POPUP_MIN_W: f64 = 300.0;
-const POPUP_MIN_H: f64 = 280.0;
+const POPUP_MIN_H: f64 = 40.0;
 const POPUP_GAP: f64 = 8.0;
 const POPUP_MARGIN: f64 = 12.0;
 const POPUP_MAX: usize = 4;
@@ -39,9 +41,15 @@ pub struct Popups {
     inner: Mutex<Inner>,
     pending: Mutex<HashMap<String, PendingReply>>,
     next_reply: AtomicU64,
-    audio: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Result<Heard, String>>>>,
+    audio: Mutex<HashMap<String, PendingAudio>>,
+    next_audio: AtomicU64,
+    voice_next: Mutex<HashMap<String, voice::PendingNext>>,
+    next_voice: AtomicU64,
     chat_actions: Mutex<HashMap<String, ChatActionWait>>,
     next_chat_action: AtomicU64,
+    video: Mutex<HashMap<String, video::VideoTransfer>>,
+    video_windows: Mutex<HashMap<String, video::VideoWindow>>,
+    next_video: AtomicU64,
     filters: Mutex<HashMap<String, FilterWait>>,
     media: Mutex<HashMap<String, OutgoingMedia>>,
 }
@@ -49,6 +57,13 @@ pub struct Popups {
 struct PendingReply {
     request: String,
     tx: tokio::sync::oneshot::Sender<Result<bool, String>>,
+}
+
+struct PendingAudio {
+    request: String,
+    account: String,
+    message: String,
+    tx: tokio::sync::oneshot::Sender<Result<Heard, String>>,
 }
 
 fn take_pending_reply(
@@ -86,6 +101,7 @@ struct FilterWait {
 #[derive(Default)]
 struct Inner {
     next: u64,
+    next_message: u64,
     /// Newest first.
     order: VecDeque<String>,
     cards: HashMap<String, Card>,
@@ -111,6 +127,12 @@ struct Card {
     history: Vec<Held>,
     account_label: String,
     automatic_geometry: Option<PopupGeometry>,
+    manually_resized: bool,
+    pending_resize: Option<PendingPopupResize>,
+    pending_positions: Vec<PhysicalPosition<i32>>,
+    message_order: u64,
+    selection_revision: u64,
+    voice_active: bool,
     chat_id: String,
     msg_id: String,
     chat_name: String,
@@ -118,6 +140,7 @@ struct Card {
     body: String,
     preview: String,
     voice: bool,
+    video: bool,
     seconds: u32,
     at_ms: u64,
     sound: bool,
@@ -132,6 +155,39 @@ struct Card {
 struct PopupGeometry {
     position: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct PendingPopupResize {
+    before: PhysicalSize<u32>,
+    target: PhysicalSize<u32>,
+    moved_before: bool,
+    started: Instant,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ResizeObservation {
+    Waiting,
+    Automatic,
+    Manual,
+}
+
+fn same_size(a: PhysicalSize<u32>, b: PhysicalSize<u32>) -> bool {
+    a.width.abs_diff(b.width) <= 2 && a.height.abs_diff(b.height) <= 2
+}
+
+fn same_position(a: PhysicalPosition<i32>, b: PhysicalPosition<i32>) -> bool {
+    a.x.abs_diff(b.x) <= 2 && a.y.abs_diff(b.y) <= 2
+}
+
+fn observe_resize(pending: PendingPopupResize, actual: PhysicalSize<u32>) -> ResizeObservation {
+    if same_size(actual, pending.target) {
+        ResizeObservation::Automatic
+    } else if same_size(actual, pending.before) {
+        ResizeObservation::Waiting
+    } else {
+        ResizeObservation::Manual
+    }
 }
 
 impl PopupGeometry {
@@ -153,6 +209,7 @@ struct Held {
     body: String,
     preview: String,
     voice: bool,
+    video: bool,
     seconds: u32,
     at_ms: u64,
     account_name: String,
@@ -161,6 +218,7 @@ struct Held {
     direct: bool,
     everyone: bool,
     queued: Instant,
+    order: u64,
 }
 
 #[derive(PartialEq, Eq)]
@@ -173,11 +231,13 @@ enum Release {
 #[derive(Serialize)]
 pub struct CardView {
     msg_id: String,
+    selection_revision: u64,
     chat_name: String,
     sender_name: String,
     body: String,
     preview: String,
     voice: bool,
+    video: bool,
     seconds: u32,
     at_ms: u64,
     account_name: String,
@@ -192,7 +252,9 @@ struct MessageView {
     body: String,
     preview: String,
     voice: bool,
+    video: bool,
     at_ms: u64,
+    later: bool,
 }
 
 #[derive(Serialize)]
@@ -261,6 +323,44 @@ pub fn popup_origin(
     let y = work_y + POPUP_MARGIN + index as f64 * (size.height + POPUP_GAP);
     let bottom = (work_y + work_h - POPUP_MARGIN - size.height).max(work_y);
     (x, y.min(bottom))
+}
+
+fn automatic_popup_height(desired: f64, work_height: f64, frame_height: f64) -> f64 {
+    // Reserve space for margins and gaps so four capped popups can still fit
+    // on a narrow display with only one column.
+    let outer_limit = (work_height - 2.0 * POPUP_MARGIN - 3.0 * POPUP_GAP) / 4.0;
+    desired.min((outer_limit - frame_height).max(POPUP_MIN_H))
+}
+
+fn popup_slots(
+    work: (f64, f64, f64, f64),
+    size: LogicalSize<f64>,
+    occupied: &[(f64, f64, f64, f64)],
+    count: usize,
+) -> Vec<LogicalPosition<f64>> {
+    let (work_x, work_y, work_w, work_h) = work;
+    let rows =
+        ((work_h - 2.0 * POPUP_MARGIN + POPUP_GAP) / (size.height + POPUP_GAP)).max(1.0) as usize;
+    let columns =
+        ((work_w - 2.0 * POPUP_MARGIN + POPUP_GAP) / (size.width + POPUP_GAP)).max(1.0) as usize;
+    let mut available = (0..columns)
+        .flat_map(|col| {
+            let width = work_w - col as f64 * (size.width + POPUP_GAP);
+            (0..rows).map(move |row| popup_origin(work_x, work_y, width, work_h, row, size))
+        })
+        .filter(|&(x, y)| {
+            occupied.iter().all(|&(left, top, right, bottom)| {
+                x + size.width <= left || x >= right || y + size.height <= top || y >= bottom
+            })
+        });
+    (0..count)
+        .map(|index| {
+            let (x, y) = available
+                .next()
+                .unwrap_or_else(|| popup_origin(work_x, work_y, work_w, work_h, index, size));
+            LogicalPosition::new(x, y)
+        })
+        .collect()
 }
 
 pub fn reply_text(raw: &str) -> Result<String, String> {
@@ -655,9 +755,12 @@ fn shown_name(value: &str) -> String {
 
 /// A JPEG thumbnail is base64 with no spaces. It is a picture, not the message.
 fn shown_body(value: &str) -> String {
-    let text = clip(value, 500);
+    let text = value.trim().to_string();
     let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
-    let blob = compact.chars().count() >= 80
+    let blob = ["/9j/", "iVBORw0KGgo", "R0lGOD", "UklGR"]
+        .iter()
+        .any(|prefix| compact.starts_with(prefix))
+        && compact.chars().count() >= 80
         && compact
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '='));
@@ -793,10 +896,13 @@ fn chat_action_script(chat_id: &str, request: &str, action: ChatAction) -> Strin
     format!("window.__whatrustMentionChatAction&&window.__whatrustMentionChatAction({chat},{request},'{method}')")
 }
 
-fn listen_script(msg_id: &str, label: &str) -> String {
+fn listen_script(msg_id: &str, label: &str, request: &str) -> String {
     let msg = serde_json::to_string(msg_id).unwrap_or_else(|_| "\"\"".into());
     let label = serde_json::to_string(label).unwrap_or_else(|_| "\"\"".into());
-    format!("window.__whatrustMentionListen&&window.__whatrustMentionListen({msg},{label})")
+    let request = serde_json::to_string(request).unwrap_or_else(|_| "\"\"".into());
+    format!(
+        "window.__whatrustMentionListen&&window.__whatrustMentionListen({msg},{label},{request})"
+    )
 }
 
 fn ensure_script(msg_id: &str) -> String {
@@ -859,6 +965,7 @@ pub fn mention_event(
     body: String,
     preview: String,
     voice: bool,
+    video: bool,
     seconds: u32,
     at_ms: u64,
     mentions: bool,
@@ -896,6 +1003,7 @@ pub fn mention_event(
         body: shown_body(&body),
         preview: shown_preview(&preview),
         voice,
+        video,
         seconds: seconds.min(3600),
         at_ms: millis(at_ms),
         account_name: account_name(&app, &account),
@@ -904,6 +1012,7 @@ pub fn mention_event(
         direct,
         everyone,
         queued: Instant::now(),
+        order: 0,
     };
     if release_of(&prefs, &held) == Release::Drop {
         crate::dlog::log(&format!("mention: event disabled {account}"));
@@ -964,11 +1073,13 @@ pub fn mention_card(window: tauri::Webview, app: AppHandle) -> Result<CardView, 
     let card = inner.cards.get(window.label()).ok_or("closed")?;
     Ok(CardView {
         msg_id: card.msg_id.clone(),
+        selection_revision: card.selection_revision,
         chat_name: card.chat_name.clone(),
         sender_name: card.sender_name.clone(),
         body: card.body.clone(),
         preview: card.preview.clone(),
         voice: card.voice,
+        video: card.video,
         seconds: card.seconds,
         at_ms: card.at_ms,
         account_name: card.account_name.clone(),
@@ -982,10 +1093,157 @@ pub fn mention_card(window: tauri::Webview, app: AppHandle) -> Result<CardView, 
                 body: item.body.clone(),
                 preview: item.preview.clone(),
                 voice: item.voice,
+                video: item.video,
                 at_ms: item.at_ms,
+                later: item.order > card.message_order,
             })
             .collect(),
     })
+}
+
+/// Resize only popups that have not been resized by the user. The page measures
+/// its contents; the native side enforces the monitor limit and owns layout.
+#[tauri::command]
+pub fn mention_resize(window: tauri::Webview, app: AppHandle, height: f64) -> Result<(), String> {
+    if !local_popup(&window) || !height.is_finite() || height <= 0.0 {
+        return Err("forbidden".into());
+    }
+    lock::require_unlocked(&app)?;
+    let label = window.label().to_owned();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let Some(win) = handle.get_webview_window(&label) else {
+            return;
+        };
+        let Some(actual) = PopupGeometry::read(&win) else {
+            return;
+        };
+        let Ok(inner_size) = win.inner_size() else {
+            return;
+        };
+        let moved_before = {
+            let state = popups(&handle);
+            let mut inner = lock::guard(&state.inner);
+            let Some(card) = inner.cards.get_mut(&label) else {
+                return;
+            };
+            if card.pending_resize.is_some() {
+                return;
+            }
+            if let Some(expected) = card.automatic_geometry {
+                if !same_size(actual.size, expected.size) {
+                    card.manually_resized = true;
+                }
+            }
+            if card.manually_resized {
+                return;
+            }
+            card.automatic_geometry.is_some_and(|expected| {
+                !same_position(actual.position, expected.position)
+                    && !card
+                        .pending_positions
+                        .iter()
+                        .any(|position| same_position(*position, actual.position))
+            })
+        };
+        let scale = win.scale_factor().unwrap_or(1.0);
+        let monitor = win
+            .current_monitor()
+            .ok()
+            .flatten()
+            .or_else(|| handle.primary_monitor().ok().flatten());
+        let work_height = monitor.map_or(800.0, |m| {
+            f64::from(m.work_area().size.height) / m.scale_factor()
+        });
+        let frame_height = f64::from(actual.size.height.saturating_sub(inner_size.height)) / scale;
+        let target = automatic_popup_height(height, work_height, frame_height);
+        let current_height = f64::from(inner_size.height) / scale;
+        if (target - current_height).abs() < 1.0 {
+            return;
+        }
+        let width = f64::from(inner_size.width) / scale;
+        let desired_size = LogicalSize::new(width, target);
+        let pending = PendingPopupResize {
+            before: inner_size,
+            target: desired_size.to_physical(scale),
+            moved_before,
+            started: Instant::now(),
+        };
+        {
+            let state = popups(&handle);
+            if let Some(card) = lock::guard(&state.inner).cards.get_mut(&label) {
+                card.pending_resize = Some(pending);
+            };
+        }
+        if win.set_size(desired_size).is_err() {
+            let state = popups(&handle);
+            if let Some(card) = lock::guard(&state.inner).cards.get_mut(&label) {
+                card.pending_resize = None;
+            };
+            return;
+        }
+        // Some window managers can refuse a resize without emitting an event.
+        // Do not leave a popup permanently waiting if that happens.
+        let timeout_handle = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let callback_handle = timeout_handle.clone();
+            let _ = timeout_handle.run_on_main_thread(move || {
+                finish_popup_resize(&callback_handle, &label, None, Some(pending.started));
+            });
+        });
+    })
+    .map_err(|err| err.to_string())
+}
+
+fn finish_popup_resize(
+    app: &AppHandle,
+    label: &str,
+    reported: Option<PhysicalSize<u32>>,
+    timeout_for: Option<Instant>,
+) {
+    let Some(win) = app.get_webview_window(label) else {
+        return;
+    };
+    let Some(actual) = PopupGeometry::read(&win) else {
+        return;
+    };
+    let Ok(size) = win.inner_size() else { return };
+    let automatic = {
+        let state = popups(app);
+        let mut inner = lock::guard(&state.inner);
+        let Some(card) = inner.cards.get_mut(label) else {
+            return;
+        };
+        let Some(pending) = card.pending_resize else {
+            return;
+        };
+        if timeout_for.is_some_and(|started| started != pending.started) {
+            return;
+        }
+        let observation = observe_resize(pending, reported.unwrap_or(size));
+        if observation == ResizeObservation::Waiting && timeout_for.is_none() {
+            return;
+        }
+        card.pending_resize = None;
+        let automatic = observation == ResizeObservation::Automatic;
+        if !automatic {
+            card.manually_resized = true;
+        } else if let Some(ref mut expected) = card.automatic_geometry {
+            expected.size = actual.size;
+            if !pending.moved_before && card.pending_positions.is_empty() {
+                expected.position = actual.position;
+            }
+        } else {
+            card.automatic_geometry = Some(actual);
+        }
+        automatic
+    };
+    if automatic {
+        let (placements, scale) = popup_layout(app);
+        layout(app, &placements, scale);
+        let _ = win.eval("window.__whatrustResizeMention && window.__whatrustResizeMention()");
+    }
 }
 
 #[tauri::command]
@@ -1001,13 +1259,93 @@ pub fn mention_select(
     let state = popups(&app);
     let mut inner = lock::guard(&state.inner);
     let card = inner.cards.get_mut(window.label()).ok_or("closed")?;
-    if let Some(index) = card.history.iter().position(|item| item.msg_id == msg_id) {
-        let selected = card.history.remove(index);
-        let previous = held_from_card(card);
-        card.history.push(previous);
-        card.history.sort_by_key(|item| item.at_ms);
-        let sound = card.sound;
-        apply_held(card, selected, sound);
+    if card.msg_id != msg_id && select_card_message(card, &msg_id) {
+        card.selection_revision = card.selection_revision.saturating_add(1);
+        card.voice_active = false;
+        drop(inner);
+        fail_audio(&app, window.label());
+        voice::clear(&app, window.label());
+        video::clear(&app, window.label());
+    }
+    Ok(())
+}
+
+fn select_card_message(card: &mut Card, msg_id: &str) -> bool {
+    let Some(index) = card.history.iter().position(|item| item.msg_id == msg_id) else {
+        return false;
+    };
+    let selected = card.history.remove(index);
+    let previous = held_from_card(card);
+    card.history.push(previous);
+    card.history.sort_by_key(|item| item.order);
+    let sound = card.sound;
+    apply_held(card, selected, sound);
+    true
+}
+
+#[tauri::command]
+pub fn mention_voice_begin(
+    window: tauri::Webview,
+    app: AppHandle,
+    msg_id: String,
+    revision: u64,
+) -> Result<(), String> {
+    if !local_popup(&window) {
+        return Err("forbidden".into());
+    }
+    lock::require_unlocked(&app)?;
+    let state = popups(&app);
+    let mut inner = lock::guard(&state.inner);
+    let card = inner.cards.get_mut(window.label()).ok_or("closed")?;
+    if card.selection_revision != revision {
+        return Err("selection changed".into());
+    }
+    let changed = card.msg_id != msg_id;
+    if changed {
+        if !card
+            .history
+            .iter()
+            .any(|item| item.msg_id == msg_id && item.voice)
+        {
+            return Err(tr("Não foi possível reproduzir o áudio.").into_owned());
+        }
+        select_card_message(card, &msg_id);
+        card.selection_revision = card.selection_revision.saturating_add(1);
+    }
+    if !card.voice {
+        return Err(tr("Não foi possível reproduzir o áudio.").into_owned());
+    }
+    card.voice_active = true;
+    drop(inner);
+    if changed {
+        fail_audio(&app, window.label());
+        voice::clear(&app, window.label());
+        video::clear(&app, window.label());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn mention_voice_stop(
+    window: tauri::Webview,
+    app: AppHandle,
+    msg_id: String,
+) -> Result<(), String> {
+    if !local_popup(&window) {
+        return Err("forbidden".into());
+    }
+    let state = popups(&app);
+    let mut inner = lock::guard(&state.inner);
+    let matches = inner.cards.get_mut(window.label()).is_some_and(|card| {
+        if card.msg_id != msg_id {
+            return false;
+        }
+        card.voice_active = false;
+        true
+    });
+    drop(inner);
+    if matches {
+        voice::clear(&app, window.label());
     }
     Ok(())
 }
@@ -1019,36 +1357,45 @@ pub async fn mention_listen(window: tauri::Webview, app: AppHandle) -> Result<He
     }
     lock::require_unlocked(&app)?;
     let label = window.label().to_string();
+    let request = popups(&app)
+        .next_audio
+        .fetch_add(1, Ordering::Relaxed)
+        .to_string();
+    let (tx, rx) = tokio::sync::oneshot::channel();
     let (account, msg_id) = {
         let state = popups(&app);
         let inner = lock::guard(&state.inner);
         let card = inner.cards.get(&label).ok_or("closed")?;
-        if !card.voice {
+        if !card.voice || !card.voice_active {
             return Err(tr("Não foi possível reproduzir o áudio.").into_owned());
         }
-        (card.account_label.clone(), card.msg_id.clone())
+        let account = card.account_label.clone();
+        let msg_id = card.msg_id.clone();
+        let mut pending = lock::guard(&state.audio);
+        if pending.contains_key(&label) {
+            return Err(tr("Não foi possível reproduzir o áudio.").into_owned());
+        }
+        pending.insert(
+            label.clone(),
+            PendingAudio {
+                request: request.clone(),
+                account: account.clone(),
+                message: msg_id.clone(),
+                tx,
+            },
+        );
+        (account, msg_id)
     };
-    {
+    if let Err(err) = ask_for_audio(&app, &account, &msg_id, &label, &request).await {
         let state = popups(&app);
-        if lock::guard(&state.audio).contains_key(&label) {
-            return Err(tr("Não foi possível reproduzir o áudio.").into_owned());
-        }
-    }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    {
-        let state = popups(&app);
-        lock::guard(&state.audio).insert(label.clone(), tx);
-    }
-    if let Err(err) = ask_for_audio(&app, &account, &msg_id, &label).await {
-        let state = popups(&app);
-        lock::guard(&state.audio).remove(&label);
+        take_audio_request(&mut lock::guard(&state.audio), &label, &request);
         return Err(err);
     }
     match tokio::time::timeout(Duration::from_secs(25), rx).await {
         Ok(Ok(result)) => result,
         _ => {
             let state = popups(&app);
-            lock::guard(&state.audio).remove(&label);
+            take_audio_request(&mut lock::guard(&state.audio), &label, &request);
             Err(tr("Não foi possível reproduzir o áudio.").into_owned())
         }
     }
@@ -1059,28 +1406,34 @@ pub fn mention_heard(
     window: tauri::Webview,
     app: AppHandle,
     label: String,
+    request: String,
     mime: String,
     data: String,
 ) -> Result<(), String> {
     crate::integration::remote(&window)?;
     let state = popups(&app);
-    let Some(tx) = lock::guard(&state.audio).remove(&label) else {
-        return Ok(());
-    };
-    let account = {
+    let selected = {
         let inner = lock::guard(&state.inner);
         inner
             .cards
             .get(&label)
-            .map(|card| card.account_label.clone())
+            .map(|card| (card.account_label.clone(), card.msg_id.clone()))
     };
+    let mut pending = lock::guard(&state.audio);
+    if !pending.get(&label).is_some_and(|item| {
+        item.request == request
+            && item.account == window.label()
+            && selected.as_ref() == Some(&(item.account.clone(), item.message.clone()))
+    }) {
+        return Ok(());
+    }
+    let Some(pending) = pending.remove(&label) else {
+        return Ok(());
+    };
+    let tx = pending.tx;
     let finish = |result: Result<Heard, String>| {
         let _ = tx.send(result);
     };
-    if account.as_deref() != Some(window.label()) {
-        finish(Err(tr("Não foi possível reproduzir o áudio.").into_owned()));
-        return Ok(());
-    }
     let _ = mime;
     if data.is_empty() || data.len() > LISTEN_MAX / 3 * 4 + 8 {
         finish(Err(tr("Não foi possível reproduzir o áudio.").into_owned()));
@@ -1529,9 +1882,11 @@ fn deliver(app: &AppHandle, account_id: &str, prefs: &MentionAccountPrefs, held:
     }
 }
 
-fn stage(app: &AppHandle, held: Held, sound: bool) -> String {
+fn stage(app: &AppHandle, mut held: Held, sound: bool) -> String {
     let state = popups(app);
     let mut inner = lock::guard(&state.inner);
+    inner.next_message += 1;
+    held.order = inner.next_message;
     if let Some(label) = inner
         .cards
         .iter()
@@ -1539,10 +1894,11 @@ fn stage(app: &AppHandle, held: Held, sound: bool) -> String {
         .map(|(label, _)| label.clone())
     {
         let card = inner.cards.get_mut(&label).unwrap();
-        let old = held_from_card(card);
-        card.history.push(old);
-        apply_held(card, held, sound);
+        let changed = merge_card(card, held, sound);
         drop(inner);
+        if changed {
+            video::clear(app, &label);
+        }
         if let Some(win) = app.get_webview_window(&label) {
             let _ =
                 win.eval("window.__whatrustRefreshMention && window.__whatrustRefreshMention()");
@@ -1552,30 +1908,74 @@ fn stage(app: &AppHandle, held: Held, sound: bool) -> String {
     inner.next += 1;
     let label = format!("mention-{}", inner.next);
     inner.order.push_front(label.clone());
-    inner.cards.insert(
-        label.clone(),
-        Card {
-            history: Vec::new(),
-            account_label: held.account_label,
-            automatic_geometry: None,
-            chat_id: held.chat_id,
-            msg_id: held.msg_id,
-            chat_name: held.chat_name,
-            sender_name: held.sender_name,
-            body: held.body,
-            preview: held.preview,
-            voice: held.voice,
-            seconds: held.seconds,
-            at_ms: held.at_ms,
-            sound,
-            account_name: held.account_name,
-            mentions: held.mentions,
-            replies: held.replies,
-            direct: held.direct,
-            everyone: held.everyone,
-        },
-    );
+    inner
+        .cards
+        .insert(label.clone(), card_from_held(held, sound));
     label
+}
+
+fn merge_card(card: &mut Card, held: Held, sound: bool) -> bool {
+    // A note fetched for sequential playback can subsequently arrive through
+    // the notification listener. Keep one entry and retain its alert flags.
+    let token = message_token(&held.msg_id);
+    if message_token(&card.msg_id) == token {
+        card.mentions |= held.mentions;
+        card.replies |= held.replies;
+        card.direct |= held.direct;
+        card.everyone |= held.everyone;
+        return false;
+    }
+    if let Some(item) = card
+        .history
+        .iter_mut()
+        .find(|item| message_token(&item.msg_id) == token)
+    {
+        item.mentions |= held.mentions;
+        item.replies |= held.replies;
+        item.direct |= held.direct;
+        item.everyone |= held.everyone;
+        return false;
+    }
+    if card.voice_active {
+        card.history.push(held);
+        card.history.sort_by_key(|item| item.order);
+        return false;
+    }
+    let old = held_from_card(card);
+    card.history.push(old);
+    card.history.sort_by_key(|item| item.order);
+    apply_held(card, held, sound);
+    true
+}
+
+fn card_from_held(held: Held, sound: bool) -> Card {
+    Card {
+        history: Vec::new(),
+        account_label: held.account_label,
+        automatic_geometry: None,
+        manually_resized: false,
+        pending_resize: None,
+        pending_positions: Vec::new(),
+        message_order: held.order,
+        selection_revision: 0,
+        voice_active: false,
+        chat_id: held.chat_id,
+        msg_id: held.msg_id,
+        chat_name: held.chat_name,
+        sender_name: held.sender_name,
+        body: held.body,
+        preview: held.preview,
+        voice: held.voice,
+        video: held.video,
+        seconds: held.seconds,
+        at_ms: held.at_ms,
+        sound,
+        account_name: held.account_name,
+        mentions: held.mentions,
+        replies: held.replies,
+        direct: held.direct,
+        everyone: held.everyone,
+    }
 }
 
 fn same_popup_chat(account: &str, chat: &str, item: &Held) -> bool {
@@ -1592,6 +1992,7 @@ fn held_from_card(card: &Card) -> Held {
         body: card.body.clone(),
         preview: card.preview.clone(),
         voice: card.voice,
+        video: card.video,
         seconds: card.seconds,
         at_ms: card.at_ms,
         account_name: card.account_name.clone(),
@@ -1600,16 +2001,19 @@ fn held_from_card(card: &Card) -> Held {
         direct: card.direct,
         everyone: card.everyone,
         queued: Instant::now(),
+        order: card.message_order,
     }
 }
 
 fn apply_held(card: &mut Card, item: Held, sound: bool) {
+    card.message_order = item.order;
     card.msg_id = item.msg_id;
     card.chat_name = item.chat_name;
     card.sender_name = item.sender_name;
     card.body = item.body;
     card.preview = item.preview;
     card.voice = item.voice;
+    card.video = item.video;
     card.seconds = item.seconds;
     card.at_ms = item.at_ms;
     card.account_name = item.account_name;
@@ -1656,15 +2060,20 @@ pub fn on_lock(app: &AppHandle) {
     lock::guard(&state.filters).clear();
     lock::guard(&state.chat_actions).clear();
     let audio = std::mem::take(&mut *lock::guard(&state.audio));
-    for (_, tx) in audio {
-        let _ = tx.send(Err(tr("Não foi possível reproduzir o áudio.").into_owned()));
+    for (_, pending) in audio {
+        let _ = pending
+            .tx
+            .send(Err(tr("Não foi possível reproduzir o áudio.").into_owned()));
     }
     for held in parked.into_iter().rev() {
         let mut inner = lock::guard(&state.inner);
         hold_push(&mut inner.waiting, held, Instant::now());
     }
     lock::guard(&state.media).clear();
+    video::clear_windows(app);
     for label in labels {
+        voice::clear(app, &label);
+        video::clear(app, &label);
         if let Some(win) = app.get_webview_window(&label) {
             let _ = win.destroy();
         }
@@ -1685,7 +2094,7 @@ pub fn drop_account(app: &AppHandle, label: &str) {
 }
 
 fn settle(app: &AppHandle, account: &str, chat_id: &str, msg_id: &str, sent_at: u64) {
-    let (labels, refresh) = {
+    let (labels, refresh, changed) = {
         let state = popups(app);
         let mut inner = lock::guard(&state.inner);
         if msg_id.is_empty() && chat_id.is_empty() {
@@ -1697,6 +2106,7 @@ fn settle(app: &AppHandle, account: &str, chat_id: &str, msg_id: &str, sent_at: 
         }
         let mut labels = Vec::new();
         let mut refresh = Vec::new();
+        let mut changed = Vec::new();
         for (label, card) in &mut inner.cards {
             if card.account_label != account {
                 continue;
@@ -1714,9 +2124,12 @@ fn settle(app: &AppHandle, account: &str, chat_id: &str, msg_id: &str, sent_at: 
             card.history.retain(|item| !matches(item));
             let latest_matches = matches(&held_from_card(card));
             if latest_matches {
+                card.voice_active = false;
                 if let Some(last) = card.history.pop() {
                     let sound = card.sound;
                     apply_held(card, last, sound);
+                    card.selection_revision = card.selection_revision.saturating_add(1);
+                    changed.push(label.clone());
                     refresh.push(label.clone());
                 } else {
                     labels.push(label.clone());
@@ -1725,8 +2138,13 @@ fn settle(app: &AppHandle, account: &str, chat_id: &str, msg_id: &str, sent_at: 
                 refresh.push(label.clone());
             }
         }
-        (labels, refresh)
+        (labels, refresh, changed)
     };
+    for label in changed {
+        fail_audio(app, &label);
+        voice::clear(app, &label);
+        video::clear(app, &label);
+    }
     for label in refresh {
         if let Some(win) = app.get_webview_window(&label) {
             let _ =
@@ -1898,6 +2316,9 @@ fn evict_overflow(app: &AppHandle) {
     };
     for label in extra {
         fail_pending(app, &label);
+        fail_audio(app, &label);
+        voice::clear(app, &label);
+        video::clear(app, &label);
         let state = popups(app);
         lock::guard(&state.media).remove(&label);
         if let Some(win) = app.get_webview_window(&label) {
@@ -1919,8 +2340,25 @@ fn fail_pending(app: &AppHandle, label: &str) {
 fn fail_audio(app: &AppHandle, label: &str) {
     let state = popups(app);
     let tx = lock::guard(&state.audio).remove(label);
-    if let Some(tx) = tx {
-        let _ = tx.send(Err(tr("Não foi possível reproduzir o áudio.").into_owned()));
+    if let Some(pending) = tx {
+        let _ = pending
+            .tx
+            .send(Err(tr("Não foi possível reproduzir o áudio.").into_owned()));
+    }
+}
+
+fn take_audio_request(
+    pending: &mut HashMap<String, PendingAudio>,
+    label: &str,
+    request: &str,
+) -> Option<PendingAudio> {
+    if pending
+        .get(label)
+        .is_some_and(|item| item.request == request)
+    {
+        pending.remove(label)
+    } else {
+        None
     }
 }
 
@@ -1929,11 +2367,12 @@ async fn ask_for_audio(
     account: &str,
     msg_id: &str,
     label: &str,
+    request: &str,
 ) -> Result<(), String> {
     let Some(view) = app.get_webview(account) else {
         return Err(tr("O WhatsApp ainda está abrindo. Tente de novo.").into_owned());
     };
-    view.eval(listen_script(msg_id, label))
+    view.eval(listen_script(msg_id, label, request))
         .map_err(|_| tr("Não foi possível reproduzir o áudio.").to_string())
 }
 
@@ -1980,11 +2419,15 @@ fn present(app: &AppHandle, label: &str) {
         crate::window::allow_popup_microphone(&win);
         let handle = app.clone();
         let popup_label = label.to_owned();
-        win.on_window_event(move |event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
+        win.on_window_event(move |event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
                 close_popup(&handle, &popup_label);
             }
+            WindowEvent::Resized(size) => {
+                finish_popup_resize(&handle, &popup_label, Some(*size), None);
+            }
+            _ => {}
         });
         let (placements, scale) = popup_layout(app);
         layout(app, &placements, scale);
@@ -2052,7 +2495,15 @@ fn popup_layout(app: &AppHandle) -> (Vec<Placement>, f64) {
         let order: Vec<_> = inner
             .order
             .iter()
-            .filter_map(|label| Some((label.clone(), inner.cards.get(label)?.automatic_geometry)))
+            .filter_map(|label| {
+                let card = inner.cards.get(label)?;
+                Some((
+                    label.clone(),
+                    card.automatic_geometry,
+                    card.pending_resize.is_some(),
+                    card.pending_positions.clone(),
+                ))
+            })
             .collect();
         let anchor = inner.order.front().and_then(|label| {
             inner
@@ -2090,54 +2541,53 @@ fn popup_layout(app: &AppHandle) -> (Vec<Placement>, f64) {
         });
     let mut automatic = Vec::new();
     let mut occupied = Vec::new();
-    let mut default_size = None;
-    for (label, expected) in order {
+    let mut default_size: Option<LogicalSize<f64>> = None;
+    for (label, expected, resizing, pending_positions) in order {
         if let Some(win) = app.get_webview_window(&label) {
             if let Some(actual) = PopupGeometry::read(&win) {
-                // The last automatic layout is the reference for native moves and resizes.
-                if expected.is_some_and(|expected| expected != actual) {
+                // Positions and sizes are applied asynchronously by some window managers.
+                let moved = expected.is_some_and(|expected| {
+                    !same_position(expected.position, actual.position)
+                        && !pending_positions
+                            .iter()
+                            .any(|position| same_position(*position, actual.position))
+                });
+                let resized =
+                    expected.is_some_and(|expected| !same_size(expected.size, actual.size));
+                if resizing || moved || resized {
                     let p = actual.position.to_logical::<f64>(scale);
                     let s = actual.size.to_logical::<f64>(scale);
                     occupied.push((p.x, p.y, p.x + s.width, p.y + s.height));
                     continue;
                 }
-                default_size.get_or_insert_with(|| {
-                    actual
-                        .size
-                        .to_logical::<f64>(win.scale_factor().unwrap_or(scale))
+                if expected
+                    .is_some_and(|expected| same_position(expected.position, actual.position))
+                {
+                    let state = popups(app);
+                    if let Some(card) = lock::guard(&state.inner).cards.get_mut(&label) {
+                        card.pending_positions.clear();
+                    };
+                }
+                let actual_size = actual.size.to_logical::<f64>(scale);
+                default_size = Some(match default_size {
+                    Some(size) => LogicalSize::new(
+                        size.width.max(actual_size.width),
+                        size.height.max(actual_size.height),
+                    ),
+                    None => actual_size,
                 });
             }
         }
         automatic.push(label);
     }
     let size = default_size.unwrap_or_else(|| LogicalSize::new(POPUP_W, POPUP_H));
-    let rows =
-        ((work_h - 2.0 * POPUP_MARGIN + POPUP_GAP) / (size.height + POPUP_GAP)).max(1.0) as usize;
-    let columns =
-        ((work_w - 2.0 * POPUP_MARGIN + POPUP_GAP) / (size.width + POPUP_GAP)).max(1.0) as usize;
-    let mut available = (0..columns)
-        .flat_map(|col| {
-            let width = work_w - col as f64 * (size.width + POPUP_GAP);
-            (0..rows).map(move |row| popup_origin(work_x, work_y, width, work_h, row, size))
-        })
-        .filter(|&(x, y)| {
-            occupied.iter().all(|&(left, top, right, bottom)| {
-                x + size.width <= left || x >= right || y + size.height <= top || y >= bottom
-            })
-        });
-    let placements = automatic
-        .into_iter()
-        .enumerate()
-        .map(|(index, label)| {
-            let default = || popup_origin(work_x, work_y, work_w, work_h, index, size);
-            let (x, y) = if occupied.is_empty() {
-                default()
-            } else {
-                available.next().unwrap_or_else(default)
-            };
-            (label, LogicalPosition::new(x, y))
-        })
-        .collect();
+    let slots = popup_slots(
+        (work_x, work_y, work_w, work_h),
+        size,
+        &occupied,
+        automatic.len(),
+    );
+    let placements = automatic.into_iter().zip(slots).collect();
     (placements, scale)
 }
 
@@ -2238,13 +2688,42 @@ fn layout(app: &AppHandle, placements: &[Placement], _scale: f64) {
         let Some(win) = app.get_webview_window(label) else {
             continue;
         };
+        let Some(actual) = PopupGeometry::read(&win) else {
+            continue;
+        };
+        let target = position.to_physical::<i32>(_scale);
+        if same_position(actual.position, target) {
+            let mut inner = lock::guard(&state.inner);
+            let Some(card) = inner.cards.get_mut(label) else {
+                continue;
+            };
+            // A prior asynchronous move may still be queued. Queue this target
+            // after it so the window cannot later jump back to an old slot.
+            let move_in_flight = !card.pending_positions.is_empty()
+                && card
+                    .automatic_geometry
+                    .is_some_and(|expected| !same_position(expected.position, target));
+            if !move_in_flight {
+                card.automatic_geometry = Some(actual);
+                card.pending_positions.clear();
+                continue;
+            }
+        }
         let position = *position;
         #[cfg(windows)]
         let position = position.to_physical::<i32>(_scale);
         if win.set_position(position).is_ok() {
-            let geometry = PopupGeometry::read(&win);
             if let Some(card) = lock::guard(&state.inner).cards.get_mut(label) {
-                card.automatic_geometry = geometry;
+                if !card.pending_positions.contains(&actual.position) {
+                    card.pending_positions.push(actual.position);
+                }
+                if !card.pending_positions.contains(&target) {
+                    card.pending_positions.push(target);
+                }
+                let mut geometry = card.automatic_geometry.unwrap_or(actual);
+                geometry.position = target;
+                geometry.size = actual.size;
+                card.automatic_geometry = Some(geometry);
             }
         }
     }
@@ -2279,6 +2758,8 @@ fn forget(app: &AppHandle, label: &str, fill: bool) {
     drop(inner);
     fail_pending(app, label);
     fail_audio(app, label);
+    voice::clear(app, label);
+    video::clear(app, label);
     let state = popups(app);
     lock::guard(&state.media).remove(label);
     lock::guard(&state.chat_actions).retain(|_, wait| wait.popup != label);
@@ -2343,15 +2824,17 @@ fn reveal_account(app: &AppHandle, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        answered_by, boot_script_from, duplicate_photo, hold_drop_chat, hold_push, message_token,
-        popup_origin, prepare_reply, reaction_target, release_of, reply_text, same_popup_chat,
-        send_script, shown_body, shown_name, shown_preview, take_pending_reply,
-        uses_native_popup_frame, Held, PendingReply, Release, FILE_MAX, POPUP_H, POPUP_W,
+        answered_by, automatic_popup_height, boot_script_from, card_from_held, duplicate_photo,
+        hold_drop_chat, hold_push, merge_card, message_token, observe_resize, popup_origin,
+        popup_slots, prepare_reply, reaction_target, release_of, reply_text, same_popup_chat,
+        select_card_message, send_script, shown_body, shown_name, shown_preview,
+        take_audio_request, take_pending_reply, uses_native_popup_frame, Held, PendingAudio,
+        PendingPopupResize, PendingReply, Release, ResizeObservation, FILE_MAX, POPUP_H, POPUP_W,
     };
     use crate::settings::MentionAccountPrefs;
     use std::collections::{HashMap, VecDeque};
     use std::time::{Duration, Instant};
-    use tauri::LogicalSize;
+    use tauri::{LogicalSize, PhysicalSize};
 
     #[test]
     fn reply_popups_use_a_native_frame_on_windows_and_mac() {
@@ -2384,10 +2867,69 @@ mod tests {
     }
 
     #[test]
+    fn automatic_height_includes_the_native_frame_in_the_screen_limit() {
+        assert_eq!(automatic_popup_height(120.0, 900.0, 25.0), 120.0);
+        assert_eq!(automatic_popup_height(600.0, 900.0, 25.0), 188.0);
+        assert_eq!(automatic_popup_height(600.0, 600.0, 0.0), 138.0);
+    }
+
+    #[test]
+    fn asynchronous_resize_is_not_mistaken_for_a_manual_resize() {
+        let pending = PendingPopupResize {
+            before: PhysicalSize::new(736, 200),
+            target: PhysicalSize::new(736, 390),
+            moved_before: false,
+            started: Instant::now(),
+        };
+        assert_eq!(
+            observe_resize(pending, pending.before),
+            ResizeObservation::Waiting
+        );
+        assert_eq!(
+            observe_resize(pending, PhysicalSize::new(736, 391)),
+            ResizeObservation::Automatic
+        );
+        assert_eq!(
+            observe_resize(pending, PhysicalSize::new(900, 500)),
+            ResizeObservation::Manual
+        );
+    }
+
+    #[test]
+    fn tall_popups_use_another_column_instead_of_overlapping() {
+        let size = LogicalSize::new(368.0, 200.0);
+        let slots = popup_slots((0.0, 0.0, 1280.0, 800.0), size, &[], 4);
+        for (i, a) in slots.iter().enumerate() {
+            assert!(a.y + size.height <= 800.0);
+            for b in &slots[i + 1..] {
+                assert!(
+                    a.x + size.width <= b.x
+                        || b.x + size.width <= a.x
+                        || a.y + size.height <= b.y
+                        || b.y + size.height <= a.y
+                );
+            }
+        }
+        assert!(slots[3].x < slots[0].x);
+    }
+
+    #[test]
+    fn four_capped_popups_fit_on_a_narrow_screen() {
+        let size = LogicalSize::new(368.0, automatic_popup_height(1000.0, 800.0, 0.0));
+        let slots = popup_slots((0.0, 0.0, 400.0, 800.0), size, &[], 4);
+        for pair in slots.windows(2) {
+            assert!(pair[0].y + size.height < pair[1].y);
+        }
+        assert!(slots[3].y + size.height <= 800.0 - 12.0);
+    }
+
+    #[test]
     fn a_thumbnail_is_a_picture_and_a_jid_is_not_a_name() {
         let blob = format!("/9j/{}", "A".repeat(90));
         assert!(shown_body(&blob).is_empty());
         assert_eq!(shown_body("look at this"), "look at this");
+        let text = "a long message with no punctuation ".repeat(30);
+        assert_eq!(shown_body(&text), text.trim());
         let url = format!("data:image/jpeg;base64,/9j/{}", "A".repeat(80));
         assert_eq!(shown_preview(&url), url);
         assert!(shown_preview("data:text/plain;base64,AAAA").is_empty());
@@ -2466,6 +3008,7 @@ mod tests {
             body: "hello".into(),
             preview: String::new(),
             voice: false,
+            video: false,
             seconds: 0,
             at_ms: 0,
             account_name: String::new(),
@@ -2474,6 +3017,7 @@ mod tests {
             direct: false,
             everyone: false,
             queued,
+            order: 0,
         }
     }
 
@@ -2483,6 +3027,75 @@ mod tests {
         assert!(same_popup_chat("account-one", "1@g.us", &item));
         assert!(!same_popup_chat("account-two", "1@g.us", &item));
         assert!(!same_popup_chat("account-one", "2@g.us", &item));
+    }
+
+    #[test]
+    fn new_messages_queue_without_replacing_the_playing_voice_note() {
+        let now = Instant::now();
+        let mut first = sample("wa-default", "false_1@g.us_first", now);
+        first.voice = true;
+        first.order = 1;
+        let mut card = card_from_held(first, false);
+        card.voice_active = true;
+        let mut second = sample("wa-default", "false_1@g.us_second", now);
+        second.voice = true;
+        second.order = 2;
+        let mut third = sample("wa-default", "false_1@g.us_text", now);
+        third.order = 3;
+        assert!(!merge_card(&mut card, second, false));
+        assert!(!merge_card(&mut card, third, false));
+        assert_eq!(card.msg_id, "false_1@g.us_first");
+        assert_eq!(
+            card.history
+                .iter()
+                .map(|item| item.order)
+                .collect::<Vec<_>>(),
+            vec![2, 3]
+        );
+        assert!(select_card_message(&mut card, "false_1@g.us_second"));
+        assert_eq!(card.msg_id, "false_1@g.us_second");
+        assert_eq!(
+            card.history
+                .iter()
+                .map(|item| item.order)
+                .collect::<Vec<_>>(),
+            vec![1, 3]
+        );
+    }
+
+    #[test]
+    fn a_late_alert_does_not_duplicate_a_note_already_selected_for_playback() {
+        let now = Instant::now();
+        let mut note = sample("wa-default", "false_1@g.us_note", now);
+        note.voice = true;
+        note.order = 1;
+        note.mentions = false;
+        let mut card = card_from_held(note, false);
+        card.voice_active = true;
+        let mut alert = sample("wa-default", "false_1@g.us_note", now);
+        alert.voice = true;
+        alert.order = 2;
+        assert!(!merge_card(&mut card, alert, false));
+        assert!(card.history.is_empty());
+        assert!(card.mentions);
+        assert!(card.voice_active);
+    }
+
+    #[test]
+    fn an_old_audio_request_cannot_cancel_a_newer_one() {
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let mut pending = HashMap::new();
+        pending.insert(
+            "mention-1".into(),
+            PendingAudio {
+                request: "new".into(),
+                account: "wa-default".into(),
+                message: "note".into(),
+                tx,
+            },
+        );
+        assert!(take_audio_request(&mut pending, "mention-1", "old").is_none());
+        assert!(take_audio_request(&mut pending, "mention-1", "new").is_some());
     }
 
     #[test]

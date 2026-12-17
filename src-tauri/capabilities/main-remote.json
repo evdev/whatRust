@@ -99,7 +99,9 @@
     "allow-mention-settled",
     "allow-mention-filter",
     "allow-mention-media",
-    "allow-mention-heard"
+    "allow-mention-heard",
+    "allow-mention-voice-next-done",
+    "allow-mention-video-feed"
   ],
   "webviews": [
     "wa-*"

@@ -20,19 +20,62 @@ function showError(message) {
   node.textContent = message || "";
 }
 
+// Measure the content at the current width, including controls outside the
+// scroll area. Native code applies the screen limit and respects manual sizes.
+let resizeFrame = 0;
+function schedulePopupResize() {
+  if (resizeFrame) cancelAnimationFrame(resizeFrame);
+  resizeFrame = requestAnimationFrame(() => {
+    resizeFrame = 0;
+    const content = document.querySelector(".message-content");
+    const card = document.querySelector(".card");
+    const children = Array.from(content.children).filter((child) => child.getClientRects().length);
+    const gap = parseFloat(getComputedStyle(content).rowGap) || 0;
+    const contentHeight = children.reduce((sum, child) => sum + child.offsetHeight, 0)
+      + Math.max(0, children.length - 1) * gap;
+    const fixedHeight = window.innerHeight - content.clientHeight
+      + Math.max(0, card.scrollHeight - card.clientHeight);
+    invoke("mention_resize", { height: Math.ceil(fixedHeight + contentHeight) }).catch(() => {});
+  });
+}
+window.__whatrustResizeMention = schedulePopupResize;
+
+let loadSequence = 0;
 async function load() {
+  const sequence = ++loadSequence;
   const card = await invoke("mention_card");
+  if (sequence !== loadSequence) return false;
+  if (currentMessage && currentMessage !== card.msg_id && heardStarting && !voiceContinuing) return false;
+  currentSelectionRevision = card.selection_revision || 0;
   if (currentMessage !== card.msg_id) {
+    if (!voiceContinuing) voiceGeneration += 1;
     currentMessage = card.msg_id;
+    showError("");
+    const video = document.getElementById("incoming-video");
+    video.pause();
+    video.removeAttribute("src");
+    video.hidden = true;
+    if (videoUrl) URL.revokeObjectURL(videoUrl);
+    videoUrl = "";
+    if (videoRequest) invoke("mention_video_release", { request: videoRequest }).catch(() => {});
+    videoRequest = "";
+    videoLoading = false;
+    videoLoadPromise = null;
+    document.getElementById("video-load").disabled = false;
+    document.getElementById("video-popout").disabled = false;
+    document.getElementById("video-load").hidden = false;
+    document.getElementById("video-load-label").textContent = window.t ? window.t("Play video") : "Play video";
     const audio = document.getElementById("heard-audio");
     audio.pause();
-    audio.playbackRate = SPEEDS[0];
-    heardSpeedIndex = 0;
-    document.getElementById("heard-speed").textContent = SPEEDS[0].toFixed(1) + "x";
+    if (!voiceContinuing) heardSpeedIndex = 0;
+    audio.playbackRate = SPEEDS[heardSpeedIndex];
+    document.getElementById("heard-speed").textContent = SPEEDS[heardSpeedIndex].toFixed(1) + "x";
     audio.removeAttribute("src");
     if (heardUrl) URL.revokeObjectURL(heardUrl);
     heardUrl = "";
     heardLoading = false;
+    clearTimeout(transcriptTimer);
+    transcriptWatchId += 1;
     transcriptTries = 0;
     transcriptPlaceholder = false;
     document.getElementById("heard-transcript").textContent = "";
@@ -41,7 +84,9 @@ async function load() {
     document.getElementById("heard-play").disabled = false;
   }
   const history = document.getElementById("history");
+  const laterHistory = document.getElementById("later-history");
   history.replaceChildren();
+  laterHistory.replaceChildren();
   for (const item of card.history || []) {
     const row = document.createElement("div");
     row.className = "earlier-message";
@@ -55,18 +100,21 @@ async function load() {
       row.appendChild(image);
     }
     const text = document.createElement("span");
-    text.textContent = item.body || (item.voice ? "Voice message" : item.preview ? "" : "New message");
+    text.textContent = item.body || (item.voice ? "Voice message" : item.video ? "Video" : item.preview ? "" : "New message");
     row.appendChild(text);
     const select = document.createElement("button");
     select.type = "button";
     select.className = "select-message";
-    select.textContent = item.voice ? "Play or reply" : "Select to reply";
+    select.textContent = item.voice || item.video ? "Play or reply" : "Select to reply";
     select.addEventListener("click", async () => {
+      voiceGeneration += 1;
+      heardStarting = false;
+      voiceContinuing = false;
       try { await invoke("mention_select", { msgId: item.msg_id }); await load(); }
       catch (error) { showError(String(error)); }
     });
     row.appendChild(select);
-    history.appendChild(row);
+    (item.later ? laterHistory : history).appendChild(row);
   }
   const sender = card.sender_name || "WhatsApp";
   document.getElementById("sender").textContent = sender;
@@ -75,7 +123,7 @@ async function load() {
   document.getElementById("meta").textContent = meta.join(" · ");
   const picture = document.getElementById("incoming");
   const text = document.getElementById("body-text");
-  if (card.preview) {
+  if (card.preview && !card.video) {
     picture.hidden = false;
     picture.onerror = () => {
       picture.hidden = true;
@@ -87,27 +135,45 @@ async function load() {
     picture.hidden = true;
     picture.removeAttribute("src");
   }
-  text.textContent = card.body || (card.preview || card.voice ? "" : "New message");
-  document.getElementById("body").hidden = !!(card.voice && !card.body && !card.preview);
+  const poster = document.getElementById("video-poster");
+  poster.hidden = !card.preview;
+  if (card.preview) poster.src = card.preview; else poster.removeAttribute("src");
+  document.getElementById("video-player").hidden = !card.video;
+  text.textContent = card.body || (card.preview || card.voice || card.video ? "" : "New message");
+  document.getElementById("body").hidden = !!((card.voice || card.video) && !card.body && (!card.preview || card.video));
   document.getElementById("heard").hidden = !card.voice;
   if (card.voice) showHeard(card);
+  schedulePopupResize();
+  return true;
 }
 
 window.__whatrustRefreshMention = () => load().catch((error) => showError(String(error)));
 
 let heardUrl = "";
+let videoUrl = "";
+let videoLoading = false;
+let videoRequest = "";
+let videoLoadPromise = null;
 let currentMessage = "";
 window.__whatrustMentionTarget = () => currentMessage;
 let heardLoading = false;
+let heardStarting = false;
+let voiceContinuing = false;
+let voiceGeneration = 0;
+let currentSelectionRevision = 0;
+let voiceStopPromise = Promise.resolve();
 let heardSeconds = 0;
 let transcriptTries = 0;
 let transcriptPlaceholder = false;
+let transcriptTimer = 0;
+let transcriptWatchId = 0;
 
 function showHeard(card) {
   heardSeconds = Number(card.seconds) || 0;
   document.getElementById("heard").hidden = false;
   document.getElementById("heard-duration").textContent = clockText(heardSeconds);
-  watchTranscript();
+  clearTimeout(transcriptTimer);
+  watchTranscript(++transcriptWatchId);
 }
 
 function paintHeard() {
@@ -125,14 +191,20 @@ function setTranscript(text, placeholder) {
   transcriptPlaceholder = placeholder;
   node.textContent = text;
   node.hidden = false;
+  schedulePopupResize();
 }
 
-async function watchTranscript() {
+async function watchTranscript(watchId) {
   const message = currentMessage;
   let view;
   try { view = await invoke("mention_transcript"); }
-  catch { return; }
-  if (message !== currentMessage) return;
+  catch {
+    if (message === currentMessage && watchId === transcriptWatchId) {
+      transcriptTimer = setTimeout(() => watchTranscript(watchId), 15000);
+    }
+    return;
+  }
+  if (message !== currentMessage || watchId !== transcriptWatchId) return;
   const node = document.getElementById("heard-transcript");
   if (!view || view.status === "disabled") {
     if (transcriptPlaceholder || !node.textContent) node.hidden = true;
@@ -147,15 +219,16 @@ async function watchTranscript() {
     );
     return;
   }
-  // Missing means FluidVoice has not claimed the note yet. That can outlast
-  // the first few lookups, so keep asking until it is ready or the wait ends.
-  if (transcriptPlaceholder || !node.textContent) setTranscript("Transcribing…", true);
-  if (transcriptTries < 20) {
-    transcriptTries += 1;
-    setTimeout(() => { if (message === currentMessage) watchTranscript(); }, 2000);
-    return;
+  // Keep looking while the popup is open: long notes can take more than 40
+  // seconds. Back off after the initial wait and hide the temporary label.
+  if (transcriptTries < 20 && (transcriptPlaceholder || !node.textContent)) {
+    setTranscript("Transcribing…", true);
+  } else if (transcriptTries >= 20 && transcriptPlaceholder) {
+    node.hidden = true;
+    schedulePopupResize();
   }
-  if (transcriptPlaceholder) node.hidden = true;
+  transcriptTries += 1;
+  transcriptTimer = setTimeout(() => watchTranscript(watchId), transcriptTries <= 20 ? 2000 : 15000);
 }
 
 const openButton = document.getElementById("open");
@@ -720,50 +793,166 @@ function base64ToBytes(data) {
   return bytes;
 }
 
-document.getElementById("heard-play").addEventListener("click", async () => {
+function loadIncomingVideo(autoplay) {
+  if (videoRequest) return Promise.resolve(true);
+  if (videoLoading) return videoLoadPromise;
+  const message = currentMessage;
+  const button = document.getElementById("video-load");
+  const popout = document.getElementById("video-popout");
+  const label = document.getElementById("video-load-label");
+  const video = document.getElementById("incoming-video");
+  const fallback = "Could not play this video. Open the chat to watch it.";
+  videoLoading = true;
+  button.disabled = true;
+  popout.disabled = true;
+  label.textContent = window.t ? window.t("Loading video…") : "Loading video…";
+  showError("");
+  videoLoadPromise = (async () => {
+  let info, keep = false;
+  try {
+    info = await invoke("mention_video_load");
+    const parts = [];
+    for (let offset = 0; offset < info.size; offset += 384 * 1024) {
+      if (message !== currentMessage) return false;
+      const data = await invoke("mention_video_chunk", { request: info.request, offset });
+      const bytes = base64ToBytes(data);
+      if (!bytes.length) throw new Error(fallback);
+      parts.push(bytes);
+    }
+    if (message !== currentMessage) return false;
+    videoUrl = URL.createObjectURL(new Blob(parts, { type: info.mime }));
+    video.src = videoUrl;
+    videoRequest = info.request;
+    keep = true;
+    video.hidden = false;
+    button.hidden = true;
+    schedulePopupResize();
+    // A browser may require another click after the asynchronous download;
+    // the native video controls remain available in that case.
+    if (autoplay) { try { await video.play(); } catch (_) {} }
+    return true;
+  } catch (error) {
+    if (message === currentMessage) {
+      const messageText = String((error && error.message) || error || fallback).replace(/^Error:\s*/, "");
+      showError(window.t ? window.t(messageText) : messageText);
+    }
+    return false;
+  } finally {
+    if (!keep && info && info.request) invoke("mention_video_release", { request: info.request }).catch(() => {});
+    if (message === currentMessage) {
+      videoLoading = false;
+      videoLoadPromise = null;
+      button.disabled = false;
+      popout.disabled = false;
+      label.textContent = window.t ? window.t("Play video") : "Play video";
+    }
+  }
+  })();
+  return videoLoadPromise;
+}
+document.getElementById("video-load").addEventListener("click", () => { loadIncomingVideo(true); });
+document.getElementById("video-popout").addEventListener("click", async () => {
+  const message = currentMessage;
+  const alreadyLoaded = !!videoRequest;
+  if (!await loadIncomingVideo(false) || message !== currentMessage) return;
+  const video = document.getElementById("incoming-video");
+  const button = document.getElementById("video-popout");
+  button.disabled = true;
+  try {
+    await invoke("mention_video_popout", {
+      request: videoRequest, position: video.currentTime || 0,
+      playing: alreadyLoaded ? !video.paused : true,
+      rate: video.playbackRate, volume: video.volume, muted: video.muted,
+    });
+    if (message === currentMessage) video.pause();
+  } catch (_) {
+    if (message === currentMessage) {
+      const error = "Could not open the video window.";
+      showError(window.t ? window.t(error) : error);
+    }
+  } finally {
+    if (message === currentMessage) button.disabled = false;
+  }
+});
+document.getElementById("incoming-video").addEventListener("error", () => {
+  const video = document.getElementById("incoming-video");
+  if (!video.getAttribute("src")) return;
+  video.hidden = true;
+  video.removeAttribute("src");
+  if (videoUrl) URL.revokeObjectURL(videoUrl);
+  videoUrl = "";
+  if (videoRequest) invoke("mention_video_release", { request: videoRequest }).catch(() => {});
+  videoRequest = "";
+  document.getElementById("video-load").hidden = false;
+  const error = "Could not play this video. Open the chat to watch it.";
+  showError(window.t ? window.t(error) : error);
+  schedulePopupResize();
+});
+
+async function playHeard(claimed, generation) {
   const audio = document.getElementById("heard-audio");
   const play = document.getElementById("heard-play");
-  if (audio.getAttribute("src") && !audio.paused) {
-    audio.pause();
-    play.classList.remove("playing");
-    play.setAttribute("aria-label", "Play the voice note");
-    paintHeard();
-    return;
-  }
-  if (!audio.getAttribute("src")) {
-    if (heardLoading) return;
-    heardLoading = true;
-    play.disabled = true;
-    showError("");
-    const message = currentMessage;
-    try {
+  if (heardLoading) return;
+  const message = currentMessage;
+  const run = generation ?? ++voiceGeneration;
+  heardLoading = true;
+  heardStarting = !claimed;
+  play.disabled = true;
+  showError("");
+  try {
+    if (!claimed) {
+      await voiceStopPromise;
+      if (message !== currentMessage || run !== voiceGeneration) return;
+      await invoke("mention_voice_begin", { msgId: message, revision: currentSelectionRevision });
+      if (message !== currentMessage || run !== voiceGeneration) return;
+      heardStarting = false;
+      await load();
+      if (message !== currentMessage || run !== voiceGeneration) return;
+    }
+    if (!audio.getAttribute("src")) {
       const media = await invoke("mention_listen");
-      if (message !== currentMessage) return;
+      if (message !== currentMessage || run !== voiceGeneration) return;
       const bytes = base64ToBytes(media.data || "");
       if (!bytes.length) throw new Error("Could not play the voice note.");
       if (heardUrl) URL.revokeObjectURL(heardUrl);
       heardUrl = URL.createObjectURL(new Blob([bytes], { type: media.mime || "audio/wav" }));
       audio.src = heardUrl;
-    } catch (error) {
-      if (message !== currentMessage) return;
-      const message = String((error && error.message) || error || "");
-      showError(message.replace(/^Error:\s*/, "") || "Could not play the voice note.");
+    }
+    await audio.play();
+    if (message !== currentMessage || run !== voiceGeneration) return;
+    play.classList.add("playing");
+    play.setAttribute("aria-label", "Pause the voice note");
+    paintHeard();
+  } catch (error) {
+    if (message === currentMessage && run === voiceGeneration) {
+      const detail = String((error && error.message) || error || "");
+      showError(detail.replace(/^Error:\s*/, "") || "Could not play the voice note.");
+      voiceStopPromise = invoke("mention_voice_stop", { msgId: message }).catch(() => {});
+    }
+  } finally {
+    if (message === currentMessage && run === voiceGeneration) {
+      heardStarting = false;
       heardLoading = false;
       play.disabled = false;
-      return;
     }
-    heardLoading = false;
-    play.disabled = false;
   }
-  try {
-    await audio.play();
-  } catch (error) {
-    showError("Could not play the voice note.");
+}
+
+document.getElementById("heard-play").addEventListener("click", () => {
+  const audio = document.getElementById("heard-audio");
+  const play = document.getElementById("heard-play");
+  if (heardLoading) return;
+  if (audio.getAttribute("src") && !audio.paused) {
+    voiceGeneration += 1;
+    voiceContinuing = false;
+    audio.pause();
+    voiceStopPromise = invoke("mention_voice_stop", { msgId: currentMessage }).catch(() => {});
+    play.classList.remove("playing");
+    play.setAttribute("aria-label", "Play the voice note");
+    paintHeard();
     return;
   }
-  play.classList.add("playing");
-  play.setAttribute("aria-label", "Pause the voice note");
-  paintHeard();
+  playHeard(false);
 });
 document.getElementById("heard-speed").addEventListener("click", () => {
   heardSpeedIndex = (heardSpeedIndex + 1) % SPEEDS.length;
@@ -783,12 +972,44 @@ document.getElementById("heard-progress").addEventListener("click", (event) => {
 const heardAudio = document.getElementById("heard-audio");
 heardAudio.addEventListener("timeupdate", paintHeard);
 heardAudio.addEventListener("loadedmetadata", paintHeard);
-heardAudio.addEventListener("ended", () => {
+heardAudio.addEventListener("ended", async () => {
+  const message = currentMessage;
+  const run = voiceGeneration;
   heardAudio.currentTime = 0;
   const play = document.getElementById("heard-play");
   play.classList.remove("playing");
   play.setAttribute("aria-label", "Play the voice note");
   paintHeard();
+  voiceContinuing = true;
+  play.disabled = true;
+  let nextMessage = null;
+  try {
+    const next = nextMessage = await invoke("mention_voice_advance", { msgId: message });
+    if (run !== voiceGeneration || (currentMessage !== message && currentMessage !== next)) return;
+    if (!next) return;
+    // A concurrent refresh can supersede this one; re-read the selected card.
+    for (let attempt = 0; attempt < 3 && currentMessage !== next && run === voiceGeneration; attempt++) await load();
+    if (run !== voiceGeneration) return;
+    if (currentMessage !== next) {
+      voiceStopPromise = invoke("mention_voice_stop", { msgId: next }).catch(() => {});
+      const error = "Could not continue voice playback. Select the next note to play it.";
+      showError(window.t ? window.t(error) : error);
+      return;
+    }
+    voiceContinuing = false;
+    await playHeard(true, run);
+  } catch (error) {
+    if (run === voiceGeneration && (message === currentMessage || nextMessage === currentMessage)) {
+      voiceStopPromise = invoke("mention_voice_stop", { msgId: nextMessage || message }).catch(() => {});
+      const detail = String((error && error.message) || error || "Could not continue voice playback.");
+      showError(window.t ? window.t(detail) : detail);
+    }
+  } finally {
+    if (run === voiceGeneration) {
+      voiceContinuing = false;
+      if (!heardLoading) play.disabled = false;
+    }
+  }
 });
 
 openButton.addEventListener("click", () => chatAction("mention_open"));
@@ -806,4 +1027,9 @@ document.getElementById("text").addEventListener("keydown", (event) => {
     document.getElementById("reply").requestSubmit();
   }
 });
+const resizeObserver = new ResizeObserver(schedulePopupResize);
+for (const selector of ["#history", "#later-history", "#body-text", "#incoming", "#video-player", "#heard", "#reply"]) {
+  resizeObserver.observe(document.querySelector(selector));
+}
+window.addEventListener("resize", schedulePopupResize);
 load().catch((error) => showError(String(error)));

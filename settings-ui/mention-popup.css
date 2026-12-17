@@ -101,14 +101,22 @@ header { display: flex; align-items: flex-start; gap: 8px; flex-shrink: 0; }
   gap: 8px;
   overflow: auto;
 }
-#react { flex: 0 0 28px; align-self: flex-end; }
-#history:empty { display: none; }
+#react { flex: 0 0 28px; }
+#history:empty, #later-history:empty { display: none; }
+#video-player[hidden], #video-load[hidden], #video-poster[hidden], #incoming-video[hidden] { display: none; }
+#video-player { flex: 0 0 auto; width: 100%; }
+#video-popout { display: block; margin: 0 0 6px auto; border: 0; border-radius: 8px; padding: 5px 8px; background: var(--field); color: var(--fg); cursor: pointer; font: inherit; font-size: 12px; }
+#video-popout:disabled { opacity: 0.55; cursor: default; }
+#video-load { position: relative; display: grid; place-items: center; width: 100%; min-height: 64px; padding: 0; border: 0; border-radius: 8px; overflow: hidden; background: var(--field); color: var(--fg); cursor: pointer; font: inherit; }
+#video-poster { width: 100%; max-height: 160px; object-fit: contain; }
+#video-load-label { position: absolute; padding: 5px 10px; border-radius: 8px; background: rgba(0, 0, 0, 0.75); color: white; }
+#incoming-video { display: block; width: 100%; max-height: 180px; border-radius: 8px; background: #000; }
 .earlier-message { padding-bottom: 8px; margin-bottom: 8px; border-bottom: 1px solid var(--field); white-space: pre-wrap; overflow-wrap: anywhere; }
 .earlier-message strong { display: block; font-size: 12px; color: var(--dim); }
 .earlier-message img { display: block; max-width: 100%; max-height: 180px; border-radius: 8px; object-fit: contain; }
 .select-message { display: block; border: 0; padding: 3px 0; color: var(--green); background: transparent; cursor: pointer; font: inherit; font-size: 12px; }
 #body {
-  flex: 1 0 auto;
+  flex: 0 0 auto;
   width: 100%;
   display: flex;
   flex-direction: column;
@@ -185,8 +193,6 @@ header { display: flex; align-items: flex-start; gap: 8px; flex-shrink: 0; }
 }
 #heard-transcript {
   margin: 0;
-  max-height: clamp(72px, 28vh, 200px);
-  overflow: auto;
   color: var(--fg);
   font-size: 13px;
   white-space: pre-wrap;
@@ -384,4 +390,12 @@ textarea {
   font-size: 12px;
   font-weight: 700;
   cursor: pointer;
+}
+@media (max-height: 260px) {
+  body { padding: 4px; }
+  .card { gap: 4px; padding: 6px; border-width: 2px; border-radius: 10px; }
+  #avatar { flex-basis: 28px; width: 28px; height: 28px; }
+  #reply { gap: 4px; }
+  textarea { height: 30px; min-height: 30px; padding: 5px 8px; }
+  #mark-read, #send { padding: 5px 8px; }
 }

@@ -31,6 +31,11 @@ assert(shown.senderName === "Ada" && shown.chatName === "Family" && shown.body =
 assert(shown.voice === false && shown.seconds === 0, "a text message is not a voice note");
 assert(shown.at === 1_763_000_000_000, "a seconds timestamp is shown in milliseconds");
 
+const longText = "a long message with no punctuation ".repeat(30);
+const longShown = api.displayFrom({ body: longText },
+  { kind: "direct", chatId: "1@c.us", senderId: "1@c.us", msgId: "false_1@c.us_LONG" });
+assert(longShown.body === longText.trim(), "a long plain message reaches the popup in full");
+
 const thumb = "/9j/" + "A".repeat(90);
 const photo = api.displayFrom({
   notifyName: "15551212@c.us",
@@ -45,6 +50,11 @@ assert(photo.body === "look at this" && !photo.body.includes("/9j/"), "a photo c
 assert(photo.preview.startsWith("data:image/jpeg;base64,/9j/"), "the thumbnail is passed as a picture");
 assert(photo.media === true, "a photo is media, so it can hold the ordinary notification");
 assert(shown.media === false, "a text message is not media");
+
+const untypedImage = api.displayFrom({ body: "data:image/jpeg;base64," + thumb },
+  { kind: "direct", chatId: "1@c.us", senderId: "1@c.us", msgId: "false_1@c.us_IMG" });
+assert(untypedImage.body === "" && untypedImage.preview.startsWith("data:image/jpeg;base64,"),
+  "an untyped image data URL is shown as an image, not a message");
 
 const barePhoto = api.displayFrom({
   notifyName: "Ada",
@@ -102,6 +112,11 @@ const note = api.displayFrom({
   chat: { formattedTitle: "Family" },
 }, { kind: "direct", chatId: "1@c.us", senderId: "1@c.us", msgId: "false_1@c.us_V" });
 assert(note.voice === true && note.seconds === 14 && note.body === "" && note.preview === "", "a voice note is playable instead of a block of text");
+for (const type of ["video", "ptv", "gif"]) {
+  const clip = api.displayFrom({ type, body: thumb, caption: "look" },
+    { kind: "direct", chatId: "1@c.us", senderId: "1@c.us", msgId: "false_1@c.us_VIDEO" });
+  assert(clip.video === true && clip.voice === false && clip.body === "look", `${type} is exposed to the popup as a video`);
+}
 assert(api.stillUnread({ unreadCount: 2 }, null) === true, "an unread chat is still waiting");
 assert(api.stillUnread({ unreadCount: 0 }, null) === false, "a chat read on the phone is not shown after unlock");
 assert(api.stillUnread({ unreadCount: 3 }, { type: "revoked" }) === false, "a revoked message is closed");
@@ -738,6 +753,59 @@ bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-
 await new Promise((resolve) => setImmediate(resolve));
 assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-7", true, false]),
   "an unavailable lookup leaves the reaction submitted without showing a failure");
+
+const videoFeeds = [];
+bridge.btoa = (text) => Buffer.from(text, "binary").toString("base64");
+bridge.__TAURI__.core.invoke = async (cmd, args) => { if (cmd === "mention_video_feed") videoFeeds.push(args); };
+bridge.WPP.chat.downloadMedia = async () => new Blob([new Uint8Array(384 * 1024 + 17)]);
+await bridge.__whatrustMentionVideo("video-id", "mention-3", "video-request");
+assert(videoFeeds.length === 3 && videoFeeds[0].index === 0 && videoFeeds[1].index === 1
+  && Buffer.from(videoFeeds[1].data, "base64").length === 17 && videoFeeds[2].done,
+  "video transfer uses ordered bounded chunks and a completion message");
+videoFeeds.length = 0;
+bridge.WPP.chat.downloadMedia = async () => ({ size: 64 * 1024 * 1024 + 1, slice() {} });
+await bridge.__whatrustMentionVideo("video-id", "mention-3", "video-request-2");
+assert(videoFeeds.length === 1 && videoFeeds[0].error === "too_large", "oversized videos report a clear fallback");
+
+const voiceReplies = [];
+bridge.__TAURI__.core.invoke = async (cmd, args) => { if (cmd === "mention_voice_next_done") voiceReplies.push(args); };
+let voiceQuery;
+bridge.WPP.chat.getMessages = async (chatId, args) => {
+  voiceQuery = { chatId, args };
+  return [{ id: "false_1@c.us_V2", from: "1@c.us", type: "ptt", notifyName: "Ada", duration: 9, t: 1_763_000_001 }];
+};
+await bridge.__whatrustMentionNextVoice("1@c.us", "false_1@c.us_V1", "next-1");
+assert(voiceQuery.chatId === "1@c.us" && voiceQuery.args.direction === "after"
+  && voiceQuery.args.id === "false_1@c.us_V1" && voiceQuery.args.count === 1,
+  "voice sequence asks WhatsApp for the immediately following message");
+assert(voiceReplies.at(-1).next?.msgId === "false_1@c.us_V2" && !voiceReplies.at(-1).failed,
+  "an unalerted following voice note is returned for playback");
+let voiceLookups = 0;
+bridge.WPP.chat.getMessages = async () => ++voiceLookups === 1 ? []
+  : [{ id: "false_1@c.us_V2", from: "1@c.us", type: "ptt", duration: 9 }];
+await bridge.__whatrustMentionNextVoice("1@c.us", "false_1@c.us_V1", "next-late");
+assert(voiceLookups === 2 && voiceReplies.at(-1).next?.msgId === "false_1@c.us_V2",
+  "a just-arrived note is found after a short indexing delay");
+bridge.WPP.chat.getMessages = async () => [{ id: "false_1@c.us_TEXT", from: "1@c.us", type: "chat", body: "hello" }];
+await bridge.__whatrustMentionNextVoice("1@c.us", "false_1@c.us_V1", "next-2");
+assert(voiceReplies.at(-1).next === null && !voiceReplies.at(-1).failed,
+  "a text message ends the consecutive voice sequence");
+bridge.WPP.chat.getMessages = async () => { throw new Error("not available"); };
+await bridge.__whatrustMentionNextVoice("1@c.us", "false_1@c.us_V1", "next-3");
+assert(voiceReplies.at(-1).next === null && voiceReplies.at(-1).failed,
+  "an unavailable chat lookup reports failure rather than guessing a next note");
+const audioReplies = [];
+bridge.__TAURI__.core.invoke = async (cmd, args) => { if (cmd === "mention_heard") audioReplies.push(args); };
+bridge.WPP.chat.downloadMedia = async () => new Blob([new Uint8Array([1, 2, 3])], { type: "audio/ogg" });
+bridge.__whatrustMentionListen("voice-id", "mention-3", "audio-request");
+await new Promise((resolve) => setImmediate(resolve));
+assert(audioReplies.at(-1)?.request === "audio-request" && audioReplies.at(-1)?.data === "AQID",
+  "audio data carries its request identity back to the popup");
+bridge.WPP.chat.downloadMedia = () => { throw new Error("not available"); };
+bridge.__whatrustMentionListen("voice-id", "mention-3", "audio-failed");
+await new Promise((resolve) => setImmediate(resolve));
+assert(audioReplies.at(-1)?.request === "audio-failed" && audioReplies.at(-1)?.data === "",
+  "a synchronous download failure completes the matching audio request");
 
 const settingsPage = readFileSync(join(here, "../../settings-ui/index.html"), "utf8");
 const settingsI18n = readFileSync(join(here, "../../settings-ui/i18n.js"), "utf8");

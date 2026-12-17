@@ -1,0 +1,11 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "notification-video-popout",
+  "description": "A notification video window can read only its own in-memory video.",
+  "webviews": ["video-popout-notification-*"],
+  "permissions": [
+    "core:default",
+    "allow-notification-video-info",
+    "allow-notification-video-chunk"
+  ]
+}
