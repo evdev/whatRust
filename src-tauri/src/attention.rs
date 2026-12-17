@@ -738,9 +738,11 @@ fn prune(chat: &mut Chat, at: u64) -> bool {
     }
     let count = chat.decisions.len();
     chat.decisions.retain(|d| {
-        at.saturating_sub(d.checked_at) <= LOOKBACK && chat.messages
-            .iter()
-            .any(|m| !m.deleted && m.message.msg_id == d.message_id)
+        at.saturating_sub(d.checked_at) <= LOOKBACK
+            && chat
+                .messages
+                .iter()
+                .any(|m| !m.deleted && m.message.msg_id == d.message_id)
     });
     if chat.decisions.len() > 24 {
         chat.decisions.sort_by_key(|d| d.checked_at);
@@ -1003,9 +1005,15 @@ pub fn attention_checks(window: Webview, app: AppHandle) -> Result<Vec<serde_jso
             if prune(&mut c, at) {
                 save_chat(tx, &id, &id_chat, &c)?;
             }
-            if !allowed(&a.prefs, &id_chat) { continue; }
+            if !allowed(&a.prefs, &id_chat) {
+                continue;
+            }
             for decision in &c.decisions {
-                if let Some(message) = c.messages.iter().find(|m| m.message.msg_id == decision.message_id && !m.deleted) {
+                if let Some(message) = c
+                    .messages
+                    .iter()
+                    .find(|m| m.message.msg_id == decision.message_id && !m.deleted)
+                {
                     decisions.push(serde_json::json!({
                         "message": message.message, "passage": decision.passage,
                         "provider": decision.provider, "checked_at": decision.checked_at,
@@ -2691,9 +2699,13 @@ mod tests {
             let mut source = message(index + 1, "Pending message");
             source.incoming_revision = 1;
             chat.decisions.push(DecisionRecord {
-                message_id: source.message.msg_id.clone(), passage: "text".into(),
-                provider: Provider::Openai, checked_at: at - 100 + index,
-                choice: None, probability: None, outcome: None,
+                message_id: source.message.msg_id.clone(),
+                passage: "text".into(),
+                provider: Provider::Openai,
+                checked_at: at - 100 + index,
+                choice: None,
+                probability: None,
+                outcome: None,
             });
             chat.messages.push(source);
         }
