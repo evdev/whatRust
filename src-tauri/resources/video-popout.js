@@ -13,6 +13,7 @@
   function clear(entry) {
     if (active !== entry) return false;
     active = undefined;
+    window.__wrMediaInterruption?.popoutClosed();
     entry.observer.disconnect();
     clearTimeout(entry.mountTimer);
     return true;
@@ -56,6 +57,10 @@
       doc.body.replaceChildren(host);
 
       const entry = { id, window: popup, host, controller, mounted: false, accepted: false };
+      window.__wrMediaInterruption?.popoutOpened();
+      host.addEventListener("playing", ({ target }) => {
+        if (target.localName === "video") window.__wrMediaInterruption?.popoutPlaying();
+      }, true);
       function togglePlayback() {
         if (active !== entry || window.__whatrustLocked) return;
         const video = host.querySelector("video");

@@ -1,0 +1,523 @@
+//! Serializes WhatsApp lifecycle events and platform media commands on a worker.
+
+#[cfg(target_os = "macos")]
+use super::macos as platform;
+#[cfg(windows)]
+use super::windows as platform;
+use super::{Coordinator, Effect, Generation, Player, Source};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::OnceLock;
+
+#[derive(Debug)]
+pub(super) enum Event {
+    Begin(Source),
+    End(Source),
+    PauseVoice(Source),
+    Transfer(Source, Source),
+    AbandonView(String),
+    ClosePopup(String),
+    Cancel,
+}
+
+enum Message {
+    Event(Event),
+    Snapshot(Generation),
+    #[cfg(target_os = "macos")]
+    BrowserSnapshot(Generation, Vec<Player>),
+    Pause(Generation, Player),
+    Resume(Generation, Vec<Player>),
+    Shutdown(Sender<()>),
+}
+
+static SENDER: OnceLock<Sender<Message>> = OnceLock::new();
+static CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
+// A begin can arrive while the worker is blocked in a platform call. Track it
+// before enqueueing so an older resume does not race ahead of the new source.
+static PENDING_BEGINS: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn send(event: Event) {
+    if matches!(event, Event::Cancel) {
+        CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
+    }
+    if matches!(
+        event,
+        Event::Cancel
+            | Event::AbandonView(_)
+            | Event::ClosePopup(_)
+            | Event::End(_)
+            | Event::PauseVoice(_)
+            | Event::Transfer(_, _)
+    ) {
+        if let Some(sender) = SENDER.get() {
+            let _ = sender.send(Message::Event(event));
+        }
+        return;
+    }
+    let sender = SENDER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel();
+        let worker_tx = tx.clone();
+        std::thread::Builder::new()
+            .name("media-interruption".into())
+            .spawn(move || run(rx, worker_tx))
+            .expect("failed to start media interruption worker");
+        tx
+    });
+    PENDING_BEGINS.fetch_add(1, Ordering::SeqCst);
+    if sender.send(Message::Event(event)).is_err() {
+        PENDING_BEGINS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Wait for temporary platform mutes to be released before the app exits.
+pub(super) fn shutdown() {
+    CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let Some(sender) = SENDER.get() else { return };
+    let (done, receiver) = mpsc::channel();
+    if sender.send(Message::Shutdown(done)).is_ok() {
+        let _ = receiver.recv_timeout(std::time::Duration::from_secs(10));
+    }
+}
+
+fn schedule(sender: &Sender<Message>, effects: Vec<Effect>) {
+    for effect in effects {
+        let message = match effect {
+            Effect::SnapshotAndPause(generation) => Message::Snapshot(generation),
+            Effect::Resume {
+                generation,
+                players,
+            } => Message::Resume(generation, players),
+        };
+        let _ = sender.send(message);
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn list_sources(helper: &mut Option<platform::Helper>) -> Option<Vec<platform::Source>> {
+    match helper.as_mut()?.list() {
+        Ok(sources) => Some(sources),
+        Err(_) => {
+            *helper = None;
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn list_primary_sources(helper: &mut Option<platform::Helper>) -> Option<Vec<platform::Source>> {
+    match helper.as_mut()?.list_primary() {
+        Ok(sources) => Some(sources),
+        Err(_) => {
+            *helper = None;
+            None
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn list_target_sources(
+    helper: &mut Option<platform::Helper>,
+    targets: &[platform::Target],
+) -> Option<Vec<platform::Source>> {
+    match helper.as_mut()?.list_for_targets(targets) {
+        Ok(sources) => Some(sources),
+        Err(_) => {
+            *helper = None;
+            None
+        }
+    }
+}
+
+fn command(
+    helper: &mut Option<platform::Helper>,
+    pause: bool,
+    target: &platform::Target,
+) -> Option<platform::CommandResult> {
+    match helper
+        .as_mut()?
+        .command(pause, std::slice::from_ref(target))
+    {
+        Ok(results) => results.into_iter().next(),
+        Err(_) => {
+            *helper = None;
+            None
+        }
+    }
+}
+
+// A late pause can still need restoration, but it must not suppress the mute
+// fallback until the platform has confirmed that playback actually stopped.
+fn pause_outcome(expected_pid: i32, result: Option<platform::CommandResult>) -> (bool, bool) {
+    let Some(result) = result.filter(|result| result.pid == expected_pid) else {
+        return (false, false);
+    };
+    let confirmed = result.outcome == "done" && result.state.as_deref() == Some("Paused");
+    (confirmed || result.outcome == "pending", confirmed)
+}
+
+#[derive(Default)]
+struct PauseCoverage(HashMap<(Generation, String), bool>);
+
+impl PauseCoverage {
+    fn record(&mut self, generation: Generation, bundle: String, confirmed: bool) {
+        self.0
+            .entry((generation, bundle))
+            .and_modify(|all_confirmed| *all_confirmed &= confirmed)
+            .or_insert(confirmed);
+    }
+
+    fn all_paused(&self, generation: Generation, bundle: &str) -> bool {
+        self.0.get(&(generation, bundle.to_owned())) == Some(&true)
+    }
+}
+
+fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
+    let mut coordinator = Coordinator::default();
+    let mut helper: Option<platform::Helper> = None;
+    let mut targets: HashMap<
+        (Generation, Player),
+        (platform::Target, Option<String>, Option<String>),
+    > = HashMap::new();
+    let mut coverage = PauseCoverage::default();
+    let mut deferred = Vec::new();
+    let mut applied_cancel_epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
+    while let Ok(message) = receiver.recv() {
+        match message {
+            Message::Shutdown(done) => {
+                coordinator.cancel();
+                targets.clear();
+                deferred.clear();
+                coverage.0.clear();
+                drop(helper.take());
+                let _ = done.send(());
+                break;
+            }
+            Message::Event(Event::Begin(source)) => {
+                if let Some(effect) = coordinator.begin(source) {
+                    schedule(&sender, vec![effect]);
+                }
+                PENDING_BEGINS.fetch_sub(1, Ordering::SeqCst);
+            }
+            Message::Event(Event::Transfer(previous, next)) => {
+                coordinator.replace(&previous, next);
+            }
+            Message::Event(Event::PauseVoice(source)) => {
+                coordinator.pause_voice(&source);
+            }
+            Message::Event(Event::End(source)) => {
+                schedule(&sender, coordinator.end(&source));
+                if coordinator.current.is_none() {
+                    for message in deferred.drain(..) {
+                        let _ = sender.send(message);
+                    }
+                }
+            }
+            Message::Event(Event::Cancel) => {
+                applied_cancel_epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
+                coordinator.cancel();
+                targets.clear();
+                deferred.clear();
+                coverage.0.clear();
+                helper = None;
+            }
+            Message::Event(Event::AbandonView(view)) => {
+                if coordinator.abandon_view(&view) {
+                    targets.clear();
+                    deferred.clear();
+                    coverage.0.clear();
+                    helper = None;
+                }
+            }
+            Message::Event(Event::ClosePopup(view)) => {
+                let voice = Source {
+                    view: view.clone(),
+                    id: "voice".into(),
+                };
+                if coordinator.contains(&voice) {
+                    if coordinator.abandon_view(&view) {
+                        targets.clear();
+                        deferred.clear();
+                        coverage.0.clear();
+                        helper = None;
+                    }
+                } else {
+                    for video in coordinator.video_sources(&view) {
+                        schedule(&sender, coordinator.end(&video));
+                    }
+                    if coordinator.current.is_none() {
+                        for message in deferred.drain(..) {
+                            let _ = sender.send(message);
+                        }
+                    }
+                }
+            }
+            Message::Snapshot(generation) => {
+                if !coordinator.active(generation) {
+                    schedule(&sender, coordinator.snapshot(generation, Vec::new()));
+                    continue;
+                }
+                if helper.is_none() {
+                    helper = platform::Helper::start().ok();
+                }
+                #[cfg(target_os = "macos")]
+                let sources = list_primary_sources(&mut helper).unwrap_or_default();
+                #[cfg(not(target_os = "macos"))]
+                let sources = list_sources(&mut helper).unwrap_or_default();
+                #[cfg(target_os = "macos")]
+                if let Some(helper) = helper.as_mut() {
+                    helper.start_browser_scan();
+                }
+                let mut players = Vec::new();
+                let mut fallback = Vec::new();
+                #[cfg(target_os = "macos")]
+                let mut browser_fallback = Vec::new();
+                for source in sources.into_iter().filter(|source| source.eligible()) {
+                    if let Some(target) = source.target() {
+                        // The token is internal and contains no media metadata.
+                        let player = Player(format!("{}:{}", target.pid, target.client_bundle));
+                        if platform::is_mute_target(&target) {
+                            fallback.push(player.clone());
+                            #[cfg(target_os = "macos")]
+                            if source
+                                .app_bundle
+                                .as_deref()
+                                .is_some_and(platform::is_browser_bundle)
+                            {
+                                browser_fallback.push(player.clone());
+                            }
+                        }
+                        let app_bundle = source.app_bundle.clone();
+                        targets.insert(
+                            (generation, player.clone()),
+                            (target, source.title, app_bundle),
+                        );
+                        players.push(player);
+                    }
+                }
+                schedule(&sender, coordinator.snapshot(generation, players.clone()));
+                for player in players {
+                    if fallback.contains(&player) {
+                        continue;
+                    }
+                    let _ = sender.send(Message::Pause(generation, player));
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    for player in fallback {
+                        if !browser_fallback.contains(&player) {
+                            let _ = sender.send(Message::Pause(generation, player));
+                        }
+                    }
+                    let _ = sender.send(Message::BrowserSnapshot(generation, browser_fallback));
+                }
+                #[cfg(windows)]
+                for player in fallback {
+                    let _ = sender.send(Message::Pause(generation, player));
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Message::BrowserSnapshot(generation, fallback) => {
+                if coordinator.active(generation)
+                    && CANCEL_EPOCH.load(Ordering::SeqCst) == applied_cancel_epoch
+                {
+                    let sources = helper
+                        .as_mut()
+                        .map(|h| h.finish_browser_scan())
+                        .unwrap_or_default();
+                    let mut players = Vec::new();
+                    for source in sources.into_iter().filter(|source| source.eligible()) {
+                        if let Some(target) = source.target() {
+                            let player = Player(format!("{}:{}", target.pid, target.client_bundle));
+                            targets.insert(
+                                (generation, player.clone()),
+                                (target, source.title, source.app_bundle),
+                            );
+                            players.push(player);
+                        }
+                    }
+                    if coordinator.add_pending(generation, &players) {
+                        for player in players {
+                            let _ = sender.send(Message::Pause(generation, player));
+                        }
+                    }
+                }
+                for player in fallback {
+                    let _ = sender.send(Message::Pause(generation, player));
+                }
+            }
+            Message::Pause(generation, player) => {
+                let mut observed_bundle = None;
+                let succeeded = if coordinator.active(generation)
+                    && CANCEL_EPOCH.load(Ordering::SeqCst) == applied_cancel_epoch
+                {
+                    match targets.get(&(generation, player.clone())) {
+                        Some((target, _, bundle)) => {
+                            let already_handled = platform::is_mute_target(target)
+                                && bundle
+                                    .as_ref()
+                                    .is_some_and(|bundle| coverage.all_paused(generation, bundle));
+                            let result = if already_handled {
+                                None
+                            } else {
+                                command(&mut helper, true, target)
+                            };
+                            let (succeeded, confirmed) = pause_outcome(target.pid, result);
+                            if !platform::is_mute_target(target) {
+                                observed_bundle = bundle.clone().map(|bundle| (bundle, confirmed));
+                            }
+                            succeeded
+                        }
+                        None => false,
+                    }
+                } else {
+                    false
+                };
+                if let Some((bundle, confirmed)) = observed_bundle {
+                    coverage.record(generation, bundle, confirmed);
+                }
+                if !succeeded {
+                    targets.remove(&(generation, player.clone()));
+                }
+                schedule(
+                    &sender,
+                    coordinator.pause_result(generation, player, succeeded),
+                );
+            }
+            Message::Resume(generation, players) => {
+                if CANCEL_EPOCH.load(Ordering::SeqCst) != applied_cancel_epoch {
+                    continue;
+                }
+                if coordinator.current.is_some() || PENDING_BEGINS.load(Ordering::SeqCst) != 0 {
+                    deferred.push(Message::Resume(generation, players));
+                    continue;
+                }
+                #[cfg(target_os = "macos")]
+                let current = {
+                    let sought: Vec<_> = players
+                        .iter()
+                        .filter_map(|player| {
+                            targets
+                                .get(&(generation, player.clone()))
+                                .map(|(target, _, _)| target.clone())
+                        })
+                        .collect();
+                    list_target_sources(&mut helper, &sought)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let current = list_sources(&mut helper);
+                let mut players = players.into_iter();
+                while let Some(player) = players.next() {
+                    if PENDING_BEGINS.load(Ordering::SeqCst) != 0 {
+                        deferred.push(Message::Resume(
+                            generation,
+                            std::iter::once(player).chain(players).collect(),
+                        ));
+                        break;
+                    }
+                    let Some((target, title, _)) = targets.remove(&(generation, player)) else {
+                        continue;
+                    };
+                    let matches = current.as_ref().is_some_and(|sources| {
+                        sources.iter().any(|source| {
+                            source.target().as_ref() == Some(&target)
+                                && source.state == "Paused"
+                                && source.title == title
+                        })
+                    });
+                    if matches {
+                        if CANCEL_EPOCH.load(Ordering::SeqCst) != applied_cancel_epoch {
+                            break;
+                        }
+                        let _ = command(&mut helper, false, &target);
+                    }
+                }
+                coverage.0.retain(|(item, _), _| *item != generation);
+            }
+        }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn pending_pause_is_owned_but_does_not_suppress_mute_fallback() {
+        let result = platform::CommandResult {
+            pid: 42,
+            outcome: "pending".into(),
+            state: Some("Playing".into()),
+        };
+        assert_eq!(pause_outcome(42, Some(result)), (true, false));
+        let result = platform::CommandResult {
+            pid: 42,
+            outcome: "done".into(),
+            state: Some("Paused".into()),
+        };
+        assert_eq!(pause_outcome(42, Some(result)), (true, true));
+        assert_eq!(pause_outcome(43, None), (false, false));
+    }
+
+    #[test]
+    fn a_failed_session_keeps_its_apps_mute_fallback_available() {
+        let mut coverage = PauseCoverage::default();
+        let generation = Generation(1);
+        coverage.record(generation, "example.player".into(), true);
+        assert!(coverage.all_paused(generation, "example.player"));
+        coverage.record(generation, "example.player".into(), false);
+        assert!(!coverage.all_paused(generation, "example.player"));
+        assert!(!coverage.all_paused(Generation(2), "example.player"));
+    }
+
+    #[test]
+    #[ignore = "requires Apple Music to be playing on the local Mac"]
+    fn live_worker_pauses_and_resumes_the_same_music_session() {
+        let mut observer = platform::Helper::start().expect("start observer");
+        let initial = observer.list().expect("list sessions");
+        let music = initial
+            .iter()
+            .find(|source| {
+                source.client_bundle.as_deref() == Some("com.apple.Music")
+                    && source.state == "Playing"
+            })
+            .expect("start Apple Music playback before running this test");
+        let target = music.target().expect("Music session identity");
+        let title = music.title.clone();
+        let source = Source {
+            view: "media-test".into(),
+            id: "voice".into(),
+        };
+
+        fn await_state(
+            observer: &mut platform::Helper,
+            target: &platform::Target,
+            title: &Option<String>,
+            expected: &str,
+        ) {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            loop {
+                let matched = observer
+                    .list()
+                    .expect("list sessions")
+                    .iter()
+                    .any(|session| {
+                        session.target().as_ref() == Some(target)
+                            && session.title == *title
+                            && session.state == expected
+                    });
+                if matched {
+                    return;
+                }
+                assert!(Instant::now() < deadline, "Music did not reach {expected}");
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+
+        send(Event::Begin(source.clone()));
+        await_state(&mut observer, &target, &title, "Paused");
+        send(Event::End(source));
+        await_state(&mut observer, &target, &title, "Playing");
+    }
+}

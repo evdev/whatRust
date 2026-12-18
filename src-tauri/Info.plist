@@ -6,5 +6,9 @@
   <string>whatRust needs microphone access to record WhatsApp voice messages and calls.</string>
   <key>NSCameraUsageDescription</key>
   <string>whatRust needs camera access for WhatsApp video calls.</string>
+  <key>NSAppleEventsUsageDescription</key>
+  <string>whatRust controls browser media so it can pause playback during WhatsApp messages and resume it afterward.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>whatRust temporarily silences other apps during WhatsApp media when playback cannot be paused. It does not save audio.</string>
 </dict>
 </plist>

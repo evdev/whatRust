@@ -17,6 +17,8 @@ pub struct Settings {
     pub blur_hotkey_enabled: bool,
     pub blur_hotkey: String,
     pub notifications: bool,
+    /// Pause other media while WhatsApp voice messages or videos are playing.
+    pub pause_external_media: bool,
     /// Play WhatsApp's own message alert tones and give the native toasts a
     /// sound. Off silences both; calls still ring. On by default.
     pub notification_sound: bool,
@@ -220,6 +222,7 @@ impl Default for Settings {
             blur_hotkey_enabled: false,
             blur_hotkey: "CmdOrCtrl+Shift+B".to_string(),
             notifications: true,
+            pause_external_media: true,
             notification_sound: true,
             notification_sound_file: None,
             notify_when_focused: true,
@@ -1090,6 +1093,9 @@ pub fn preserve_chat_summary_consent(incoming: &mut Settings, stored: &Settings)
 pub fn save(app: &AppHandle, s: &Settings) -> tauri::Result<()> {
     let path = settings_path(app)?;
     crate::jsonfile::save(&path, s)?;
+    if !s.pause_external_media {
+        crate::media_interruption::cancel_pending();
+    }
     Ok(())
 }
 

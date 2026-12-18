@@ -3,6 +3,9 @@ const video = document.getElementById("video");
 const status = document.getElementById("status");
 const speed = document.getElementById("video-speed");
 let videoUrl = "";
+video.addEventListener("playing", () => {
+  invoke("media_interruption_event", { event: "begin", id: "video" }).catch(() => {});
+});
 
 function fail() {
   const message = "Could not play this video. Open the chat to watch it.";

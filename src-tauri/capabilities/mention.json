@@ -11,6 +11,7 @@
     "allow-mention-video-chunk",
     "allow-mention-video-release",
     "allow-mention-video-popout",
+    "allow-media-interruption-event",
     "allow-mention-select",
     "allow-mention-listen",
     "allow-mention-voice-begin",

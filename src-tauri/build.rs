@@ -1,4 +1,60 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap())
+            .join("libwhatrust_now_playing.dylib");
+        let status = std::process::Command::new("clang")
+            .args([
+                "-arch",
+                "arm64",
+                "-dynamiclib",
+                "-fobjc-arc",
+                "-fblocks",
+                "-framework",
+                "Foundation",
+                "-framework",
+                "AppKit",
+                "-framework",
+                "CoreAudio",
+                "vendor/stop-please/perl_helper.m",
+                "-o",
+            ])
+            .arg(&output)
+            .status()
+            .expect("could not run clang for macOS media helper");
+        assert!(status.success(), "could not build macOS media helper");
+        let out_dir = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let object = out_dir.join("whatrust_media_mute.o");
+        let archive = out_dir.join("libwhatrust_media_mute.a");
+        let status = std::process::Command::new("clang")
+            .args([
+                "-arch",
+                "arm64",
+                "-fobjc-arc",
+                "-fblocks",
+                "-c",
+                "vendor/minsolo/mute.m",
+                "-o",
+            ])
+            .arg(&object)
+            .status()
+            .expect("could not compile macOS media mute");
+        assert!(status.success(), "could not compile macOS media mute");
+        let status = std::process::Command::new("ar")
+            .arg("crs")
+            .arg(&archive)
+            .arg(&object)
+            .status()
+            .expect("could not archive macOS media mute");
+        assert!(status.success(), "could not archive macOS media mute");
+        println!("cargo:rustc-link-search=native={}", out_dir.display());
+        println!("cargo:rustc-link-lib=static=whatrust_media_mute");
+        for framework in ["Foundation", "AppKit", "CoreAudio"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        println!("cargo:rerun-if-changed=vendor/minsolo/mute.m");
+        println!("cargo:rerun-if-changed=vendor/stop-please/perl_helper.m");
+        println!("cargo:rerun-if-changed=vendor/stop-please/perl_helper.pl");
+    }
     // An app permission manifest: every whatRust command gets `allow-<command>` /
     // `deny-<command>` permissions, and the files in `capabilities/` grant each
     // window exactly the commands it uses. Without it no capability could grant
@@ -35,6 +91,7 @@ fn main() {
             "report_sync_status",
             "gap_recovery_report",
             "close_video_popout",
+            "media_interruption_event",
             "zoom_step",
             "voice_prefs",
             "voice_lookup",

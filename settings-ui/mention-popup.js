@@ -54,6 +54,23 @@ function schedulePopupResize() {
 window.__whatrustResizeMention = schedulePopupResize;
 
 let loadSequence = 0;
+let interruptionVideoActive = false;
+let interruptionVideoId = "";
+let interruptionVideoSerial = 0;
+let interruptionVideoTransfer = null;
+function releaseInlineVideoInterruption() {
+  if (!interruptionVideoActive) return;
+  const id = interruptionVideoId;
+  interruptionVideoActive = false;
+  interruptionVideoId = "";
+  if (interruptionVideoTransfer?.id === id) {
+    // The new window may take ownership. Only release this source if that
+    // transfer fails; otherwise its close event will release the new source.
+    interruptionVideoTransfer.releaseOnFailure = true;
+  } else {
+    invoke("media_interruption_event", { event: "end", id }).catch(() => {});
+  }
+}
 async function load() {
   const sequence = ++loadSequence;
   const card = await invoke("mention_card");
@@ -61,6 +78,7 @@ async function load() {
   if (currentMessage && currentMessage !== card.msg_id && heardStarting && !voiceContinuing) return false;
   currentSelectionRevision = card.selection_revision || 0;
   if (currentMessage !== card.msg_id) {
+    releaseInlineVideoInterruption();
     if (!voiceContinuing) voiceGeneration += 1;
     currentMessage = card.msg_id;
     showError("");
@@ -877,6 +895,9 @@ async function popOutVideo(snapshot) {
   if (!await loadIncomingVideo(false) || message !== currentMessage) return;
   const video = document.getElementById("incoming-video");
   const button = document.getElementById("video-popout");
+  const movedInterruption = interruptionVideoActive ? interruptionVideoId : null;
+  const transfer = movedInterruption ? { id: movedInterruption, releaseOnFailure: false } : null;
+  interruptionVideoTransfer = transfer;
   button.disabled = true;
   try {
     await invoke("mention_video_popout", {
@@ -884,14 +905,25 @@ async function popOutVideo(snapshot) {
       playing: snapshot?.playing ?? (alreadyLoaded ? !video.paused : true),
       rate: snapshot?.rate ?? video.playbackRate, volume: snapshot?.volume ?? video.volume,
       muted: snapshot?.muted ?? video.muted,
+      interruptionId: movedInterruption,
     });
-    if (message === currentMessage) video.pause();
+    if (message === currentMessage) {
+      if (movedInterruption && interruptionVideoId === movedInterruption) {
+        interruptionVideoActive = false;
+        interruptionVideoId = "";
+      }
+      video.pause();
+    }
   } catch (_) {
+    if (transfer?.releaseOnFailure) {
+      invoke("media_interruption_event", { event: "end", id: transfer.id }).catch(() => {});
+    }
     if (message === currentMessage) {
       const error = "Could not open the video window.";
       showError(window.t ? window.t(error) : error);
     }
   } finally {
+    if (interruptionVideoTransfer === transfer) interruptionVideoTransfer = null;
     if (message === currentMessage) button.disabled = false;
   }
 }
@@ -903,6 +935,13 @@ async function requestVideoPopout(snapshot) {
 }
 document.getElementById("video-popout").addEventListener("click", () => requestVideoPopout());
 const inlineVideo = document.getElementById("incoming-video");
+inlineVideo.addEventListener("playing", () => {
+  if (!interruptionVideoActive) {
+    interruptionVideoActive = true;
+    interruptionVideoId = `video-${++interruptionVideoSerial}`;
+  }
+  invoke("media_interruption_event", { event: "begin", id: interruptionVideoId }).catch(() => {});
+});
 function videoPlaybackSnapshot() {
   return { position: inlineVideo.currentTime || 0, playing: !inlineVideo.paused,
     rate: inlineVideo.playbackRate, volume: inlineVideo.volume, muted: inlineVideo.muted };
@@ -1014,6 +1053,21 @@ document.getElementById("heard-progress").addEventListener("click", (event) => {
   paintHeard();
 });
 const heardAudio = document.getElementById("heard-audio");
+let interruptionVoiceActive = false;
+heardAudio.addEventListener("playing", () => {
+  interruptionVoiceActive = true;
+  invoke("media_interruption_event", { event: "begin", id: "voice" }).catch(() => {});
+});
+heardAudio.addEventListener("pause", () => {
+  if (interruptionVoiceActive && heardAudio.paused && !heardAudio.ended) {
+    invoke("media_interruption_event", { event: "pause", id: "voice" }).catch(() => {});
+  }
+});
+window.addEventListener("pagehide", () => {
+  if (interruptionVoiceActive) {
+    invoke("media_interruption_event", { event: "abandon", id: "voice" }).catch(() => {});
+  }
+});
 heardAudio.addEventListener("timeupdate", paintHeard);
 heardAudio.addEventListener("loadedmetadata", paintHeard);
 heardAudio.addEventListener("ended", async () => {
@@ -1052,6 +1106,10 @@ heardAudio.addEventListener("ended", async () => {
     if (run === voiceGeneration) {
       voiceContinuing = false;
       if (!heardLoading) play.disabled = false;
+      if (interruptionVoiceActive && heardAudio.paused) {
+        interruptionVoiceActive = false;
+        invoke("media_interruption_event", { event: "end", id: "voice" }).catch(() => {});
+      }
     }
   }
 });

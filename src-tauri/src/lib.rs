@@ -38,6 +38,8 @@ mod links;
 mod llm;
 mod lock;
 mod media_cleanup;
+#[cfg_attr(not(test), allow(dead_code))]
+mod media_interruption;
 mod memory;
 mod mention;
 mod mention_sound;
@@ -302,6 +304,7 @@ pub fn run() {
             sync_status::report_sync_status,
             sync_status::gap_recovery_report,
             window::close_video_popout,
+            media_interruption::media_interruption_event,
             commands::zoom_step,
             clipboard::paste_clipboard,
             commands::get_settings,
@@ -679,6 +682,9 @@ pub fn run() {
         .build(context)
         .expect("error while building whatRust")
         .run(|_app_handle, _event| {
+            if matches!(_event, tauri::RunEvent::ExitRequested { .. }) {
+                media_interruption::shutdown();
+            }
             #[cfg(windows)]
             if let tauri::RunEvent::Exit = &_event {
                 cohere_asr::shutdown();

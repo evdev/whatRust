@@ -1,0 +1,93 @@
+// Browser media control, adapted from SmartPause's MIT-licensed adapters.
+// Run by osascript on the media worker. This file never sends page data to a
+// network service; tab URLs and media sources stay in the worker's memory.
+function run() {
+  'use strict';
+  ObjC.import('Foundation');
+  const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  const text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+  return perform(JSON.parse(ObjC.unwrap(text)));
+}
+
+function perform(request) {
+  const names = { chrome: 'Google Chrome', safari: 'Safari', edge: 'Microsoft Edge', brave: 'Brave Browser' };
+  if (!Object.prototype.hasOwnProperty.call(names, request.browser)) return JSON.stringify({ ok: false });
+  const app = Application(names[request.browser]);
+  if (!app.running()) return JSON.stringify({ ok: false });
+  const safari = request.browser === 'safari';
+  const execute = (tab, js) => safari ? app.doJavaScript(js, { in: tab }) : app.execute(tab, { javascript: js });
+  const windows = app.windows();
+  const tabs = [];
+  for (const win of windows) {
+    try {
+      const windowId = String(win.id());
+      for (const tab of win.tabs()) {
+        try {
+          const url = String(tab.url());
+          if (!safari || /^https?:/i.test(url)) tabs.push({ tab, windowId, url, tabId: safari ? '' : String(tab.id()) });
+        } catch (_) {}
+      }
+    } catch (_) {
+      // A window can close between enumeration and reading its tabs. Continue
+      // scanning the other windows instead of discarding their playback.
+    }
+  }
+  const found = [];
+  let probed = false;
+  for (const { tab, windowId, url, tabId } of tabs) {
+      // Safari exposes no stable tab ID. Refuse duplicate URLs in a window
+      // rather than resume media in a different tab after tabs move or close.
+      if (safari && tabs.filter(candidate => candidate.windowId === windowId && candidate.url === url).length !== 1) continue;
+      if (request.op === 'command') {
+        const record = request.record;
+        if (record.kind === 'tab') {
+          // Chrome's tab mute survives navigation and moving between windows.
+          if (safari || tabId !== record.tabId) continue;
+        } else if (windowId !== record.windowId || url !== record.url || (!safari && tabId !== record.tabId)) continue;
+      }
+      let tabAudio = null;
+      if (!safari) {
+        try {
+          tabAudio = { audible: Boolean(tab.playingAudio()), muted: Boolean(tab.muted()) };
+          probed = true;
+        } catch (_) { /* Older Chromium builds may not expose these properties. */ }
+      }
+      try {
+        if (request.op === 'command' && request.record.kind === 'tab') {
+          if (!tabAudio || (request.pause ? (!tabAudio.audible || tabAudio.muted) : !tabAudio.muted)) {
+            return JSON.stringify({ ok: false });
+          }
+          tab.muted = request.pause;
+          return JSON.stringify({ ok: Boolean(tab.muted()) === request.pause });
+        }
+        if (request.op === 'list') {
+          if (!/^https?:/i.test(url)) throw new Error('restricted page');
+          const js = `(()=>{const k=Symbol.for('whatrust.media-interruption'),r=globalThis[k]||(globalThis[k]=new WeakMap());return JSON.stringify(Array.from(document.querySelectorAll('audio,video'),(m,i)=>{let t=r.get(m);if(!t){t=Date.now().toString(36)+Math.random().toString(36).slice(2)+Math.random().toString(36).slice(2);r.set(m,t)}return {index:i,token:t,src:m.currentSrc||m.src||'',playing:!m.paused&&!m.ended,paused:m.paused,ended:m.ended}}).filter(m=>m.src))})()`;
+          const media = JSON.parse(String(execute(tab, js)));
+          probed = true;
+          for (const item of media) found.push({ windowId, tabId, url, ...item });
+          // Prefer pausing an identified media element. A native tab mute is
+          // a fallback for inaccessible frames or unsupported page scripting.
+          if (tabAudio && (tabAudio.muted || (tabAudio.audible && !media.some(item => item.playing)))) {
+            found.push({ windowId, tabId, url, kind: 'tab', index: 0, token: 'tab', src: 'tab',
+              playing: tabAudio.audible && !tabAudio.muted, paused: tabAudio.muted, ended: false });
+          }
+        } else if (request.op === 'command') {
+          const record = request.record;
+          const expected = JSON.stringify({ index: record.index, token: record.token, src: record.src, pause: request.pause });
+          const js = `(function(){const r=${expected},m=document.querySelectorAll('audio,video')[r.index],map=globalThis[Symbol.for('whatrust.media-interruption')];if(!m||!map||map.get(m)!==r.token||(m.currentSrc||m.src||'')!==r.src||m.ended)return 'skip';if(r.pause&&!m.paused){m.pause();return m.paused?'ok':'skip'}if(!r.pause&&m.paused){m.play().catch(()=>{});map.delete(m);return 'ok'}return 'skip'})()`;
+          return JSON.stringify({ ok: String(execute(tab, js)) === 'ok' });
+        }
+      } catch (_) {
+        // A restricted page can refuse JavaScript even when the browser is
+        // authorized. Try other tabs; if none allow the probe, the result is
+        // still unavailable (including when the browser setting is off).
+        if (request.op === 'list' && tabAudio && (tabAudio.audible || tabAudio.muted)) {
+          found.push({ windowId, tabId, url, kind: 'tab', index: 0, token: 'tab', src: 'tab',
+            playing: tabAudio.audible && !tabAudio.muted, paused: tabAudio.muted, ended: false });
+        }
+        continue;
+      }
+  }
+  return JSON.stringify({ ok: probed, media: found });
+}

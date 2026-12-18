@@ -22,6 +22,7 @@
     "allow-report-sync-status",
     "allow-gap-recovery-report",
     "allow-close-video-popout",
+    "allow-media-interruption-event",
     "allow-zoom-step",
     "allow-paste-clipboard",
     "notification:allow-is-permission-granted",

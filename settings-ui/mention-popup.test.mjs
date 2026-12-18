@@ -91,7 +91,7 @@ test("a late result cannot overwrite a different selected message", async () => 
   assert.equal(view.timers.length, 0);
 });
 
-function videoPopup() {
+function videoPopup(onPopout) {
   const calls = [];
   const handlers = {};
   const video = {
@@ -118,14 +118,16 @@ function videoPopup() {
       calls.push([command, args]);
       if (command === "mention_video_load") return { request: "request-1", size: 4, mime: "video/mp4" };
       if (command === "mention_video_chunk") return "AAAAAA==";
+      if (command === "mention_video_popout" && onPopout) return onPopout();
       return {};
     },
   };
   vm.createContext(context);
   const start = source.indexOf("function base64ToBytes(data)");
   const end = source.indexOf('document.getElementById("heard-play").addEventListener', start);
-  vm.runInContext('let currentMessage = "video-1", videoUrl = "", videoRequest = "", videoLoading = false, videoLoadPromise = null;\n' + source.slice(start, end), context);
-  return { calls, handlers, video };
+  const interruption = source.slice(source.indexOf("let interruptionVideoActive = false;"), source.indexOf("async function load()"));
+  vm.runInContext('let currentMessage = "video-1", videoUrl = "", videoRequest = "", videoLoading = false, videoLoadPromise = null;\n' + interruption + source.slice(start, end), context);
+  return { calls, handlers, video, context };
 }
 
 test("a video can be opened in a separate window directly from its preview", async () => {
@@ -153,6 +155,49 @@ test("popping out an already loaded video preserves playback state", async () =>
   assert.equal(args.playing, true);
   assert.equal(popup.video.paused, true);
 });
+
+test("popping out a playing video transfers its interruption to the new window", async () => {
+  const popup = videoPopup();
+  await popup.handlers["load:click"]();
+  await new Promise((resolve) => setImmediate(resolve));
+  popup.handlers["video:playing"]();
+  const begin = popup.calls.find(([name]) => name === "media_interruption_event");
+  assert.equal(begin[1].event, "begin");
+  await popup.handlers["popout:click"]();
+  const opened = popup.calls.find(([name]) => name === "mention_video_popout");
+  assert.equal(opened[1].interruptionId, begin[1].id);
+  popup.handlers["video:playing"]();
+  const events = popup.calls.filter(([name]) => name === "media_interruption_event");
+  assert.equal(events.length, 2);
+  assert.notEqual(events[1][1].id, events[0][1].id);
+});
+
+test("resuming an inline video reports the same interruption again", () => {
+  const popup = videoPopup();
+  popup.handlers["video:playing"]();
+  popup.handlers["video:playing"]();
+  const events = popup.calls.filter(([name]) => name === "media_interruption_event");
+  assert.equal(events.length, 2);
+  assert.equal(events[0][1].id, events[1][1].id);
+});
+
+for (const succeeds of [true, false]) {
+  test(`switching messages during a ${succeeds ? "successful" : "failed"} video handoff releases the right source`, async () => {
+    let finish;
+    const popup = videoPopup(() => new Promise((resolve, reject) => { finish = succeeds ? resolve : reject; }));
+    await popup.handlers["load:click"]();
+    await new Promise((resolve) => setImmediate(resolve));
+    popup.handlers["video:playing"]();
+    const handoff = popup.handlers["popout:click"]();
+    await new Promise((resolve) => setImmediate(resolve));
+    vm.runInContext('releaseInlineVideoInterruption(); currentMessage = "video-2";', popup.context);
+    const events = () => popup.calls.filter(([name]) => name === "media_interruption_event").map(([, args]) => args.event);
+    assert.deepEqual(events(), ["begin"]);
+    finish();
+    await handoff;
+    assert.deepEqual(events(), succeeds ? ["begin"] : ["begin", "end"]);
+  });
+}
 
 test("the notification video speed selector changes playback", async () => {
   const popup = videoPopup();
@@ -198,7 +243,7 @@ function voicePlayer() {
     "heard-speed": { addEventListener() {} }, "heard-progress": { addEventListener() {} },
   };
   const context = {
-    window: {}, document: { getElementById: (id) => elements[id] }, Blob, Uint8Array, atob,
+    window: { addEventListener() {} }, document: { getElementById: (id) => elements[id] }, Blob, Uint8Array, atob,
     URL: { createObjectURL: () => "blob:voice", revokeObjectURL() {} },
     base64ToBytes: (data) => Uint8Array.from(Buffer.from(data, "base64")),
     showError(message) { if (message) errors.push(message); }, paintHeard() {},
@@ -234,6 +279,41 @@ test("voice playback advances after the current note ends", async () => {
   player.finishAdvance("v2");
   await advancing;
   assert.deepEqual(player.calls.filter(([name]) => name === "played").map(([, id]) => id), ["v1", "v2"]);
+});
+
+test("resuming a popup voice note reports playback again", () => {
+  const player = voicePlayer();
+  player.handlers["audio:playing"]();
+  player.handlers["audio:playing"]();
+  assert.deepEqual(player.calls.filter(([name]) => name === "media_interruption_event").map(([, args]) => args.event), ["begin", "begin"]);
+});
+
+test("pausing a popup voice note keeps the interruption available for handoff", () => {
+  const player = voicePlayer();
+  player.audio.paused = false;
+  player.handlers["audio:playing"]();
+  player.audio.paused = true;
+  player.handlers["audio:pause"]();
+  assert.deepEqual(player.calls.filter(([name]) => name === "media_interruption_event").map(([, args]) => args.event), ["begin", "pause"]);
+});
+
+test("voice continuation keeps the interruption until the final note ends", async () => {
+  const player = voicePlayer();
+  player.handlers["play:click"]();
+  await new Promise((resolve) => setImmediate(resolve));
+  player.handlers["audio:playing"]();
+  player.audio.paused = true;
+  const first = player.handlers["audio:ended"]();
+  player.setSelected("v2");
+  player.finishAdvance("v2");
+  await first;
+  player.handlers["audio:playing"]();
+  assert.deepEqual(player.calls.filter(([name]) => name === "media_interruption_event").map(([, args]) => args.event), ["begin", "begin"]);
+  player.audio.paused = true;
+  const last = player.handlers["audio:ended"]();
+  player.finishAdvance(null);
+  await last;
+  assert.deepEqual(player.calls.filter(([name]) => name === "media_interruption_event").map(([, args]) => args.event), ["begin", "begin", "end"]);
 });
 
 test("a manual selection cancels a pending automatic handoff", async () => {

@@ -324,6 +324,7 @@ pub async fn mention_video_popout(
     rate: f64,
     volume: f64,
     muted: bool,
+    interruption_id: Option<String>,
 ) -> Result<(), String> {
     if !local_popup(&window) {
         return Err("forbidden".into());
@@ -332,6 +333,14 @@ pub async fn mention_video_popout(
     if !position.is_finite() || !rate.is_finite() || !volume.is_finite() {
         return Err(ERROR.into());
     }
+    if interruption_id.as_ref().is_some_and(|id| {
+        !id.starts_with("video-")
+            || id.len() > 128
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return Err(ERROR.into());
+    }
+    let opener_label = window.label().to_owned();
     let source = {
         let state = popups(&app);
         let inner = lock::guard(&state.inner);
@@ -385,12 +394,16 @@ pub async fn mention_video_popout(
                 let closed_label = label.clone();
                 win.on_window_event(move |event| {
                     if matches!(event, WindowEvent::Destroyed) {
+                        crate::media_interruption::close_video_view(&closed_label);
                         lock::guard(&popups(&closed_app).video_windows).remove(&closed_label);
                     }
                 });
                 if !lock::is_unlocked(&handle) {
                     let _ = win.destroy();
                     return Err(ERROR.into());
+                }
+                if let Some(id) = interruption_id.as_deref() {
+                    crate::media_interruption::transfer_video_view(&opener_label, id, &label);
                 }
                 Ok(())
             })();

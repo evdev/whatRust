@@ -1,0 +1,742 @@
+//! State for coordinating WhatsApp media with other applications.
+//!
+//! This module does not execute operating-system commands. Keeping state changes
+//! separate allows platform adapters to report asynchronous pause results safely.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(windows)]
+mod windows;
+#[cfg(any(target_os = "macos", windows))]
+mod worker;
+
+/// Accept only lifecycle signals from known WhatsApp and local media views.
+/// The page never supplies a player identity or a system transport command.
+#[tauri::command]
+pub(crate) fn media_interruption_event(
+    window: tauri::Webview,
+    app: tauri::AppHandle,
+    event: String,
+    id: String,
+) -> Result<(), String> {
+    let label = window.label();
+    let local_media = (label.starts_with("mention-")
+        || label.starts_with("video-popout-notification-"))
+        && window
+            .url()
+            .is_ok_and(|url| crate::integration::local_url(&url));
+    if crate::integration::remote(&window).is_err() && !local_media {
+        return Err("forbidden".into());
+    }
+    if !valid_source_id(label, &id) {
+        return Err("invalid media source".into());
+    }
+    if !matches!(event.as_str(), "begin" | "end" | "pause" | "abandon") {
+        return Err("invalid media event".into());
+    }
+    if event == "pause" && id != "voice" {
+        return Err("invalid media event".into());
+    }
+    if id == "view" && event != "abandon" {
+        return Err("invalid media event".into());
+    }
+    if !crate::settings::load(&app).pause_external_media {
+        cancel_pending();
+        return Ok(());
+    }
+    if let Err(error) = crate::lock::require_unlocked(&app) {
+        cancel_pending();
+        return Err(error);
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let source = Source {
+            view: label.to_owned(),
+            id,
+        };
+        let signal = match event.as_str() {
+            "begin" => worker::Event::Begin(source),
+            "end" => worker::Event::End(source),
+            "pause" => worker::Event::PauseVoice(source),
+            _ => worker::Event::AbandonView(source.view),
+        };
+        worker::send(signal);
+    }
+    Ok(())
+}
+
+fn valid_source_id(label: &str, id: &str) -> bool {
+    if label.starts_with("wa-") {
+        return matches!(id, "voice" | "video" | "view");
+    }
+    if label.starts_with("mention-") {
+        return id == "voice"
+            || id.strip_prefix("video-").is_some_and(|serial| {
+                !serial.is_empty()
+                    && serial.len() <= 20
+                    && serial.bytes().all(|b| b.is_ascii_digit())
+            });
+    }
+    label.starts_with("video-popout-notification-") && id == "video"
+}
+
+pub(crate) fn cancel_pending() {
+    #[cfg(any(target_os = "macos", windows))]
+    worker::send(worker::Event::Cancel);
+}
+
+pub(crate) fn abandon_view(label: &str) {
+    #[cfg(any(target_os = "macos", windows))]
+    worker::send(worker::Event::AbandonView(label.to_owned()));
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = label;
+}
+
+pub(crate) fn close_popup_view(label: &str) {
+    if SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    worker::send(worker::Event::ClosePopup(label.to_owned()));
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = label;
+}
+
+pub(crate) fn close_video_view(label: &str) {
+    if SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(any(target_os = "macos", windows))]
+    worker::send(worker::Event::End(Source {
+        view: label.to_owned(),
+        id: "video".into(),
+    }));
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = label;
+}
+
+pub(crate) fn transfer_video_view(previous_view: &str, id: &str, next_view: &str) {
+    #[cfg(any(target_os = "macos", windows))]
+    worker::send(worker::Event::Transfer(
+        Source {
+            view: previous_view.to_owned(),
+            id: id.to_owned(),
+        },
+        Source {
+            view: next_view.to_owned(),
+            id: "video".into(),
+        },
+    ));
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = (previous_view, id, next_view);
+}
+
+pub(crate) fn shutdown() {
+    SHUTTING_DOWN.store(true, Ordering::Relaxed);
+    #[cfg(any(target_os = "macos", windows))]
+    worker::shutdown();
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Generation(u64);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Source {
+    pub view: String,
+    pub id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Player(pub String);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Effect {
+    SnapshotAndPause(Generation),
+    Resume {
+        generation: Generation,
+        players: Vec<Player>,
+    },
+}
+
+#[derive(Default)]
+struct Interruption {
+    sources: HashSet<Source>,
+    paused_voices: HashSet<Source>,
+    pending: HashSet<Player>,
+    paused: HashSet<Player>,
+    snapshot_complete: bool,
+    ended: bool,
+    cancelled: bool,
+}
+
+#[derive(Default)]
+pub(crate) struct Coordinator {
+    next_generation: u64,
+    current: Option<Generation>,
+    generations: HashMap<Generation, Interruption>,
+}
+
+impl Coordinator {
+    pub fn begin(&mut self, source: Source) -> Option<Effect> {
+        if let Some(generation) = self.current {
+            let state = self.generations.get_mut(&generation)?;
+            if source.id == "voice" || source.id == "video" || source.id.starts_with("video-") {
+                // Newly played WhatsApp media takes over from paused notes,
+                // including notes in another account or notification window.
+                // Playing notes and video viewers remain independently active.
+                for previous in state.paused_voices.drain() {
+                    state.sources.remove(&previous);
+                }
+            }
+            state.sources.insert(source);
+            return None;
+        }
+        self.next_generation += 1;
+        let generation = Generation(self.next_generation);
+        let mut interruption = Interruption::default();
+        interruption.sources.insert(source);
+        self.generations.insert(generation, interruption);
+        self.current = Some(generation);
+        Some(Effect::SnapshotAndPause(generation))
+    }
+
+    /// Transfer an interruption without a gap while WhatsApp advances media.
+    pub fn replace(&mut self, previous: &Source, next: Source) -> bool {
+        let Some(generation) = self.current else {
+            return false;
+        };
+        let Some(interruption) = self.generations.get_mut(&generation) else {
+            return false;
+        };
+        if !interruption.sources.remove(previous) {
+            return false;
+        }
+        interruption.sources.insert(next);
+        true
+    }
+
+    fn active(&self, generation: Generation) -> bool {
+        self.current == Some(generation)
+            && self
+                .generations
+                .get(&generation)
+                .is_some_and(|state| !state.cancelled)
+    }
+
+    /// Remove a closed view while preserving interruptions in other views.
+    /// Return true only when the final source was abandoned and cancellation
+    /// must also release any platform-owned mutes.
+    fn abandon_view(&mut self, view: &str) -> bool {
+        let Some(state) = self
+            .current
+            .and_then(|generation| self.generations.get_mut(&generation))
+        else {
+            return false;
+        };
+        let previous = state.sources.len();
+        state.sources.retain(|source| source.view != view);
+        state.paused_voices.retain(|source| source.view != view);
+        if state.sources.len() == previous || !state.sources.is_empty() {
+            return false;
+        }
+        self.cancel();
+        true
+    }
+
+    fn contains(&self, source: &Source) -> bool {
+        self.current
+            .and_then(|generation| self.generations.get(&generation))
+            .is_some_and(|state| state.sources.contains(source))
+    }
+
+    /// A manual pause holds the interruption until another voice starts or
+    /// this same note eventually ends; it never resumes background media.
+    fn pause_voice(&mut self, source: &Source) {
+        if source.id != "voice" {
+            return;
+        }
+        if let Some(state) = self
+            .current
+            .and_then(|generation| self.generations.get_mut(&generation))
+        {
+            if state.sources.contains(source) {
+                state.paused_voices.insert(source.clone());
+            }
+        }
+    }
+
+    fn video_sources(&self, view: &str) -> Vec<Source> {
+        self.current
+            .and_then(|generation| self.generations.get(&generation))
+            .map(|state| {
+                state
+                    .sources
+                    .iter()
+                    .filter(|source| {
+                        source.view == view
+                            && (source.id == "video" || source.id.starts_with("video-"))
+                    })
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Called once after the platform has enumerated the original players.
+    pub fn snapshot(&mut self, generation: Generation, players: Vec<Player>) -> Vec<Effect> {
+        let Some(interruption) = self.generations.get_mut(&generation) else {
+            return Vec::new();
+        };
+        if interruption.snapshot_complete {
+            return Vec::new();
+        }
+        interruption.snapshot_complete = true;
+        if !interruption.cancelled {
+            interruption.pending.extend(players);
+        }
+        self.finish_if_ready(generation)
+    }
+
+    /// Add a second, slower platform scan only while its interruption is active.
+    #[cfg(target_os = "macos")]
+    fn add_pending(&mut self, generation: Generation, players: &[Player]) -> bool {
+        if !self.active(generation) {
+            return false;
+        }
+        if let Some(interruption) = self.generations.get_mut(&generation) {
+            interruption.pending.extend(players.iter().cloned());
+            return true;
+        }
+        false
+    }
+
+    /// A successful late pause is still accounted for after the message ends.
+    pub fn pause_result(
+        &mut self,
+        generation: Generation,
+        player: Player,
+        succeeded: bool,
+    ) -> Vec<Effect> {
+        let Some(interruption) = self.generations.get_mut(&generation) else {
+            return Vec::new();
+        };
+        if !interruption.pending.remove(&player) {
+            return Vec::new();
+        }
+        if succeeded && !interruption.cancelled {
+            interruption.paused.insert(player);
+        }
+        self.finish_if_ready(generation)
+    }
+
+    pub fn end(&mut self, source: &Source) -> Vec<Effect> {
+        let Some(generation) = self.current else {
+            return Vec::new();
+        };
+        let Some(interruption) = self.generations.get_mut(&generation) else {
+            return Vec::new();
+        };
+        if !interruption.sources.remove(source) || !interruption.sources.is_empty() {
+            interruption.paused_voices.remove(source);
+            return Vec::new();
+        }
+        interruption.paused_voices.remove(source);
+        interruption.ended = true;
+        self.current = None;
+        self.finish_if_ready(generation)
+    }
+
+    /// An abandoned view, disabled setting, or app exit drops pending resumes.
+    pub fn cancel(&mut self) {
+        self.current = None;
+        for interruption in self.generations.values_mut() {
+            interruption.cancelled = true;
+            interruption.ended = true;
+            interruption.paused.clear();
+        }
+        self.generations
+            .retain(|_, state| !state.pending.is_empty());
+    }
+
+    fn finish_if_ready(&mut self, generation: Generation) -> Vec<Effect> {
+        let Some(interruption) = self.generations.get(&generation) else {
+            return Vec::new();
+        };
+        if !interruption.ended
+            || !interruption.snapshot_complete
+            || !interruption.pending.is_empty()
+        {
+            return Vec::new();
+        }
+        // A newer interruption owns the same system players. Wait until it ends
+        // before releasing any successfully paused players from this one.
+        if self.current.is_some() && !interruption.cancelled {
+            return Vec::new();
+        }
+        let Some(interruption) = self.generations.remove(&generation) else {
+            return Vec::new();
+        };
+        let mut effects = Vec::new();
+        if !interruption.cancelled && !interruption.paused.is_empty() {
+            effects.push(Effect::Resume {
+                generation,
+                players: interruption.paused.into_iter().collect(),
+            });
+        }
+        if self.current.is_none() {
+            let ready: Vec<_> = self.generations.keys().copied().collect();
+            for old in ready {
+                effects.extend(self.finish_if_ready(old));
+            }
+        }
+        effects
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn older_settings_enable_media_interruption_by_default() {
+        let settings: crate::settings::Settings = serde_json::from_str("{}").unwrap();
+        assert!(settings.pause_external_media);
+        let settings: crate::settings::Settings =
+            serde_json::from_str(r#"{"pause_external_media":false}"#).unwrap();
+        assert!(!settings.pause_external_media);
+    }
+
+    #[test]
+    fn media_views_may_only_report_their_expected_sources() {
+        assert!(valid_source_id("wa-default", "voice"));
+        assert!(valid_source_id("wa-default", "video"));
+        assert!(!valid_source_id("wa-default", "video-99"));
+        assert!(valid_source_id("mention-1", "video-99"));
+        assert!(!valid_source_id("mention-1", "video-unbounded"));
+        assert!(!valid_source_id("mention-1", "video-123456789012345678901"));
+        assert!(valid_source_id("video-popout-notification-1", "video"));
+        assert!(!valid_source_id("settings", "voice"));
+    }
+
+    fn source(id: &str) -> Source {
+        Source {
+            view: "account".into(),
+            id: id.into(),
+        }
+    }
+    fn player(id: &str) -> Player {
+        Player(id.into())
+    }
+    fn start(c: &mut Coordinator, id: &str) -> Generation {
+        match c.begin(source(id)).unwrap() {
+            Effect::SnapshotAndPause(g) => g,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn overlap_waits_for_both_sources_and_only_resumes_successes() {
+        let mut c = Coordinator::default();
+        let g = start(&mut c, "voice");
+        c.snapshot(g, vec![player("music"), player("browser")]);
+        c.pause_result(g, player("music"), true);
+        c.pause_result(g, player("browser"), false);
+        assert_eq!(c.begin(source("video")), None);
+        assert!(c.end(&source("voice")).is_empty());
+        assert_eq!(
+            c.end(&source("video")),
+            vec![Effect::Resume {
+                generation: g,
+                players: vec![player("music")]
+            }]
+        );
+        assert!(c.end(&source("video")).is_empty());
+    }
+
+    #[test]
+    fn abandoning_one_view_keeps_other_views_interrupted() {
+        let mut c = Coordinator::default();
+        let voice = Source {
+            view: "account-one".into(),
+            id: "voice".into(),
+        };
+        let video = Source {
+            view: "account-two".into(),
+            id: "video".into(),
+        };
+        let Effect::SnapshotAndPause(generation) = c.begin(voice).unwrap() else {
+            unreachable!()
+        };
+        c.snapshot(generation, vec![player("music")]);
+        c.pause_result(generation, player("music"), true);
+        assert!(c.begin(video.clone()).is_none());
+        assert!(!c.abandon_view("account-one"));
+        assert_eq!(
+            c.end(&video),
+            vec![Effect::Resume {
+                generation,
+                players: vec![player("music")]
+            }]
+        );
+    }
+
+    #[test]
+    fn paused_voice_hands_off_to_another_account_without_resuming_early() {
+        let mut c = Coordinator::default();
+        let first = Source {
+            view: "account-one".into(),
+            id: "voice".into(),
+        };
+        let second = Source {
+            view: "account-two".into(),
+            id: "voice".into(),
+        };
+        let Effect::SnapshotAndPause(generation) = c.begin(first.clone()).unwrap() else {
+            unreachable!()
+        };
+        c.snapshot(generation, vec![player("music")]);
+        c.pause_result(generation, player("music"), true);
+        c.pause_voice(&first);
+        assert!(c.contains(&first));
+        assert!(c.begin(second.clone()).is_none());
+        assert!(!c.contains(&first));
+        assert!(c.end(&first).is_empty());
+        assert_eq!(
+            c.end(&second),
+            vec![Effect::Resume {
+                generation,
+                players: vec![player("music")],
+            }]
+        );
+    }
+
+    #[test]
+    fn paused_voice_hands_off_to_video_until_the_viewer_closes() {
+        for video_id in ["video", "video-17"] {
+            let mut c = Coordinator::default();
+            let first = Source {
+                view: "account-one".into(),
+                id: "voice".into(),
+            };
+            let video = Source {
+                view: "account-two".into(),
+                id: video_id.into(),
+            };
+            let Effect::SnapshotAndPause(generation) = c.begin(first.clone()).unwrap() else {
+                unreachable!()
+            };
+            c.snapshot(generation, vec![player("music")]);
+            c.pause_result(generation, player("music"), true);
+            c.pause_voice(&first);
+            assert!(c.begin(video.clone()).is_none());
+            assert!(!c.contains(&first));
+            assert!(c.contains(&video));
+            assert!(c.end(&first).is_empty());
+            assert_eq!(
+                c.end(&video),
+                vec![Effect::Resume {
+                    generation,
+                    players: vec![player("music")],
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn independently_playing_voices_and_video_all_hold_the_interruption() {
+        let mut c = Coordinator::default();
+        let first = Source {
+            view: "account-one".into(),
+            id: "voice".into(),
+        };
+        let second = Source {
+            view: "account-two".into(),
+            id: "voice".into(),
+        };
+        let video = Source {
+            view: "account-one".into(),
+            id: "video".into(),
+        };
+        let Effect::SnapshotAndPause(generation) = c.begin(first.clone()).unwrap() else {
+            unreachable!()
+        };
+        c.snapshot(generation, vec![player("music")]);
+        c.pause_result(generation, player("music"), true);
+        c.begin(second.clone());
+        c.begin(video.clone());
+        assert!(c.end(&second).is_empty());
+        assert!(c.end(&first).is_empty());
+        assert_eq!(
+            c.end(&video),
+            vec![Effect::Resume {
+                generation,
+                players: vec![player("music")],
+            }]
+        );
+    }
+
+    #[test]
+    fn resuming_the_same_voice_clears_its_paused_handoff_state() {
+        let mut c = Coordinator::default();
+        let first = source("voice");
+        let other = Source {
+            view: "other".into(),
+            id: "voice".into(),
+        };
+        let generation = start(&mut c, "voice");
+        c.snapshot(generation, vec![player("music")]);
+        c.pause_result(generation, player("music"), true);
+        c.pause_voice(&first);
+        c.begin(first.clone());
+        c.begin(other.clone());
+        assert!(c.end(&other).is_empty());
+        assert_eq!(
+            c.end(&first),
+            vec![Effect::Resume {
+                generation,
+                players: vec![player("music")],
+            }]
+        );
+    }
+
+    #[test]
+    fn abandoning_the_only_view_cancels_its_pending_resume() {
+        let mut c = Coordinator::default();
+        let generation = start(&mut c, "voice");
+        c.snapshot(generation, vec![player("music")]);
+        c.pause_result(generation, player("music"), true);
+        assert!(c.abandon_view("account"));
+        assert!(c.end(&source("voice")).is_empty());
+    }
+
+    #[test]
+    fn pause_finishing_after_message_end_is_resumed() {
+        let mut c = Coordinator::default();
+        let g = start(&mut c, "voice");
+        c.snapshot(g, vec![player("music")]);
+        assert!(c.end(&source("voice")).is_empty());
+        assert_eq!(
+            c.pause_result(g, player("music"), true),
+            vec![Effect::Resume {
+                generation: g,
+                players: vec![player("music")]
+            }]
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_late_browser_scan_only_joins_a_live_interruption() {
+        let mut c = Coordinator::default();
+        let generation = start(&mut c, "voice");
+        c.snapshot(generation, vec![]);
+        assert!(c.add_pending(generation, &[player("browser")]));
+        assert!(c.end(&source("voice")).is_empty());
+        assert_eq!(
+            c.pause_result(generation, player("browser"), true),
+            vec![Effect::Resume {
+                generation,
+                players: vec![player("browser")]
+            }]
+        );
+        assert!(!c.add_pending(generation, &[player("late")]));
+    }
+
+    #[test]
+    fn disabling_cancels_even_in_flight_pause() {
+        let mut c = Coordinator::default();
+        let g = start(&mut c, "voice");
+        c.snapshot(g, vec![player("music")]);
+        c.cancel();
+        assert!(c.pause_result(g, player("music"), true).is_empty());
+    }
+
+    #[test]
+    fn replay_is_idempotent_until_disabling_then_starts_a_fresh_interruption() {
+        let mut c = Coordinator::default();
+        let first = start(&mut c, "voice");
+        c.snapshot(first, vec![player("music")]);
+        c.pause_result(first, player("music"), true);
+        assert_eq!(c.begin(source("voice")), None);
+        c.cancel();
+        let next = start(&mut c, "voice");
+        assert_ne!(first, next);
+        c.snapshot(next, vec![player("music")]);
+        c.pause_result(next, player("music"), true);
+        assert_eq!(
+            c.end(&source("voice")),
+            vec![Effect::Resume {
+                generation: next,
+                players: vec![player("music")],
+            }]
+        );
+    }
+
+    #[test]
+    fn older_pause_result_waits_for_new_interruption() {
+        let mut c = Coordinator::default();
+        let a = start(&mut c, "first");
+        c.snapshot(a, vec![player("music")]);
+        c.end(&source("first"));
+        let b = start(&mut c, "second");
+        c.snapshot(b, vec![]);
+        assert!(c.pause_result(a, player("music"), true).is_empty());
+        assert_eq!(
+            c.end(&source("second")),
+            vec![Effect::Resume {
+                generation: a,
+                players: vec![player("music")]
+            }]
+        );
+    }
+
+    #[test]
+    fn replacing_voice_does_not_resume_until_new_message_finishes() {
+        let mut c = Coordinator::default();
+        let generation = start(&mut c, "first");
+        c.snapshot(generation, vec![player("music")]);
+        c.pause_result(generation, player("music"), true);
+        assert!(c.replace(&source("first"), source("second")));
+        assert!(c.end(&source("first")).is_empty());
+        assert_eq!(
+            c.end(&source("second")),
+            vec![Effect::Resume {
+                generation,
+                players: vec![player("music")],
+            }]
+        );
+    }
+
+    #[test]
+    fn moving_a_video_to_a_popout_transfers_the_active_interruption() {
+        let mut c = Coordinator::default();
+        let inline = Source {
+            view: "mention-1".into(),
+            id: "video-1".into(),
+        };
+        let popout = Source {
+            view: "video-popout-notification-1".into(),
+            id: "video".into(),
+        };
+        let generation = match c.begin(inline.clone()).unwrap() {
+            Effect::SnapshotAndPause(generation) => generation,
+            _ => unreachable!(),
+        };
+        c.snapshot(generation, vec![player("music")]);
+        c.pause_result(generation, player("music"), true);
+        assert!(c.replace(&inline, popout.clone()));
+        assert!(c.end(&inline).is_empty());
+        assert_eq!(
+            c.end(&popout),
+            vec![Effect::Resume {
+                generation,
+                players: vec![player("music")]
+            }]
+        );
+    }
+}

@@ -31,6 +31,7 @@ const PAGE_COMMANDS: &[&str] = &[
     "report_sync_status",
     "gap_recovery_report",
     "close_video_popout",
+    "media_interruption_event",
     "zoom_step",
     "voice_prefs",
     "voice_lookup",
@@ -447,6 +448,30 @@ fn local_windows_keep_exactly_their_own_commands() {
         assert!(!allowed(&app, "mention-3", local, cmd));
         assert!(!allowed(&app, "wa-default", PAGE, cmd));
     }
+    assert!(allowed(
+        &app,
+        "mention-3",
+        local,
+        "media_interruption_event"
+    ));
+    assert!(allowed(
+        &app,
+        "video-popout-notification-1",
+        local,
+        "media_interruption_event"
+    ));
+    assert!(!allowed(
+        &app,
+        "settings",
+        local,
+        "media_interruption_event"
+    ));
+    assert!(!allowed(
+        &app,
+        "wa-default",
+        "https://other.example/",
+        "media_interruption_event"
+    ));
     assert!(!allowed(
         &app,
         "video-popout-notification-1",

@@ -2765,6 +2765,7 @@ fn layout(app: &AppHandle, placements: &[Placement], _scale: f64) {
 }
 
 fn close_popup(app: &AppHandle, label: &str) {
+    crate::media_interruption::close_popup_view(label);
     forget(app, label, true);
     if let Some(win) = app.get_webview_window(label) {
         // Let the popup's in-flight IPC response and WebKit display updates

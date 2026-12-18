@@ -66,6 +66,18 @@ Switching to a WhatsApp chat closes its existing reply popups. New messages can 
 On Windows and macOS, reply popups appear in the top-right corner of the display containing the foreground window. They float above other app windows and leave keyboard focus where it is until you interact with the popup.
 Drag the title bar to move a popup, or drag an edge or corner to resize it.
 
+### Pause other media
+
+On macOS and Windows, **Settings → Notifications → Pause other media** is on by default. When you play a WhatsApp voice message or video, whatRust attempts to pause other supported players and resumes the same media after the voice messages finish or the video viewer closes. Pausing a voice message keeps the other media paused. Turning the setting off or quitting whatRust leaves paused players paused.
+
+On macOS, when a playing app cannot be paused, whatRust may temporarily mute that app instead; its playback continues silently. When WhatsApp media finishes, or when the feature is turned off or whatRust exits, the app is unmuted. This fallback requires macOS 14.2 or later and may request **System Audio Recording** permission. It discards the audio without saving it. Apps that were already muted remain muted.
+
+On Windows, the fallback can instead mute an individual active audio session when it cannot pause that player. It restores sessions it muted when WhatsApp media finishes, the feature is turned off, or whatRust exits; sessions that were already muted remain muted.
+
+Coverage depends on whether the player exposes a controllable media session; some apps, browser tabs, or simultaneous sessions may not be controllable. On macOS, browser playback can also use Automation permission and the browser's **Allow JavaScript from Apple Events** setting. whatRust checks supported running browsers so it can find playing video even when it is muted; macOS may ask for permission when a browser is first checked. In Chrome the browser setting is under **View → Developer**; in Safari it is in the Develop menu, which can be shown in Safari's Advanced settings. This setting permits applications with Automation access to run scripts in browser pages. whatRust uses it to find and control playing audio and video elements.
+
+macOS support uses the private MediaRemote interface and may be affected by system updates. The macOS integration uses the [Stop Please helper](https://github.com/chengandre/stop-please) and adapts browser handling from [SmartPause](https://github.com/yasinozmeen/smartpause). Both platforms adapt per-app mute handling from [minSolo](https://github.com/cbkow/minSolo); Windows media-session handling also adapts techniques from [rightkit-media-control](https://github.com/bogusyogi/rightkit). Their license notices are included with the app.
+
 Messages from the same chat and account share a popup; other chats get separate popups. The popup shows who wrote each message and photo previews when available. Select an earlier message to reply to it or play its voice note. You can also read a voice transcript when transcription is enabled, or reply with text, a file, a photo, or a recorded voice note. **Open Chat** takes you to the conversation for that account. The popup replaces the ordinary notification for that message. Repeat reports of the same photo are filtered, and different photos are included separately.
 
 ### Transcribe voice notes and videos

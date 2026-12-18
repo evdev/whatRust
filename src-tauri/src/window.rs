@@ -297,6 +297,7 @@ macro_rules! account_webview {
             // was dead, read back from WhatsApp's own store.
             .initialization_script(include_str!("../resources/gap-recovery.js"))
             .initialization_script(MEDIA_JS)
+            .initialization_script(include_str!("../resources/media-interruption.js"))
             .initialization_script(include_str!("../resources/video-viewer.js"))
             .initialization_script(include_str!("../resources/video-resume.js"))
             .initialization_script(if cfg!(target_os = "macos") {
@@ -381,6 +382,7 @@ macro_rules! account_webview {
             .on_navigation(|url| url.scheme() != "file")
             .on_page_load(|view, page| {
                 if page.event() == tauri::webview::PageLoadEvent::Started {
+                    crate::media_interruption::abandon_view(view.label());
                     crate::scheduled_messages::forget_view(view.app_handle(), view.label());
                     let popups = video_popouts(view.app_handle(), view.label());
                     if !popups.is_empty() {
@@ -2522,6 +2524,7 @@ pub(crate) fn release_account_webview(app: &AppHandle, label: &str) {
     if accounts::id_from_label(label).is_none() {
         return;
     }
+    crate::media_interruption::abandon_view(label);
     if crate::sessions::enabled() {
         if let Some(id) = accounts::id_from_label(label) {
             let _ = crate::sessions::close_account_view(app, id);
