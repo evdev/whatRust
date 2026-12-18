@@ -1,7 +1,12 @@
 :root { color-scheme: light dark; font: 14px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
 * { box-sizing: border-box; }
 html, body { margin: 0; width: 100%; height: 100%; }
-body { display: grid; place-items: center; background: #111b21; color: #e9edef; }
-video { width: 100%; height: 100%; object-fit: contain; background: #000; }
+body { display: flex; flex-direction: column; background: #111b21; color: #e9edef; }
+header { padding: 6px 12px; background: #202c33; cursor: grab; user-select: none; }
+main { position: relative; flex: 1; min-height: 0; display: flex; }
+select { position: absolute; right: 12px; bottom: 44px; z-index: 1; font: inherit; color: inherit; background: rgba(0, 0, 0, .8); border: 0; border-radius: 5px; padding: 4px; opacity: 0; pointer-events: none; }
+main:hover select, main:focus-within select { opacity: 1; pointer-events: auto; }
+video[hidden] ~ select { display: none; }
+video { flex: 1; min-height: 0; width: 100%; object-fit: contain; background: #000; }
 video[hidden], #status[hidden] { display: none; }
-#status { padding: 16px; text-align: center; }
+#status { margin: auto; padding: 16px; text-align: center; }

@@ -5,6 +5,7 @@
   "webviews": ["video-popout-notification-*"],
   "permissions": [
     "core:default",
+    "core:window:allow-start-dragging",
     "allow-notification-video-info",
     "allow-notification-video-chunk"
   ]

@@ -1,6 +1,7 @@
 const invoke = window.__TAURI__.core.invoke;
 const video = document.getElementById("video");
 const status = document.getElementById("status");
+const speed = document.getElementById("video-speed");
 let videoUrl = "";
 
 function fail() {
@@ -11,6 +12,7 @@ function fail() {
 }
 
 video.addEventListener("error", fail);
+speed.addEventListener("change", () => { video.playbackRate = Number(speed.value); });
 window.addEventListener("unload", () => { if (videoUrl) URL.revokeObjectURL(videoUrl); });
 
 async function loadVideo() {
@@ -28,6 +30,7 @@ async function loadVideo() {
   video.volume = info.volume;
   video.muted = info.muted;
   video.playbackRate = info.rate;
+  speed.value = String(info.rate);
   video.addEventListener("loadedmetadata", async () => {
     if (Number.isFinite(info.position) && info.position > 0) {
       try { video.currentTime = Number.isFinite(video.duration) ? Math.min(info.position, video.duration) : info.position; }

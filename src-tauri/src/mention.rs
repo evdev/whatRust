@@ -19,9 +19,9 @@ pub(crate) mod video;
 pub(crate) mod voice;
 
 pub const POPUP_W: f64 = 368.0;
-pub const POPUP_H: f64 = 100.0;
+pub const POPUP_H: f64 = 200.0;
 const POPUP_MIN_W: f64 = 300.0;
-const POPUP_MIN_H: f64 = 40.0;
+const POPUP_MIN_H: f64 = 200.0;
 const POPUP_GAP: f64 = 8.0;
 const POPUP_MARGIN: f64 = 12.0;
 const POPUP_MAX: usize = 4;
@@ -325,11 +325,15 @@ pub fn popup_origin(
     (x, y.min(bottom))
 }
 
-fn automatic_popup_height(desired: f64, work_height: f64, frame_height: f64) -> f64 {
-    // Reserve space for margins and gaps so four capped popups can still fit
-    // on a narrow display with only one column.
+fn automatic_popup_height(desired: f64, minimum: f64, work_height: f64, frame_height: f64) -> f64 {
+    // Reserve space for four popups when the display permits it. The minimum
+    // takes priority on shorter displays so the reply controls remain visible.
     let outer_limit = (work_height - 2.0 * POPUP_MARGIN - 3.0 * POPUP_GAP) / 4.0;
-    desired.min((outer_limit - frame_height).max(POPUP_MIN_H))
+    let available = (work_height - 2.0 * POPUP_MARGIN - frame_height).max(POPUP_MIN_H);
+    let minimum = minimum.clamp(POPUP_MIN_H, available);
+    desired
+        .max(minimum)
+        .min((outer_limit - frame_height).max(minimum))
 }
 
 fn popup_slots(
@@ -343,6 +347,27 @@ fn popup_slots(
         ((work_h - 2.0 * POPUP_MARGIN + POPUP_GAP) / (size.height + POPUP_GAP)).max(1.0) as usize;
     let columns =
         ((work_w - 2.0 * POPUP_MARGIN + POPUP_GAP) / (size.width + POPUP_GAP)).max(1.0) as usize;
+    // If there are too many windows to fit, spread them across the available
+    // space instead of placing the last ones directly on top of earlier ones.
+    if occupied.is_empty() && count > rows * columns {
+        let spread_rows = count.div_ceil(columns);
+        let vertical_space = (work_h - 2.0 * POPUP_MARGIN - size.height).max(0.0);
+        return (0..count)
+            .map(|index| {
+                let col = index / spread_rows;
+                let row = index % spread_rows;
+                let x = (work_x + work_w
+                    - POPUP_MARGIN
+                    - size.width
+                    - col as f64 * (size.width + POPUP_GAP))
+                    .max(work_x);
+                let y = work_y
+                    + POPUP_MARGIN
+                    + vertical_space * row as f64 / (spread_rows - 1).max(1) as f64;
+                LogicalPosition::new(x, y)
+            })
+            .collect();
+    }
     let mut available = (0..columns)
         .flat_map(|col| {
             let width = work_w - col as f64 * (size.width + POPUP_GAP);
@@ -1104,8 +1129,18 @@ pub fn mention_card(window: tauri::Webview, app: AppHandle) -> Result<CardView, 
 /// Resize only popups that have not been resized by the user. The page measures
 /// its contents; the native side enforces the monitor limit and owns layout.
 #[tauri::command]
-pub fn mention_resize(window: tauri::Webview, app: AppHandle, height: f64) -> Result<(), String> {
-    if !local_popup(&window) || !height.is_finite() || height <= 0.0 {
+pub fn mention_resize(
+    window: tauri::Webview,
+    app: AppHandle,
+    height: f64,
+    minimum_height: f64,
+) -> Result<(), String> {
+    if !local_popup(&window)
+        || !height.is_finite()
+        || height <= 0.0
+        || !minimum_height.is_finite()
+        || minimum_height <= 0.0
+    {
         return Err("forbidden".into());
     }
     lock::require_unlocked(&app)?;
@@ -1156,7 +1191,7 @@ pub fn mention_resize(window: tauri::Webview, app: AppHandle, height: f64) -> Re
             f64::from(m.work_area().size.height) / m.scale_factor()
         });
         let frame_height = f64::from(actual.size.height.saturating_sub(inner_size.height)) / scale;
-        let target = automatic_popup_height(height, work_height, frame_height);
+        let target = automatic_popup_height(height, minimum_height, work_height, frame_height);
         let current_height = f64::from(inner_size.height) / scale;
         if (target - current_height).abs() < 1.0 {
             return;
@@ -2868,9 +2903,11 @@ mod tests {
 
     #[test]
     fn automatic_height_includes_the_native_frame_in_the_screen_limit() {
-        assert_eq!(automatic_popup_height(120.0, 900.0, 25.0), 120.0);
-        assert_eq!(automatic_popup_height(600.0, 900.0, 25.0), 188.0);
-        assert_eq!(automatic_popup_height(600.0, 600.0, 0.0), 138.0);
+        assert_eq!(automatic_popup_height(120.0, 170.0, 1200.0, 25.0), 200.0);
+        assert_eq!(automatic_popup_height(600.0, 170.0, 1200.0, 25.0), 263.0);
+        assert_eq!(automatic_popup_height(600.0, 170.0, 600.0, 0.0), 200.0);
+        assert_eq!(automatic_popup_height(260.0, 260.0, 800.0, 25.0), 260.0);
+        assert_eq!(automatic_popup_height(2000.0, 2000.0, 600.0, 25.0), 551.0);
     }
 
     #[test]
@@ -2915,12 +2952,23 @@ mod tests {
 
     #[test]
     fn four_capped_popups_fit_on_a_narrow_screen() {
-        let size = LogicalSize::new(368.0, automatic_popup_height(1000.0, 800.0, 0.0));
-        let slots = popup_slots((0.0, 0.0, 400.0, 800.0), size, &[], 4);
+        let size = LogicalSize::new(368.0, automatic_popup_height(1000.0, 200.0, 1000.0, 0.0));
+        let slots = popup_slots((0.0, 0.0, 400.0, 1000.0), size, &[], 4);
         for pair in slots.windows(2) {
             assert!(pair[0].y + size.height < pair[1].y);
         }
-        assert!(slots[3].y + size.height <= 800.0 - 12.0);
+        assert!(slots[3].y + size.height <= 1000.0 - 12.0);
+    }
+
+    #[test]
+    fn popups_are_spread_out_when_the_minimum_size_exceeds_available_slots() {
+        let size = LogicalSize::new(368.0, 225.0);
+        let slots = popup_slots((0.0, 0.0, 400.0, 800.0), size, &[], 4);
+        assert_eq!(slots.len(), 4);
+        for pair in slots.windows(2) {
+            assert!(pair[1].y > pair[0].y);
+        }
+        assert!(slots[3].y + size.height <= 788.0);
     }
 
     #[test]

@@ -8,8 +8,12 @@
     <link rel="stylesheet" href="notification-video.css" />
   </head>
   <body>
-    <video id="video" controls playsinline hidden></video>
-    <p id="status" role="status">Loading video…</p>
+    <header data-tauri-drag-region>Drag to move</header>
+    <main id="player">
+      <video id="video" controls playsinline disablepictureinpicture controlslist="nopictureinpicture" hidden></video>
+      <select id="video-speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
+      <p id="status" role="status">Loading video…</p>
+    </main>
     <script src="notification-video.js"></script>
   </body>
 </html>

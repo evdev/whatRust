@@ -375,6 +375,8 @@ pub async fn mention_video_popout(
                 .title(crate::i18n::tr("Vídeo do WhatsApp"))
                 .inner_size(720.0, 480.0)
                 .min_inner_size(300.0, 200.0)
+                .decorations(true)
+                .resizable(true)
                 .on_navigation(integration::local_url)
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()

@@ -31,11 +31,24 @@ function schedulePopupResize() {
     const card = document.querySelector(".card");
     const children = Array.from(content.children).filter((child) => child.getClientRects().length);
     const gap = parseFloat(getComputedStyle(content).rowGap) || 0;
-    const contentHeight = children.reduce((sum, child) => sum + child.offsetHeight, 0)
+    const video = document.getElementById("incoming-video");
+    const player = document.getElementById("video-player");
+    let naturalVideoHeight = 0;
+    if (!player.hidden && !video.hidden) {
+      const available = Math.max(1, content.clientHeight);
+      video.style.maxHeight = `${Math.min(180, available)}px`;
+      naturalVideoHeight = Math.min(180, video.videoWidth && video.videoHeight
+        ? content.clientWidth * video.videoHeight / video.videoWidth : 180);
+    }
+    let contentHeight = children.reduce((sum, child) => sum + child.offsetHeight, 0)
       + Math.max(0, children.length - 1) * gap;
+    if (naturalVideoHeight) contentHeight += Math.max(0, naturalVideoHeight - video.offsetHeight);
     const fixedHeight = window.innerHeight - content.clientHeight
       + Math.max(0, card.scrollHeight - card.clientHeight);
-    invoke("mention_resize", { height: Math.ceil(fixedHeight + contentHeight) }).catch(() => {});
+    // Keep the reply controls and a small message area visible even when
+    // recording, attachments, or wrapped button labels make the form taller.
+    const minimumHeight = Math.ceil(fixedHeight + 44);
+    invoke("mention_resize", { height: Math.ceil(fixedHeight + contentHeight), minimumHeight }).catch(() => {});
   });
 }
 window.__whatrustResizeMention = schedulePopupResize;
@@ -55,6 +68,8 @@ async function load() {
     video.pause();
     video.removeAttribute("src");
     video.hidden = true;
+    video.playbackRate = 1;
+    document.getElementById("video-speed").value = "1";
     if (videoUrl) URL.revokeObjectURL(videoUrl);
     videoUrl = "";
     if (videoRequest) invoke("mention_video_release", { request: videoRequest }).catch(() => {});
@@ -822,6 +837,7 @@ function loadIncomingVideo(autoplay) {
     if (message !== currentMessage) return false;
     videoUrl = URL.createObjectURL(new Blob(parts, { type: info.mime }));
     video.src = videoUrl;
+    video.playbackRate = Number(document.getElementById("video-speed").value) || 1;
     videoRequest = info.request;
     keep = true;
     video.hidden = false;
@@ -851,7 +867,11 @@ function loadIncomingVideo(autoplay) {
   return videoLoadPromise;
 }
 document.getElementById("video-load").addEventListener("click", () => { loadIncomingVideo(true); });
-document.getElementById("video-popout").addEventListener("click", async () => {
+document.getElementById("video-speed").addEventListener("change", (event) => {
+  document.getElementById("incoming-video").playbackRate = Number(event.target.value);
+});
+document.getElementById("incoming-video").addEventListener("loadedmetadata", schedulePopupResize);
+async function popOutVideo(snapshot) {
   const message = currentMessage;
   const alreadyLoaded = !!videoRequest;
   if (!await loadIncomingVideo(false) || message !== currentMessage) return;
@@ -860,9 +880,10 @@ document.getElementById("video-popout").addEventListener("click", async () => {
   button.disabled = true;
   try {
     await invoke("mention_video_popout", {
-      request: videoRequest, position: video.currentTime || 0,
-      playing: alreadyLoaded ? !video.paused : true,
-      rate: video.playbackRate, volume: video.volume, muted: video.muted,
+      request: videoRequest, position: snapshot?.position ?? (video.currentTime || 0),
+      playing: snapshot?.playing ?? (alreadyLoaded ? !video.paused : true),
+      rate: snapshot?.rate ?? video.playbackRate, volume: snapshot?.volume ?? video.volume,
+      muted: snapshot?.muted ?? video.muted,
     });
     if (message === currentMessage) video.pause();
   } catch (_) {
@@ -873,6 +894,29 @@ document.getElementById("video-popout").addEventListener("click", async () => {
   } finally {
     if (message === currentMessage) button.disabled = false;
   }
+}
+let videoPopoutPending = false;
+async function requestVideoPopout(snapshot) {
+  if (videoPopoutPending) return;
+  videoPopoutPending = true;
+  try { await popOutVideo(snapshot); } finally { videoPopoutPending = false; }
+}
+document.getElementById("video-popout").addEventListener("click", () => requestVideoPopout());
+const inlineVideo = document.getElementById("incoming-video");
+function videoPlaybackSnapshot() {
+  return { position: inlineVideo.currentTime || 0, playing: !inlineVideo.paused,
+    rate: inlineVideo.playbackRate, volume: inlineVideo.volume, muted: inlineVideo.muted };
+}
+inlineVideo.addEventListener("webkitpresentationmodechanged", () => {
+  if (inlineVideo.webkitPresentationMode !== "picture-in-picture") return;
+  const snapshot = videoPlaybackSnapshot();
+  inlineVideo.webkitSetPresentationMode("inline");
+  requestVideoPopout(snapshot);
+});
+inlineVideo.addEventListener("enterpictureinpicture", () => {
+  const snapshot = videoPlaybackSnapshot();
+  if (document.pictureInPictureElement === inlineVideo) document.exitPictureInPicture().catch(() => {});
+  requestVideoPopout(snapshot);
 });
 document.getElementById("incoming-video").addEventListener("error", () => {
   const video = document.getElementById("incoming-video");
@@ -1028,7 +1072,7 @@ document.getElementById("text").addEventListener("keydown", (event) => {
   }
 });
 const resizeObserver = new ResizeObserver(schedulePopupResize);
-for (const selector of ["#history", "#later-history", "#body-text", "#incoming", "#video-player", "#heard", "#reply"]) {
+for (const selector of ["#history", "#later-history", "#body-text", "#incoming", "#video-player", ".message-content", "#heard", "#reply"]) {
   resizeObserver.observe(document.querySelector(selector));
 }
 window.addEventListener("resize", schedulePopupResize);

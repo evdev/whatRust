@@ -26,12 +26,13 @@
         <div class="message-content">
           <div id="history" aria-label="Earlier messages"></div>
           <div id="video-player" hidden>
-            <button id="video-popout" type="button">Open video in separate window</button>
             <button id="video-load" type="button" aria-label="Play video">
               <img id="video-poster" alt="" hidden />
               <span id="video-load-label">Play video</span>
             </button>
             <video id="incoming-video" controls playsinline hidden></video>
+            <button id="video-popout" type="button" aria-label="Open video in separate window">Pop out</button>
+            <select id="video-speed" aria-label="Playback speed"><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2×</option></select>
           </div>
           <div id="heard" hidden>
             <div id="heard-player">

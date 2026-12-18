@@ -10,6 +10,31 @@ const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "mention-popup.js"), "utf8");
 const prefix = source.slice(0, source.indexOf('const openButton ='));
 
+test("resize requests reserve room for reply controls that overflow the card", () => {
+  let frame, request;
+  const content = { clientHeight: 44, children: [{ offsetHeight: 44, getClientRects: () => [1] }] };
+  const card = { scrollHeight: 220, clientHeight: 190 };
+  const context = {
+    window: { innerHeight: 200 },
+    document: {
+      querySelector: (selector) => selector === ".message-content" ? content : card,
+      getElementById: (id) => id === "video-player" ? { hidden: true } : {},
+    },
+    getComputedStyle: () => ({ rowGap: "0px" }),
+    requestAnimationFrame: (fn) => { frame = fn; return 1; },
+    cancelAnimationFrame() {},
+    invoke: (command, args) => { request = { command, args }; return Promise.resolve(); },
+  };
+  vm.createContext(context);
+  const start = source.indexOf("let resizeFrame = 0;");
+  const end = source.indexOf("window.__whatrustResizeMention", start);
+  vm.runInContext(source.slice(start, end), context);
+  vm.runInContext("schedulePopupResize()", context);
+  frame();
+  assert.equal(request.command, "mention_resize");
+  assert.equal(request.args.minimumHeight, 230);
+});
+
 function popup(lookup) {
   const transcript = { textContent: "", hidden: true };
   const timers = [];
@@ -81,6 +106,7 @@ function videoPopup() {
   const elements = {
     "video-load": { addEventListener: (event, fn) => { handlers[`load:${event}`] = fn; } },
     "video-popout": { addEventListener: (event, fn) => { handlers[`popout:${event}`] = fn; } },
+    "video-speed": { value: "1", addEventListener: (event, fn) => { handlers[`speed:${event}`] = fn; } },
     "video-load-label": {},
     "incoming-video": video,
   };
@@ -126,6 +152,26 @@ test("popping out an already loaded video preserves playback state", async () =>
   assert.equal(args.muted, true);
   assert.equal(args.playing, true);
   assert.equal(popup.video.paused, true);
+});
+
+test("the notification video speed selector changes playback", async () => {
+  const popup = videoPopup();
+  popup.handlers["speed:change"]({ target: { value: "1.5" } });
+  assert.equal(popup.video.playbackRate, 1.5);
+});
+
+test("the built-in picture-in-picture control opens the movable video window", async () => {
+  const popup = videoPopup();
+  await popup.handlers["load:click"]();
+  await new Promise((resolve) => setImmediate(resolve));
+  popup.video.currentTime = 8;
+  popup.video.webkitPresentationMode = "picture-in-picture";
+  popup.video.webkitSetPresentationMode = (mode) => { popup.video.webkitPresentationMode = mode; };
+  popup.handlers["video:webkitpresentationmodechanged"]();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(popup.video.webkitPresentationMode, "inline");
+  assert.equal(popup.calls.at(-1)[0], "mention_video_popout");
+  assert.equal(popup.calls.at(-1)[1].position, 8);
 });
 
 function voicePlayer() {
