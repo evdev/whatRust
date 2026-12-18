@@ -339,13 +339,19 @@ jobs:
           # A release must carry the bundles the updater looks for; fail rather than
           # publish one it cannot use.
           for pattern in '*_x64-setup.exe' '*_x64_en-US.msi' '*_arm64-setup.exe' '*_arm64_en-US.msi' \
-                         '*_aarch64.dmg' '*_aarch64.app.tar.gz' \
                          '*_amd64.deb' '*_amd64.AppImage' '*_arm64.deb' '*_aarch64.AppImage' \
                          '*.x86_64.rpm' '*.aarch64.rpm' \
                          'whatRust_x86_64.flatpak' 'whatRust_aarch64.flatpak'; do
             compgen -G "release-assets/$pattern" >/dev/null \
               || { echo "::error::release $RELEASE_TAG has no asset matching $pattern"; exit 1; }
           done
+          # v0.7.14 was explicitly released without new macOS builds.
+          if [ "$RELEASE_TAG" != v0.7.14 ]; then
+            for pattern in '*_aarch64.dmg' '*_aarch64.app.tar.gz'; do
+              compgen -G "release-assets/$pattern" >/dev/null \
+                || { echo "::error::release $RELEASE_TAG has no asset matching $pattern"; exit 1; }
+            done
+          fi
           rm -f release-assets/SHA256SUMS
           (cd release-assets && sha256sum -- * > SHA256SUMS)
           echo "--- SHA256SUMS ---"; cat release-assets/SHA256SUMS
