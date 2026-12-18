@@ -159,10 +159,13 @@ fn ogg_packets(data: &[u8]) -> Result<Vec<Vec<u8>>, VoiceError> {
 
 /// WhatsApp packs several Opus frames into one packet, and a silent moment is a
 /// frame of length zero. Apple's decoder, which FluidVoice uses, stops on that
-/// packet (`OSStatus -39`) and refuses the whole note. A note that parses
-/// cleanly is returned unchanged. Otherwise the real frames are written back
-/// as ordinary single-frame packets.
+/// packet (`OSStatus -39`) and refuses the whole note. Other notes end with
+/// an empty Ogg page that makes Apple's reader report zero samples. Repair
+/// these cases before handing the note to the local transcription service.
 pub(crate) fn repair_opus(data: &[u8]) -> Option<Vec<u8>> {
+    if !data.starts_with(b"OggS") {
+        return None;
+    }
     let packets = ogg_packets(data).ok()?;
     let head = packets
         .iter()
@@ -186,10 +189,60 @@ pub(crate) fn repair_opus(data: &[u8]) -> Option<Vec<u8>> {
             Err(()) => repair = true,
         }
     }
-    if !repair || frames.is_empty() {
+    if frames.is_empty() {
         return None;
     }
-    remux_opus(head, tags, &frames).ok()
+    if repair {
+        return remux_opus(head, tags, &frames).ok();
+    }
+    repair_empty_end_page(data)
+}
+
+/// Move the end marker from a standalone empty page to the last audio page.
+/// Keep every original packet and the audio page's granule position.
+fn repair_empty_end_page(data: &[u8]) -> Option<Vec<u8>> {
+    let trailer = data.len().checked_sub(27)?;
+    let end_page = &data[trailer..];
+    if &end_page[..6] != b"OggS\0\x04" || end_page[6..14] != [0xff; 8] || end_page[26] != 0 {
+        return None;
+    }
+
+    let mut offset = 0;
+    let last_page = loop {
+        let header = data.get(offset..offset + 27)?;
+        if &header[..5] != b"OggS\0" {
+            return None;
+        }
+        let table_end = offset + 27 + usize::from(header[26]);
+        let lacing = data.get(offset + 27..table_end)?;
+        let page_end = table_end + lacing.iter().map(|&n| usize::from(n)).sum::<usize>();
+        if page_end >= trailer {
+            if page_end != trailer || *lacing.last()? == 255 || table_end == page_end {
+                return None;
+            }
+            break offset;
+        }
+        offset = page_end;
+    };
+
+    let audio_page = &data[last_page..trailer];
+    let granule = i64::from_le_bytes(audio_page[6..14].try_into().ok()?);
+    let sequence = u32::from_le_bytes(audio_page[18..22].try_into().ok()?);
+    if audio_page[5] & 0x06 != 0
+        || granule <= 0
+        || audio_page[14..18] != end_page[14..18]
+        || sequence.wrapping_add(1).to_le_bytes() != end_page[18..22]
+    {
+        return None;
+    }
+
+    let mut repaired = data[..trailer].to_vec();
+    let page = &mut repaired[last_page..];
+    page[5] |= 0x04;
+    page[22..26].fill(0);
+    let crc = ogg_crc(page);
+    page[22..26].copy_from_slice(&crc.to_le_bytes());
+    Some(repaired)
 }
 
 struct OpusFrame {
@@ -709,6 +762,38 @@ mod tests {
         cbr.extend_from_slice(frame);
         cbr.extend_from_slice(frame);
         assert!(repair_opus(&wrap_packets(&ogg, &[&cbr])).is_none());
+    }
+
+    #[test]
+    fn an_empty_end_page_is_removed_without_changing_the_audio() {
+        let original = tone_ogg();
+        let mut note = original.clone();
+        let mut offset = 0;
+        while note[offset + 5] & 0x04 == 0 {
+            let table_end = offset + 27 + usize::from(note[offset + 26]);
+            offset = table_end
+                + note[offset + 27..table_end]
+                    .iter()
+                    .map(|&n| usize::from(n))
+                    .sum::<usize>();
+        }
+        let page = &mut note[offset..];
+        page[5] = 0;
+        page[22..26].fill(0);
+        let crc = ogg_crc(page);
+        page[22..26].copy_from_slice(&crc.to_le_bytes());
+        let serial = u32::from_le_bytes(page[14..18].try_into().unwrap());
+        let sequence = u32::from_le_bytes(page[18..22].try_into().unwrap());
+        let mut end_page = [0u8; 27];
+        end_page[..6].copy_from_slice(b"OggS\0\x04");
+        end_page[6..14].copy_from_slice(&(-1i64).to_le_bytes());
+        end_page[14..18].copy_from_slice(&serial.to_le_bytes());
+        end_page[18..22].copy_from_slice(&(sequence + 1).to_le_bytes());
+        let crc = ogg_crc(&end_page);
+        end_page[22..26].copy_from_slice(&crc.to_le_bytes());
+        note.extend_from_slice(&end_page);
+
+        assert_eq!(repair_opus(&note).unwrap(), original);
     }
 
     #[test]

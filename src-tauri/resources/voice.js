@@ -1131,10 +1131,16 @@
     delete retryCount[id];
     var view = known[id];
     var target = view && view.media === "video" ? videoQueue : queue;
+    var state = target.state(id);
+    if (state === "queued" || state === "run") return;
     if (!target.forget(id)) return;
-    delete known[id];
+    // Discard an older lookup and show progress even while waiting for a slot.
+    delete checking[id];
+    known[id] = { id: id, status: "loading" };
+    if (view && view.media === "video") known[id].media = "video";
     delete retryAt[id];
     target.add(id);
+    paint(id);
   };
 
   function settleFailure(id, error, media) {
@@ -1298,12 +1304,13 @@
       known[id] = cached;
       paint(id);
     }
-    checking[id] = true;
+    var check = checking[id] = {};
     var at = 0;
     var message = incoming ? Promise.resolve(incoming) : Promise.resolve().then(function () {
       return root.WPP.chat.getMessageById(id);
     });
     message.then(function (msg) {
+      if (checking[id] !== check) return null;
       at = messageTime(msg);
       if (isVideoMessage(msg)) {
         times[id] = at;
@@ -1313,7 +1320,7 @@
         }
         var bytes = mediaBytes(msg);
         return invoke("voice_lookup", { id: id }).then(function (looked) {
-          finishVideo(id, looked, bytes);
+          if (checking[id] === check) finishVideo(id, looked, bytes);
           return null;
         });
       }
@@ -1321,6 +1328,7 @@
       else return invoke("voice_lookup", { id: id });
       return null;
     }).then(function (looked) {
+      if (checking[id] !== check) return;
       if (!looked || known[id] && known[id].skip) return;
       if (looked.status === "disabled") return;
       if (looked.status === "ready") {
@@ -1343,9 +1351,9 @@
         paint(id);
       }
     }).catch(function () {
-      retryAt[id] = Date.now() + 5000;
+      if (checking[id] === check) retryAt[id] = Date.now() + 5000;
     }).then(function () {
-      delete checking[id];
+      if (checking[id] === check) delete checking[id];
     });
   }
 
@@ -1353,9 +1361,10 @@
     id = resolveVoiceId(id);
     if (!prefs.video || known[id] || checking[id]) return;
     if (retryAt[id] && Date.now() < retryAt[id]) return;
-    checking[id] = true;
+    var check = checking[id] = {};
     var bytes = 0;
     root.WPP.chat.getMessageById(id).then(function (msg) {
+      if (checking[id] !== check) return null;
       times[id] = messageTime(msg);
       if (!isVideoMessage(msg)) {
         if (!isVoiceMessage(msg)) known[id] = { skip: true };
@@ -1364,11 +1373,12 @@
       bytes = mediaBytes(msg);
       return invoke("voice_lookup", { id: id });
     }).then(function (looked) {
+      if (checking[id] !== check) return;
       finishVideo(id, looked, bytes);
     }).catch(function () {
-      retryAt[id] = Date.now() + 5000;
+      if (checking[id] === check) retryAt[id] = Date.now() + 5000;
     }).then(function () {
-      delete checking[id];
+      if (checking[id] === check) delete checking[id];
     });
   }
 

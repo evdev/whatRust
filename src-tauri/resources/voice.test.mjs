@@ -398,6 +398,66 @@ listeners["chat.new_message"]({ id: "false_456@c.us_DISABLED", type: "ptt" });
 await new Promise((resolve) => setImmediate(resolve));
 assert(!calls.some(([cmd, noteId]) => cmd === "voice_lookup" && noteId === "false_456@c.us_DISABLED"), "disabled transcription ignores incoming notes");
 
+// A retry must paint progress while it waits behind two active notes, and a
+// repeated click must not enqueue another copy of the same audio.
+const queuedListeners = {};
+const queuedTarget = "false_123@c.us_EMPTYRETRY";
+const queuedRow = new El("div");
+queuedRow.setAttribute("data-id", queuedTarget);
+const queuedDownloads = [];
+const pendingDownloads = {};
+const raceTarget = "false_123@c.us_RACERETRY";
+let finishOldLookup;
+const queuedLive = {
+  location: { origin: "https://web.whatsapp.com" },
+  __WHATRUST_AUDIO_SMOKE: true,
+  document: { createElement: tag => new El(tag), querySelectorAll: selector => selector === `[data-id="${queuedTarget}"]` ? [queuedRow] : [] },
+  WPP: { isReady: true, on: (event, fn) => { queuedListeners[event] = fn; }, chat: {
+    getMessageById: async () => null,
+    downloadMedia(id) {
+      queuedDownloads.push(id);
+      if (id === queuedTarget) return Promise.resolve(new Blob(["audio"]));
+      return new Promise(resolve => { pendingDownloads[id] = resolve; });
+    },
+  } },
+  __TAURI__: { core: { invoke: async (cmd, args) => {
+    if (cmd === "voice_prefs") return { enabled: true };
+    if (cmd === "voice_lookup") {
+      if (args.id === raceTarget) return new Promise(resolve => { finishOldLookup = resolve; });
+      return args.id === queuedTarget ? { id: queuedTarget, status: "ready", text: "" } : { status: "missing" };
+    }
+    if (cmd === "transcribe_voice") {
+      const length = args[0] * 256 + args[1];
+      const id = new TextDecoder().decode(args.slice(2, 2 + length));
+      return { id, status: "ready", text: "recognized" };
+    }
+  } } },
+  setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+  Blob, Uint8Array, TextEncoder, Promise,
+};
+queuedLive.window = queuedLive;
+runInNewContext(source, queuedLive);
+await new Promise(resolve => setImmediate(resolve));
+queuedListeners["chat.new_message"]({ id: queuedTarget, type: "ptt" });
+for (let n = 0; n < 4; n++) await new Promise(resolve => setImmediate(resolve));
+for (const id of ["false_123@c.us_BUSY1", "false_123@c.us_BUSY2"]) queuedListeners["chat.new_message"]({ id, type: "ptt" });
+for (let n = 0; n < 4; n++) await new Promise(resolve => setImmediate(resolve));
+const queuedRetryButton = queuedRow.querySelector("[data-wr-voice]").children[1];
+queuedRetryButton.listeners.click.forEach(fn => fn({ stopPropagation() {} }));
+assert(queuedLive.__whatrustAudioSmoke.state(queuedTarget).queued === "queued", "retry waits for an occupied transcription queue");
+assert(queuedRow.querySelector("[data-wr-voice]").children[0].textContent === "Transcrevendo…", "a queued retry immediately displays transcription progress");
+queuedLive.__whatrustVoiceRetry(queuedTarget);
+queuedListeners["chat.new_message"]({ id: raceTarget, type: "ptt" });
+for (let n = 0; n < 3; n++) await new Promise(resolve => setImmediate(resolve));
+queuedLive.__whatrustVoiceRetry(raceTarget);
+finishOldLookup({ id: raceTarget, status: "ready", text: "" });
+for (let n = 0; n < 3; n++) await new Promise(resolve => setImmediate(resolve));
+assert(queuedLive.__whatrustAudioSmoke.view(raceTarget).status === "loading", "an older saved-result lookup cannot overwrite retry progress");
+pendingDownloads["false_123@c.us_BUSY1"](new Blob(["audio"]));
+for (let n = 0; n < 8; n++) await new Promise(resolve => setImmediate(resolve));
+assert(queuedDownloads.filter(id => id === queuedTarget).length === 1, "repeated retry clicks download the note only once");
+assert(queuedLive.__whatrustAudioSmoke.view(queuedTarget).text === "recognized", "the queued retry displays its new transcript");
+
 // A stored voice note can be shown in replacement mode without enabling the
 // transcription watcher or invoking the provider-backed voice lookup.
 const storedCalls = [];
