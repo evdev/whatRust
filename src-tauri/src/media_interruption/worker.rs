@@ -115,7 +115,6 @@ fn list_primary_sources(helper: &mut Option<platform::Helper>) -> Option<Vec<pla
     }
 }
 
-#[cfg(target_os = "macos")]
 fn list_target_sources(
     helper: &mut Option<platform::Helper>,
     targets: &[platform::Target],
@@ -392,7 +391,6 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                     deferred.push(Message::Resume(generation, players));
                     continue;
                 }
-                #[cfg(target_os = "macos")]
                 let current = {
                     let sought: Vec<_> = players
                         .iter()
@@ -404,8 +402,6 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                         .collect();
                     list_target_sources(&mut helper, &sought)
                 };
-                #[cfg(not(target_os = "macos"))]
-                let current = list_sources(&mut helper);
                 let mut players = players.into_iter();
                 while let Some(player) = players.next() {
                     if PENDING_BEGINS.load(Ordering::SeqCst) != 0 {
