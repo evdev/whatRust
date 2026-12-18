@@ -1,101 +1,9 @@
-name: Build installers
-run-name: Build Windows and macOS installers for ${{ github.sha }}
-# Build the checked-in installers when this workflow changes, or on manual dispatch.
-
-on:
-  workflow_dispatch:
-  push:
-    paths:
-      - .github/workflows/build-windows-installers.yml
-
+name: Verify published Windows installers
+on: workflow_dispatch
 permissions:
-  contents: write
-
+  contents: read
 jobs:
-  bundle:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: windows-latest
-            arch: x64
-          - runner: windows-11-arm
-            arch: arm64
-    runs-on: ${{ matrix.runner }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - name: Put clang on PATH for ring
-        if: matrix.arch == 'arm64'
-        shell: pwsh
-        run: |
-          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
-          if (-not $clang) {
-            $clang = Get-ChildItem -Path "$env:ProgramFiles\LLVM","$env:ProgramFiles\Microsoft Visual Studio" -Filter clang.exe -Recurse -ErrorAction SilentlyContinue |
-              Select-Object -First 1
-          }
-          if (-not $clang) { throw 'clang.exe not found' }
-          $path = if ($clang.Source) { $clang.Source } else { $clang.FullName }
-          Split-Path $path | Add-Content -Path $env:GITHUB_PATH -Encoding utf8NoBOM
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: "./src-tauri -> target"
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
-        with:
-          args: --bundles nsis -- --locked
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: whatRust-${{ matrix.arch }}-setup
-          path: src-tauri/target/**/bundle/nsis/*_${{ matrix.arch }}-setup.exe
-          if-no-files-found: error
-
-  macos:
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
-        with:
-          targets: aarch64-apple-darwin
-      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: "./src-tauri -> target"
-      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
-        with:
-          args: --target aarch64-apple-darwin --bundles dmg -- --locked
-      - name: Verify Apple Silicon disk image
-        shell: bash
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          images=(src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*_aarch64.dmg)
-          test "${#images[@]}" -eq 1
-          mount="$RUNNER_TEMP/whatrust-dmg"
-          mkdir -p "$mount"
-          hdiutil attach "${images[0]}" -mountpoint "$mount" -nobrowse -readonly
-          trap 'hdiutil detach "$mount"' EXIT
-          executable="$mount/whatRust.app/Contents/MacOS/whatrust"
-          test -x "$executable"
-          lipo -archs "$executable" | grep -qw arm64
-          # Pack the app from the disk image. The bundler does not leave a .app beside the dmg.
-          version=$(awk -F'"' '/^version = / { print $2; exit }' src-tauri/Cargo.toml)
-          case "$version" in
-            *.*.*) ;;
-            *) echo "::error::could not read the package version" >&2; exit 1 ;;
-          esac
-          out="src-tauri/target/aarch64-apple-darwin/release/bundle/macos/whatRust_${version}_aarch64.app.tar.gz"
-          mkdir -p "$(dirname "$out")"
-          COPYFILE_DISABLE=1 tar -czf "$out" -C "$mount" whatRust.app
-          test -s "$out"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: whatRust-macos-arm64
-          path: |
-            src-tauri/target/**/bundle/dmg/*_aarch64.dmg
-            src-tauri/target/**/bundle/macos/*_aarch64.app.tar.gz
-          if-no-files-found: error
-
-  verify-windows:
-    needs: bundle
+  verify:
     strategy:
       fail-fast: false
       matrix:
@@ -107,69 +15,55 @@ jobs:
             arch: arm64
             machine: 43620
     runs-on: ${{ matrix.runner }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      ARCH: ${{ matrix.arch }}
+      MACHINE: ${{ matrix.machine }}
     steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: whatRust-${{ matrix.arch }}-setup
-          path: built-installer
-      - name: Install and start the packaged app
+      - name: Verify checksums and exercise the updater's Windows installer switches
         shell: pwsh
-        env:
-          EXPECTED_MACHINE: ${{ matrix.machine }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $setups = @(Get-ChildItem built-installer -Filter '*-setup.exe' -Recurse)
-          if ($setups.Count -ne 1) { throw 'Expected exactly one installer' }
-          $installer = Start-Process -FilePath $setups[0].FullName -ArgumentList '/S' -Wait -PassThru
-          if ($installer.ExitCode -ne 0) { throw "Installer exited with $($installer.ExitCode)" }
+          $PSNativeCommandUseErrorActionPreference = $true
+          function Get-Setup($version) {
+            $target = Join-Path $env:RUNNER_TEMP "whatrust-$version"
+            New-Item -ItemType Directory -Path $target | Out-Null
+            $name = "whatRust_${version}_$($env:ARCH)-setup.exe"
+            gh release download "v$version" --dir $target --pattern $name --pattern SHA256SUMS
+            $line = @(Get-Content (Join-Path $target SHA256SUMS) | Where-Object { $_ -match "^([0-9a-f]{64})\s+\*?$([regex]::Escape($name))$" })
+            if ($line.Count -ne 1) { throw "Missing checksum for $name" }
+            $setup = Join-Path $target $name
+            if ((Get-FileHash $setup -Algorithm SHA256).Hash -ne $line[0].Substring(0, 64)) { throw "Invalid checksum for $name" }
+            return $setup
+          }
+          $previous = Get-Setup '0.7.11'
+          $current = Get-Setup '0.7.12'
+          $install = Start-Process $previous -ArgumentList '/S' -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Initial installation failed: $($install.ExitCode)" }
           $exe = Join-Path $env:LOCALAPPDATA 'whatRust\whatrust.exe'
-          $stream = [System.IO.File]::OpenRead($exe)
+          if (!(Test-Path $exe)) { throw 'No executable after initial installation' }
+          $before = (Get-FileHash $exe -Algorithm SHA256).Hash
+          $update = Start-Process $current -ArgumentList '/P','/UPDATE','/R' -PassThru
           try {
-            $reader = [System.IO.BinaryReader]::new($stream)
-            $stream.Position = 0x3c; $offset = $reader.ReadInt32()
-            $stream.Position = $offset; if ($reader.ReadUInt32() -ne 0x4550) { throw 'Invalid PE header' }
-            if ($reader.ReadUInt16() -ne [int]$env:EXPECTED_MACHINE) { throw 'Wrong executable architecture' }
-          } finally { $stream.Dispose() }
-          $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
-          try {
+            if (!$update.WaitForExit(120000)) { throw 'Update did not complete in 120 seconds' }
+            if ($update.ExitCode -ne 0) { throw "Installer update failed: $($update.ExitCode)" }
+            if ((Get-FileHash $exe -Algorithm SHA256).Hash -eq $before) { throw 'Update did not replace the executable' }
+            $stream = [IO.File]::OpenRead($exe)
+            try {
+              $reader = [IO.BinaryReader]::new($stream)
+              $stream.Position = 0x3c
+              $stream.Position = $reader.ReadInt32()
+              if ($reader.ReadUInt32() -ne 0x4550) { throw 'Invalid PE header' }
+              if ($reader.ReadUInt16() -ne [int]$env:MACHINE) { throw 'Wrong executable architecture' }
+            } finally { $stream.Dispose() }
+            $version = (Get-Item $exe).VersionInfo.ProductVersion
+            if ($version -and $version -notmatch '^0\.7\.12(?:\.0)?$') { throw "Unexpected installed version: $version" }
             Start-Sleep -Seconds 12
-            $app.Refresh()
-            if ($app.HasExited) { throw "App exited during startup: $($app.ExitCode)" }
-          } finally { if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force } }
-
-  publish:
-    if: github.ref == 'refs/heads/master'
-    needs: [bundle, macos, verify-windows]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          ref: ${{ github.sha }}
-      - name: Synchronize installers from the published release
-        shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          GH_REPO: ${{ github.repository }}
-          TEMP: ${{ runner.temp }}
-        run: |
-          set -euo pipefail
-          tag=$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)
-          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo 'No stable versioned GitHub release found'; exit 1; }
-          mkdir release-assets
-          gh release download "$tag" --dir release-assets --pattern SHA256SUMS --pattern '*_arm64-setup.exe' --pattern '*_x64-setup.exe' --pattern '*_aarch64.dmg' --pattern '*_aarch64.app.tar.gz'
-          node scripts/sync-github-release.mjs release-assets "$tag"
-          pwsh -File scripts/test-windows-bootstrap.ps1
-      - name: Commit the installers
-        shell: bash
-        env:
-          SOURCE_SHA: ${{ github.sha }}
-        run: |
-          set -euo pipefail
-          remote=$(git ls-remote origin refs/heads/master | cut -f1)
-          test "$remote" = "$SOURCE_SHA" || { echo 'master changed while installers were building; refusing to overwrite it' >&2; exit 1; }
-          git config user.name 'github-actions[bot]'
-          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
-          git add -A installers install.ps1 README.md
-          if git diff --cached --quiet; then echo 'Installers are unchanged'; exit 0; fi
-          git commit -m "Rebuild installers for ${SOURCE_SHA:0:7}"
-          git push origin HEAD:refs/heads/master
+            $app = @(Get-Process whatrust -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)
+            if (!$app) { throw 'Updated app did not stay running after the updater relaunched it' }
+            Write-Host "Verified $($env:ARCH) v0.7.11 to v0.7.12 with the published installers"
+          } finally {
+            if (!$update.HasExited) { Stop-Process -Id $update.Id -Force }
+            Get-Process whatrust -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
