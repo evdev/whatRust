@@ -947,10 +947,20 @@ pub async fn setup_transcription(
                 .map_err(|_| "Transcription setup is already running".to_string())?;
             #[cfg(target_arch = "aarch64")]
             {
-                let _ = (model, replace);
                 if crate::cohere_asr::configured(&app) {
-                    return Err("Existing transcription is already configured".to_string());
+                    if !replace {
+                        return Err("Existing transcription is already configured".to_string());
+                    }
+                    return crate::transcription_setup::install_cohere(
+                        &app,
+                        "nano",
+                        true,
+                        |message| {
+                            let _ = window.emit("transcription-setup-progress", message);
+                        },
+                    );
                 }
+                let _ = model;
                 crate::transcription_setup::install_geniex(|message| {
                     let _ = window.emit("transcription-setup-progress", message);
                 })
