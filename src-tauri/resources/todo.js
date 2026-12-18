@@ -3623,7 +3623,8 @@
 
   function menuIcon(action) {
     var path = '<path d="M12 5v14M5 12h14"/>';
-    if (action === "summarize") path = '<path d="M5 5h14M5 9h14M5 13h9M5 17h9"/><path d="m17 15 1 2 2 1-2 1-1 2-1-2-2-1 2-1z"/>';
+    if (action === "bookmark") path = '<path d="M6 3h12v18l-6-4-6 4z"/>';
+    else if (action === "summarize") path = '<path d="M5 5h14M5 9h14M5 13h9M5 17h9"/><path d="m17 15 1 2 2 1-2 1-1 2-1-2-2-1 2-1z"/>';
     else if (action === "remind") path = '<circle cx="12" cy="13" r="7"/><path d="M12 10v3.5l2 1.5M9 5.5a4 4 0 0 1 6 0"/>';
     else if (action === "waiting" || action === "reply-open") path = '<path d="M6 6h12a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H10l-3 3v-3H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2z"/>' + (action === "waiting" ? '<circle cx="9" cy="12" r=".9" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r=".9" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r=".9" fill="currentColor" stroke="none"/>' : "");
     else if (action === "owe") path = '<path d="M8 7h9a3 3 0 0 1 0 6H8"/><path d="M11 10 8 13l3 3"/>';

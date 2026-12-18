@@ -76,7 +76,7 @@
     if (!expectedIdentity || activeChat() !== chat) return Promise.reject(new Error("context_changed"));
     return root.__TAURI__.core.invoke("bookmarks", { request: { action: action, chat_id: chat,
       expected_identity: expectedIdentity,
-      msg_token: item ? item.msg_token : null, msg_id: item ? item.msg_id : null, name: name == null ? null : name } });
+      msg_token: item ? item.msg_token : null, msg_id: item ? item.msg_id : null, sent_at: item ? item.sent_at || null : null, name: name == null ? null : name } });
   }
   function update(items, chat, requestKey) {
     if (key(chat) !== requestKey || activeChat() !== chat) return false;
@@ -222,6 +222,63 @@
       return !!(message && (message.isRevoked || message.type === "revoked" || fields.isRevoked || fields.type === "revoked"));
     } catch (_) { return false; }
   }
+  function sentAt(item) {
+    if (item.sent_at) return item.sent_at;
+    try {
+      const chat = root.WPP.chat.getActiveChat();
+      const collection = chat && chat.msgs;
+      const models = collection && (typeof collection.getModelsArray === "function" ? collection.getModelsArray() : collection.models || collection._models) || [];
+      const message = models.find(function (model) { return model && model.id && matchesMessage(item, wid(model.id)); });
+      const fields = message && (message.attributes || message);
+      let time = Number(message && (message.t || message.timestamp) || fields && (fields.t || fields.timestamp) || 0);
+      if (time > 0 && time < 1e12) time *= 1000;
+      return time > 0 && time <= 253402300799999 ? time : 0;
+    } catch (_) { return 0; }
+  }
+  // Older bookmarks may only contain the row's bare token. Group message keys
+  // also need the sender, so recover the real key from WhatsApp's history.
+  async function historyKey(chat, item, captured) {
+    const wpp = root.WPP;
+    if (!wpp || !wpp.chat) return "";
+    function keyOf(message) {
+      const id = message && (message.id || (message.attributes && message.attributes.id));
+      const full = wid(id);
+      return /^(true|false)_/.test(full) && matchesMessage(item, full) ? full : "";
+    }
+    try {
+      const model = wpp.chat.getActiveChat();
+      const collection = model && model.msgs;
+      const loaded = collection && (typeof collection.getModelsArray === "function" ? collection.getModelsArray() : collection.models || collection._models) || [];
+      for (const message of loaded) { const id = keyOf(message); if (id) return id; }
+    } catch (_) {}
+    if (typeof wpp.chat.getMessages !== "function") return "";
+    const deadline = Date.now() + 20000;
+    let cursor = "", cursorAt = Infinity;
+    for (let page = 0; page < 250 && Date.now() < deadline; page++) {
+      if (!inContext(chat, captured)) return "";
+      let timer, batch;
+      try {
+        const options = cursor ? { count: 100, direction: "before", id: cursor } : { count: 100 };
+        batch = await Promise.race([
+          Promise.resolve().then(function () { return wpp.chat.getMessages(chat, options); }),
+          new Promise(function (_, reject) { timer = setTimeout(function () { reject(new Error("timeout")); }, Math.min(5000, Math.max(1, deadline - Date.now()))); })
+        ]);
+      } catch (_) { return ""; } finally { clearTimeout(timer); }
+      if (!inContext(chat, captured) || !Array.isArray(batch) || !batch.length) return "";
+      let oldest = "", oldestAt = Infinity;
+      for (const message of batch) {
+        const found = keyOf(message);
+        if (found) return found;
+        const fields = message && (message.attributes || message);
+        const at = Number(message && (message.t || message.timestamp) || fields && (fields.t || fields.timestamp) || 0);
+        const id = wid(message && (message.id || fields && fields.id));
+        if (id && at && at < oldestAt) { oldest = id; oldestAt = at; }
+      }
+      if (!oldest || oldest === cursor || oldestAt > cursorAt) return "";
+      cursor = oldest; cursorAt = oldestAt;
+    }
+    return "";
+  }
   function jump(chat, item, captured, close) {
     if (!inContext(chat, captured)) { watch(); return; }
     const targetKey = captured + "|" + item.msg_token;
@@ -244,22 +301,28 @@
     if (/^(true|false)_/.test(item.msg_id)) ids.push(item.msg_id);
     ids.push("false_" + chat + "_" + item.msg_token, "true_" + chat + "_" + item.msg_token);
     (async function () {
-      for (const id of [...new Set(ids)]) {
-        if (captured !== key(chat) || activeChat() !== chat) return;
-        try {
-          let timer;
-          const opened = await Promise.race([
-            Promise.resolve().then(function () { return wpp.chat.openChatAt(chat, id); }),
-            new Promise(function (_, reject) { timer = setTimeout(function () { reject(new Error("timeout")); }, 5000); })
-          ]).finally(function () { clearTimeout(timer); });
-          if (opened === false) continue;
-          for (let i = 0; i < 12; i++) {
-            if (show()) return;
-            if (captured !== key(chat) || activeChat() !== chat) return;
-            await new Promise(function (resolve) { setTimeout(resolve, 250); });
-          }
-        } catch (_) {}
+      async function tryIds(candidates) {
+        for (const id of [...new Set(candidates)]) {
+          if (captured !== key(chat) || activeChat() !== chat) return false;
+          try {
+            let timer;
+            const opened = await Promise.race([
+              Promise.resolve().then(function () { return wpp.chat.openChatAt(chat, id); }),
+              new Promise(function (_, reject) { timer = setTimeout(function () { reject(new Error("timeout")); }, 5000); })
+            ]).finally(function () { clearTimeout(timer); });
+            if (opened === false && !show()) continue;
+            for (let i = 0; i < 12; i++) {
+              if (show()) return true;
+              if (captured !== key(chat) || activeChat() !== chat) return false;
+              await new Promise(function (resolve) { setTimeout(resolve, 250); });
+            }
+          } catch (_) {}
+        }
+        return false;
       }
+      if (await tryIds(ids)) return;
+      const recovered = await historyKey(chat, item, captured);
+      if (recovered && !ids.includes(recovered) && await tryIds([recovered])) return;
       if (captured === key(chat) && activeChat() === chat) { unavailable.add(targetKey); notify(L("Mensagem indisponível. O marcador foi mantido.", "Message unavailable. The bookmark was kept.")); }
     })();
   }
@@ -305,16 +368,22 @@
       card.setAttribute("data-wr-bookmark-card", item.msg_token);
       card.setAttribute("data-wr-bookmark-name", item.name);
       card.setAttribute("data-wr-bookmark-lang", root.__WR_LANG || "");
-      card.style.cssText = "box-sizing:border-box;display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:5px auto;padding:4px 8px;width:fit-content;max-width:90%;border-radius:8px;background:#d9f3e6;color:#174737;font:13px system-ui";
-      const name = doc.createElement("span"); name.textContent = "🔖 " + item.name; name.style.cssText = "min-width:0;overflow-wrap:anywhere";
+      card.style.cssText = "box-sizing:border-box;display:flex;align-items:center;gap:8px;margin:5px auto;padding:5px 8px;width:fit-content;max-width:90%;border-radius:8px;background:#d9f3e6;color:#174737;font:13px system-ui";
+      const icon = doc.createElementNS("http://www.w3.org/2000/svg", "svg");
+      icon.setAttribute("viewBox", "0 0 24 24"); icon.setAttribute("width", "16"); icon.setAttribute("height", "16"); icon.setAttribute("aria-hidden", "true"); icon.style.flex = "none";
+      const shape = doc.createElementNS("http://www.w3.org/2000/svg", "path"); shape.setAttribute("d", "M6 3h12v18l-6-4-6 4z"); shape.setAttribute("fill", "none"); shape.setAttribute("stroke", "currentColor"); shape.setAttribute("stroke-width", "2"); shape.setAttribute("stroke-linejoin", "round"); icon.appendChild(shape);
+      const name = doc.createElement("span"); name.textContent = item.name; name.style.cssText = "min-width:0;overflow-wrap:anywhere;font-weight:700";
       const captured = currentKey;
       const rename = button(L("Renomear", "Rename"), function () {
         if (inContext(chat, captured)) editName(chat, item, false); else watch();
       });
       rename.setAttribute("data-wr-bookmark-rename", item.msg_token);
-      card.append(name, rename, button(L("Remover", "Remove"), function () {
+      const controls = doc.createElement("div"); controls.style.cssText = "display:flex;flex-direction:column;align-items:stretch;flex:none";
+      const removeButton = button(L("Remover", "Remove"), function () {
         if (inContext(chat, captured)) remove(chat, item); else watch();
-      }));
+      });
+      [rename, removeButton].forEach(function (control) { control.style.cssText += ";font-size:10px;line-height:1.2;padding:3px 5px"; });
+      controls.append(rename, removeButton); card.append(icon, name, controls);
       preserveScroll(row, function () { row.insertBefore(card, row.firstChild); });
     });
   }
@@ -340,7 +409,9 @@
     const chat = normalize(chatId), msgId = extract.msg_id || "";
     let msgToken = extract.msg_token;
     if (msgId.startsWith("true_") && msgToken === token(msgId) + "_out") msgToken = token(msgId);
-    const item = { msg_token: msgToken, msg_id: msgId };
+    const item = { chat_id: chat, msg_token: msgToken, msg_id: msgId };
+    const epoch = Number(extract.msg_epoch);
+    item.sent_at = Number.isFinite(epoch) && epoch > 0 && epoch <= 253402300799999 ? Math.round(epoch) : sentAt(item) || null;
     if (!chat || activeChat() !== chat || !key(chat) || !item.msg_token) return;
     editName(chat, item, true);
   };
@@ -362,8 +433,9 @@
         const line = doc.createElement("div"); line.style.cssText = "border-top:1px solid #8696a044;padding:4px 0";
         const open = button(item.name, function () { jump(chat, item, captured, leave); }); open.style.cssText += ";display:block;width:100%;overflow-wrap:anywhere;font-weight:600";
         line.appendChild(open);
-        if (item.created_at) {
-          const date = doc.createElement("div"); date.textContent = new Date(item.created_at).toLocaleDateString(); date.style.cssText = "padding:0 9px;font-size:12px;opacity:.7"; line.appendChild(date);
+        const sent = sentAt(item);
+        if (sent) {
+          const date = doc.createElement("div"); date.textContent = new Date(sent).toLocaleDateString(); date.style.cssText = "padding:0 9px;font-size:12px;opacity:.7"; line.appendChild(date);
         }
         if (deleted(item) || unavailable.has(captured + "|" + item.msg_token)) {
           const status = doc.createElement("div"); status.textContent = L("Mensagem indisponível. Tente novamente.", "Message unavailable. Try again."); status.style.cssText = "padding:0 9px;font-size:12px"; line.appendChild(status);
@@ -372,9 +444,12 @@
           if (inContext(chat, captured)) editName(chat, item, false, render); else watch();
         });
         rename.setAttribute("data-wr-bookmark-rename", item.msg_token);
-        line.append(rename, button(L("Remover", "Remove"), function () {
+        const controls = doc.createElement("div"); controls.style.cssText = "display:flex;flex-direction:column;align-items:flex-start";
+        const removeButton = button(L("Remover", "Remove"), function () {
           if (inContext(chat, captured)) remove(chat, item, render); else watch();
-        }));
+        });
+        [rename, removeButton].forEach(function (control) { control.style.cssText += ";font-size:10px;line-height:1.2;padding:3px 9px"; });
+        controls.append(rename, removeButton); line.appendChild(controls);
         panel.appendChild(line);
       });
       if (resize) resize();

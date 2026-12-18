@@ -31,7 +31,7 @@ window.__TAURI__ = {core:{invoke:async (command, args)=>{
   let items = store[key] ||= [];
   if(args.action==='list' && holdList) { holdList=false; const snapshot=structuredClone(items); return new Promise(resolve=>{releaseList=()=>resolve(snapshot);}); }
   let index = items.findIndex(x=>x.msg_token===args.msg_token);
-  if(args.action==='add') { if(index!==-1) throw Error('already_bookmarked'); items.push({name:args.name,msg_id:args.msg_id,msg_token:args.msg_token,chat_id:args.chat_id,created_at:Date.now()}); }
+  if(args.action==='add') { if(index!==-1) throw Error('already_bookmarked'); items.push({name:args.name,msg_id:args.msg_id,msg_token:args.msg_token,chat_id:args.chat_id,created_at:Date.now(),sent_at:args.sent_at}); }
   if(args.action==='rename') items[index].name=args.name;
   if(args.action==='remove') items.splice(index,1);
   return structuredClone(items);
@@ -41,17 +41,21 @@ const wait = (n=350)=>new Promise(r=>setTimeout(r,n));
 const check=(ok,msg)=>{ if(!ok) throw Error(msg); };
 const until=async (predicate,timeout=5000)=>{ const deadline=Date.now()+timeout; while(!predicate() && Date.now()<deadline) await wait(150); return !!predicate(); };
 const clickText=(root,text)=>{ const b=[...root.querySelectorAll('button')].find(x=>x.textContent===text); check(b,'missing button '+text); b.click(); };
-const add=(id,tok)=>window.__wrBookmarkAdd({msg_id:id,msg_token:tok},chat);
+const add=(id,tok,sent)=>window.__wrBookmarkAdd({msg_id:id,msg_token:tok,msg_epoch:sent},chat);
 const submit=(name)=>{let input=document.getElementById('__wr_bookmark_name'); check(input,'missing input'); input.value=name; input.closest('form').requestSubmit();};
 const menu=()=>{ const host=document.getElementById('menu'); host.replaceChildren(); window.__wrBookmarkMenu(host,{id:chat},()=>{},()=>{}); return host; };
 (async()=>{
   await wait();
-  add('ABCDEFGHIJKLMNOP1234','ABCDEFGHIJKLMNOP1234'); submit('First'); await wait();
+  const sentTime=new Date(2020,0,15,12).getTime();
+  add('ABCDEFGHIJKLMNOP1234','ABCDEFGHIJKLMNOP1234',sentTime); submit('First'); await wait();
   check(document.querySelector('[data-wr-bookmark-card]')?.textContent.includes('First'),'card missing');
+  check(document.querySelector('[data-wr-bookmark-card] svg path') && getComputedStyle(document.querySelector('[data-wr-bookmark-card] span')).fontWeight >= 700,'bookmark icon or bold name missing');
+  check(document.querySelector('[data-wr-bookmark-card] button').parentElement.style.flexDirection==='column','card actions are not stacked');
   add('ABCDEFGHIJKLMNOP1234','ABCDEFGHIJKLMNOP1234'); submit('Duplicate'); await wait();
   check(document.querySelector('[role="alert"]')?.textContent.includes('already has'),'duplicate was not rejected');
   window.dispatchEvent(new KeyboardEvent('keydown',{key:'Escape',bubbles:true}));
   let host=menu(); await wait(); check(host.textContent.includes('First'),'menu missing entry');
+  check(host.textContent.includes(new Date(sentTime).toLocaleDateString()) && !host.textContent.includes(new Date().toLocaleDateString()),'menu did not show the message sent date');
   check(document.activeElement?.textContent==='← Back','bookmark menu did not receive keyboard focus');
   clickText(host,'Rename'); submit('Renamed'); await wait();
   check(document.querySelector('[data-wr-bookmark-card]')?.textContent.includes('Renamed'),'rename did not update card');
@@ -69,6 +73,9 @@ const menu=()=>{ const host=document.getElementById('menu'); host.replaceChildre
   add('MISSINGMESSAGE1234','MISSINGMESSAGE1234'); submit('Missing'); await wait();
   missing=true; host=menu(); await wait(); clickText(host,'Missing'); await wait();
   host=menu(); await wait(); check(host.textContent.includes('Message unavailable') && host.textContent.includes('Missing'),'unavailable bookmark was not retained');
+  check(!host.textContent.includes(new Date().toLocaleDateString()),'an unknown sent date used the bookmark creation date');
+  models=[{id:{_serialized:'false_456@c.us_MISSINGMESSAGE1234'},t:Math.floor(sentTime/1000)}];
+  host=menu(); await wait(); check(host.textContent.includes(new Date(sentTime).toLocaleDateString()),'legacy bookmark did not use the loaded message sent date');
   add('ABCDEFGHIJKLMNOP1234','ABCDEFGHIJKLMNOP1234'); submit('Deleted'); await wait();
   models=[{id:{id:'ABCDEFGHIJKLMNOP1234'},type:'revoked'}]; host=menu(); await wait();
   check(host.textContent.includes('Message unavailable') && host.textContent.includes('Deleted'),'deleted message was not marked unavailable');
@@ -92,6 +99,48 @@ const menu=()=>{ const host=document.getElementById('menu'); host.replaceChildre
   check(host.textContent.includes('Race') && host.textContent.includes('Group'),'an old list response overwrote a saved bookmark');
   document.getElementById('main').innerHTML='<div id="outer" data-id="GROUPMESSAGE123456"><div id="inner" data-id="RACEMESSAGE1234567">Nested message</div></div>';
   check(await until(()=>document.querySelector('#outer > [data-wr-bookmark-card]') && document.querySelector('#inner > [data-wr-bookmark-card]')),'grouped messages need separate cards; outer=' + !!document.querySelector('#outer > [data-wr-bookmark-card]') + ', inner=' + !!document.querySelector('#inner > [data-wr-bookmark-card]') + ', saved=' + store['123@c.us|789@g.us'].map(item=>item.name).join(','));
+  // A pre-existing bookmark may have only a bare DOM token. On returning to
+  // a group, recover the sender-bearing key from older history before jumping.
+  add('HISTORYMESSAGE1234','HISTORYMESSAGE1234'); submit('History'); await wait();
+  chat='other@g.us'; document.getElementById('main').innerHTML=''; await wait(1300);
+  chat='789@g.us'; await wait(1300);
+  const originalOpen=window.WPP.chat.openChatAt;
+  let historyCalls=[];
+  window.WPP.chat.getMessages=async (c,options)=>{ historyCalls.push(options); return options.id
+    ? [{id:{_serialized:'false_789@g.us_HISTORYMESSAGE1234_555@c.us'},t:100}]
+    : [{id:{_serialized:'false_789@g.us_NEWERMESSAGE12345_555@c.us'},t:200}]; };
+  window.WPP.chat.openChatAt=async (c,id)=>{
+    if(id==='false_789@g.us_HISTORYMESSAGE1234_555@c.us') {
+      document.getElementById('main').insertAdjacentHTML('beforeend','<div id="recovered" data-id="HISTORYMESSAGE1234">Recovered</div>'); return true;
+    }
+    return false;
+  };
+  host=menu(); await wait(); clickText(host,'History');
+  check(await until(()=>document.getElementById('recovered')?.contains(lastScrolled)),'bare group bookmark did not recover after changing chats');
+  check(historyCalls.length===2 && historyCalls[1].id==='false_789@g.us_NEWERMESSAGE12345_555@c.us','history search did not paginate');
+  add('BAREOUTGOING12345','BAREOUTGOING12345'); submit('Bare outgoing'); await wait();
+  document.getElementById('main').innerHTML='';
+  models=[{id:{_serialized:'true_789@g.us_BAREOUTGOING12345_out'},t:300}];
+  window.WPP.chat.openChatAt=async (c,id)=>{
+    if(id==='true_789@g.us_BAREOUTGOING12345_out') {
+      document.getElementById('main').insertAdjacentHTML('beforeend','<div id="recovered-outgoing" data-id="BAREOUTGOING12345">Recovered outgoing</div>'); return true;
+    }
+    return false;
+  };
+  host=menu(); await wait(); clickText(host,'Bare outgoing');
+  check(await until(()=>document.getElementById('recovered-outgoing')?.contains(lastScrolled)),'bare outgoing bookmark did not recover the outgoing ID');
+  models=[];
+  add('STALEHISTORY123456','STALEHISTORY123456'); submit('Stale history'); await wait();
+  document.getElementById('main').innerHTML='';
+  let releaseHistory, openedAfterSwitch=false;
+  window.WPP.chat.getMessages=()=>new Promise(resolve=>{releaseHistory=resolve;});
+  window.WPP.chat.openChatAt=async (c,id)=>{ if(id.includes('_555@c.us')) openedAfterSwitch=true; return false; };
+  host=menu(); await wait(); clickText(host,'Stale history');
+  check(await until(()=>!!releaseHistory),'history lookup did not start');
+  chat='other@g.us'; releaseHistory([{id:{_serialized:'false_789@g.us_STALEHISTORY123456_555@c.us'},t:100}]); await wait();
+  check(!openedAfterSwitch,'history lookup navigated after changing chats');
+  chat='789@g.us'; await wait(1300);
+  window.WPP.chat.openChatAt=originalOpen; delete window.WPP.chat.getMessages;
   document.getElementById('main').innerHTML='<div id="wrong-chat" data-id="false_987@g.us_EXACTMESSAGE12345">Wrong chat</div><div id="wrong-direction" data-id="true_789@g.us_EXACTMESSAGE12345">Wrong direction</div><div id="wrong-sender" data-id="false_789@g.us_EXACTMESSAGE12345_111@c.us">Wrong sender</div><div id="correct-message" data-id="false_789@g.us_EXACTMESSAGE12345_222@c.us">Correct message</div>';
   add('false_789@g.us_EXACTMESSAGE12345_222@c.us','EXACTMESSAGE12345'); submit('Exact'); await wait();
   check(document.querySelector('#correct-message > [data-wr-bookmark-card]') && !document.querySelector('#wrong-chat > [data-wr-bookmark-card]') && !document.querySelector('#wrong-direction > [data-wr-bookmark-card]') && !document.querySelector('#wrong-sender > [data-wr-bookmark-card]'),'bookmark appeared on a different message with the same token');

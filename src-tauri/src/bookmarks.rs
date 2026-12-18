@@ -18,6 +18,8 @@ pub struct Bookmark {
     pub msg_id: String,
     pub name: String,
     pub created_at: u64,
+    #[serde(default)]
+    pub sent_at: Option<u64>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -33,6 +35,7 @@ pub struct BookmarkRequest {
     msg_token: Option<String>,
     msg_id: Option<String>,
     name: Option<String>,
+    sent_at: Option<u64>,
 }
 
 fn profile(window: &Webview, app: &AppHandle) -> Result<String, String> {
@@ -102,6 +105,7 @@ fn apply_change(
     msg_token: Option<String>,
     msg_id: Option<String>,
     name: Option<String>,
+    sent_at: Option<u64>,
 ) -> Result<(), String> {
     let token = msg_token
         .as_deref()
@@ -157,6 +161,7 @@ fn apply_change(
                     msg_id: id,
                     name: name.to_owned(),
                     created_at,
+                    sent_at: sent_at.filter(|time| *time > 0 && *time <= 253_402_300_799_999),
                 });
             }
         }
@@ -181,6 +186,7 @@ pub async fn bookmarks(
         msg_token,
         msg_id,
         name,
+        sent_at,
     } = request;
     let account = profile(&window, &app)?;
     let who = identity(&window).await?;
@@ -202,7 +208,7 @@ pub async fn bookmarks(
         jsonfile::Loaded::Corrupt => return Err("bookmark_storage_corrupt".into()),
     };
     if action != "list" {
-        apply_change(&mut file, &action, &chat_id, msg_token, msg_id, name)?;
+        apply_change(&mut file, &action, &chat_id, msg_token, msg_id, name, sent_at)?;
         jsonfile::save(&path, &file).map_err(|e| e.to_string())?;
     }
     let mut items: Vec<_> = file
@@ -257,6 +263,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn sent_time_is_saved_and_legacy_bookmarks_remain_readable() {
+        let mut file = File::default();
+        apply_change(
+            &mut file,
+            "add",
+            "456@c.us",
+            Some("ABCDEFGHIJKLMNOP".into()),
+            Some("ABCDEFGHIJKLMNOP".into()),
+            Some("Name".into()),
+            Some(1_578_528_000_000),
+        )
+        .unwrap();
+        let saved = serde_json::to_string(&file).unwrap();
+        let restored: File = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.items[0].sent_at, Some(1_578_528_000_000));
+        let legacy = r#"{"items":[{"chat_id":"456@c.us","msg_token":"ABCDEFGHIJKLMNOP","msg_id":"ABCDEFGHIJKLMNOP","name":"Old","created_at":100}]}"#;
+        let restored: File = serde_json::from_str(legacy).unwrap();
+        assert_eq!(restored.items[0].sent_at, None);
+    }
+
     fn edit(
         file: &mut File,
         action: &str,
@@ -272,6 +299,7 @@ mod tests {
             Some(token.into()),
             Some(id.into()),
             Some(name.into()),
+            None,
         )
     }
 
