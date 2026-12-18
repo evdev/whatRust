@@ -337,6 +337,11 @@ function menuFixture(lang = "en", options = {}) {
     },
   };
   const escapes = [];
+  if (options.bookmarks) context.__wrBookmarkMenu = (host, current, back) => {
+    calls.push({ bookmarkChat: current.id });
+    const marker = new MenuEl("div"); marker.textContent = "Bookmark list"; host.appendChild(marker);
+    context.bookmarkBack = back;
+  };
   doc.addEventListener("keydown", (event) => { if (event.key === "Escape") escapes.push(event.type); });
   context.window = context;
   runInNewContext(source, context);
@@ -415,6 +420,14 @@ const unavailableMenu = menuFixture();
 unavailableMenu.setChat(null);
 unavailableMenu.pointer(unavailableMenu.companion.children[1]);
 assert(unavailableMenu.calls.length === 0, "an unavailable active chat cannot open the account-wide list");
+const bookmarkMenu = menuFixture("en", { bookmarks: true });
+assert(bookmarkMenu.companion.children[2].children[0].textContent === "Bookmarks", "bookmarks appear in the chat menu");
+bookmarkMenu.pointer(bookmarkMenu.companion.children[2]);
+assert(bookmarkMenu.calls[0].bookmarkChat === "1555@c.us" && bookmarkMenu.companion.children[0].textContent === "Bookmark list", "bookmarks open for the captured chat");
+const switchedBookmarks = menuFixture("en", { bookmarks: true });
+switchedBookmarks.setChat({ id: "other@g.us" });
+switchedBookmarks.pointer(switchedBookmarks.companion.children[2]);
+assert(switchedBookmarks.calls.length === 0, "bookmarks refuse a stale chat menu");
 
 if (failures) {
   console.error(failures + " failed");

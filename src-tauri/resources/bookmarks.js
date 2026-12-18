@@ -1,0 +1,407 @@
+/* Private message bookmarks, scoped to the signed-in account and chat. */
+(function (root) {
+  "use strict";
+  if (!root.location || root.location.origin !== "https://web.whatsapp.com" || /^\/call\/popout\/?$/.test(root.location.pathname)) return;
+  const doc = root.document;
+  const L = (pt, en) => root.__WR_LANG === "en" ? en : pt;
+  let currentKey = "";
+  let entries = [];
+  let generation = 0;
+  let repaintTimer = 0;
+  let modal = null;
+  let menuContext = null;
+  let writes = Promise.resolve();
+  const unavailable = new Set();
+  const actions = new WeakMap();
+
+  function identity() { return typeof root.__wrMediaAccountIdentity === "function" ? root.__wrMediaAccountIdentity() : ""; }
+  function wid(value) {
+    if (typeof value === "string") return value;
+    if (!value) return "";
+    if (value._serialized) return String(value._serialized);
+    if (value.user && value.server) return String(value.user) + "@" + String(value.server);
+    if (value.id) return wid(value.id);
+    const text = String(value);
+    return text === "[object Object]" ? "" : text;
+  }
+  function normalize(value) {
+    const raw = wid(value);
+    const match = /^([^@:\s]+)(?::\d+)?@(c\.us|s\.whatsapp\.net|lid|g\.us|newsletter)$/.exec(raw);
+    return match ? match[1] + "@" + (match[2] === "s.whatsapp.net" ? "c.us" : match[2]) : "";
+  }
+  function activeChat() {
+    try { return normalize(root.WPP.chat.getActiveChat()); } catch (_) { return ""; }
+  }
+  function key(chat) { const who = identity(); return who && chat ? who + "|" + chat : ""; }
+  function inContext(chat, expected) { return !!expected && key(chat) === expected && activeChat() === chat; }
+  function token(id) {
+    if (typeof id !== "string") return "";
+    const match = /^(?:true|false)_[^_]+_(.+)$/.exec(id);
+    if (match) {
+      const value = match[1].replace(/_[^_@]+@[^_]+$/, "");
+      return id.startsWith("true_") ? value.replace(/_out$/, "") : value;
+    }
+    return /^[0-9A-Za-z]{16,80}$/.test(id) ? id : "";
+  }
+  function messageParts(id) {
+    const match = /^(true|false)_([^_]+)_(.+)$/.exec(id || "");
+    if (!match) return null;
+    const participant = /_([^_@]+@[^_]+)$/.exec(match[3]);
+    return { direction: match[1], chat: match[2], participant: participant ? participant[1] : "" };
+  }
+  function sameChat(left, right) {
+    left = normalize(left); right = normalize(right);
+    if (!left || !right) return false;
+    if (left === right) return true;
+    try {
+      const get = root.WPP && root.WPP.chat && root.WPP.chat.get;
+      if (typeof get !== "function") return false;
+      const a = get.call(root.WPP.chat, left), b = get.call(root.WPP.chat, right);
+      const resolvedA = normalize(a), resolvedB = normalize(b);
+      return !!resolvedA && resolvedA === resolvedB;
+    } catch (_) { return false; }
+  }
+  function matchesMessage(item, id) {
+    if (token(id) !== item.msg_token) return false;
+    const row = messageParts(id), saved = messageParts(item.msg_id);
+    if (!row) return true;
+    if (!sameChat(row.chat, item.chat_id)) return false;
+    if (!saved) return true;
+    if (row.direction !== saved.direction) return false;
+    if (row.participant && saved.participant && !sameChat(row.participant, saved.participant)) return false;
+    return true;
+  }
+  function invoke(action, chat, item, name) {
+    const expectedIdentity = identity();
+    if (!expectedIdentity || activeChat() !== chat) return Promise.reject(new Error("context_changed"));
+    return root.__TAURI__.core.invoke("bookmarks", { request: { action: action, chat_id: chat,
+      expected_identity: expectedIdentity,
+      msg_token: item ? item.msg_token : null, msg_id: item ? item.msg_id : null, name: name == null ? null : name } });
+  }
+  function update(items, chat, requestKey) {
+    if (key(chat) !== requestKey || activeChat() !== chat) return false;
+    entries = items;
+    currentKey = requestKey;
+    paint();
+    if (menuContext && menuContext.render) menuContext.render();
+    return true;
+  }
+  function refresh(chat) {
+    const requestKey = key(chat);
+    const seq = ++generation;
+    if (!requestKey) return Promise.reject(new Error("identity_unavailable"));
+    return invoke("list", chat).then(function (items) {
+      if (seq === generation) update(items, chat, requestKey);
+      return items;
+    });
+  }
+  function change(action, chat, item, name) {
+    const requestKey = key(chat);
+    ++generation;
+    const request = writes.then(function () {
+      if (requestKey !== key(chat) || activeChat() !== chat) throw new Error("context_changed");
+      return invoke(action, chat, item, name);
+    }).then(function (items) {
+      if (action === "add" || action === "remove") unavailable.delete(requestKey + "|" + item.msg_token);
+      if (requestKey === key(chat) && activeChat() === chat) {
+        ++generation;
+        update(items, chat, requestKey);
+      }
+      return items;
+    });
+    writes = request.catch(function () {});
+    return request;
+  }
+  function notify(message) {
+    const el = doc.createElement("div");
+    el.id = "__whatrust_bookmark_notice";
+    el.textContent = message;
+    el.style.cssText = "position:fixed;z-index:100010;left:50%;bottom:32px;transform:translateX(-50%);background:#233138;color:white;border-radius:8px;padding:10px 16px;font:14px system-ui;box-shadow:0 4px 18px #0005";
+    doc.documentElement.appendChild(el);
+    setTimeout(function () { el.remove(); }, 4000);
+  }
+  function fail(error) {
+    const text = String(error && error.message || error || "");
+    notify(text.includes("already_bookmarked") ? L("Esta mensagem já tem um marcador.", "This message already has a bookmark.") : L("Não foi possível salvar o marcador.", "Could not save the bookmark."));
+  }
+  function button(label, action) {
+    const node = doc.createElement("button");
+    node.type = "button";
+    node.textContent = label;
+    node.setAttribute("data-wr-bookmark-action", "1");
+    node.style.cssText = "box-sizing:border-box;border:0;border-radius:6px;padding:7px 9px;background:transparent;color:inherit;font:13px system-ui;cursor:pointer;text-align:start";
+    actions.set(node, action);
+    return node;
+  }
+  function dispatch(event) {
+    if (event.type === "click" && event.detail !== 0) return;
+    if (event.type === "pointerdown" && event.button !== 0) return;
+    const path = event.composedPath ? event.composedPath() : [event.target];
+    const node = path.find(function (el) { return actions.has(el); });
+    if (!node) return;
+    event.preventDefault(); event.stopPropagation();
+    if (event.type === "pointerdown" && node.focus) node.focus({ preventScroll: true });
+    actions.get(node)();
+  }
+  root.addEventListener("pointerdown", dispatch, true);
+  root.addEventListener("click", dispatch, true);
+  root.addEventListener("keydown", function (event) {
+    if (modal && event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeModal(); }
+  }, true);
+
+  function closeModal() {
+    if (!modal) return;
+    let focus = modal.restoreFocus;
+    const target = modal.restoreToken;
+    modal.remove(); modal = null;
+    if ((!focus || !focus.isConnected) && target) {
+      focus = Array.from(doc.querySelectorAll("[data-wr-bookmark-rename]")).find(function (node) {
+        return node.getAttribute("data-wr-bookmark-rename") === target;
+      });
+    }
+    if (focus && focus.isConnected && focus.focus) focus.focus({ preventScroll: true });
+  }
+  function editName(chat, item, isNew, done) {
+    closeModal();
+    const captured = key(chat);
+    const overlay = doc.createElement("div");
+    modal = overlay;
+    overlay.id = "__whatrust_bookmark_dialog";
+    overlay.restoreFocus = doc.activeElement;
+    overlay.restoreToken = item.msg_token;
+    overlay.style.cssText = "position:fixed;inset:0;z-index:100009;background:#0008;display:flex;align-items:center;justify-content:center;padding:20px";
+    const form = doc.createElement("form");
+    form.setAttribute("role", "dialog"); form.setAttribute("aria-modal", "true");
+    form.setAttribute("aria-label", isNew ? L("Nome do marcador", "Bookmark name") : L("Renomear marcador", "Rename bookmark"));
+    form.style.cssText = "box-sizing:border-box;background:#233138;color:#e9edef;padding:20px;border-radius:12px;width:min(360px,100%);font:14px system-ui;box-shadow:0 8px 32px #0006";
+    const label = doc.createElement("label");
+    label.textContent = isNew ? L("Nome do marcador", "Bookmark name") : L("Renomear marcador", "Rename bookmark");
+    label.htmlFor = "__wr_bookmark_name";
+    const input = doc.createElement("input");
+    input.id = label.htmlFor; input.required = true; input.maxLength = 100; input.value = isNew ? "" : item.name;
+    input.style.cssText = "box-sizing:border-box;display:block;margin:12px 0;width:100%;padding:10px;border:1px solid #8696a0;border-radius:6px;font:14px system-ui";
+    const error = doc.createElement("div"); error.setAttribute("role", "alert");
+    const cancel = button(L("Cancelar", "Cancel"), closeModal);
+    const save = doc.createElement("button"); save.type = "submit"; save.textContent = L("Salvar", "Save");
+    save.style.cssText = "border:0;border-radius:6px;padding:8px 14px;background:#008069;color:white;cursor:pointer";
+    form.append(label, input, error, cancel, save); overlay.appendChild(form); doc.documentElement.appendChild(overlay);
+    form.addEventListener("submit", function (event) {
+      event.preventDefault();
+      const name = input.value.trim();
+      if (!name) { error.textContent = L("Digite um nome.", "Enter a name."); input.focus(); return; }
+      if (captured !== key(chat) || activeChat() !== chat) { closeModal(); return; }
+      save.disabled = true;
+      change(isNew ? "add" : "rename", chat, item, name).then(function () {
+        if (done) done();
+        if (modal === overlay) closeModal();
+      }).catch(function (err) {
+        if (modal !== overlay) return;
+        save.disabled = false;
+        error.textContent = String(err).includes("already_bookmarked") ? L("Esta mensagem já tem um marcador.", "This message already has a bookmark.") : L("Não foi possível salvar.", "Could not save.");
+      });
+    });
+    overlay.addEventListener("keydown", function (event) { if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); closeModal(); } });
+    input.focus(); input.select();
+  }
+  function remove(chat, item, done) { change("remove", chat, item).then(function () { if (done) done(); }).catch(fail); }
+  function rows() {
+    const main = doc.getElementById("main");
+    return main ? Array.from(main.querySelectorAll("[data-id]")) : [];
+  }
+  function findRow(item) { return rows().find(function (row) { return matchesMessage(item, row.getAttribute("data-id")); }); }
+  function deleted(item) {
+    try {
+      const chat = root.WPP.chat.getActiveChat();
+      const collection = chat && chat.msgs;
+      const models = collection && (typeof collection.getModelsArray === "function" ? collection.getModelsArray() : collection.models || collection._models) || [];
+      const message = models.find(function (model) {
+        const id = model && model.id;
+        return id && matchesMessage(item, wid(id));
+      });
+      const fields = message && (message.attributes || message);
+      return !!(message && (message.isRevoked || message.type === "revoked" || fields.isRevoked || fields.type === "revoked"));
+    } catch (_) { return false; }
+  }
+  function jump(chat, item, captured, close) {
+    if (!inContext(chat, captured)) { watch(); return; }
+    const targetKey = captured + "|" + item.msg_token;
+    if (close) close();
+    function show() {
+      if (captured !== key(chat) || activeChat() !== chat) return false;
+      if (deleted(item)) return false;
+      const row = findRow(item);
+      if (!row) return false;
+      unavailable.delete(targetKey);
+      const card = Array.from(row.children).find(function (child) { return child.getAttribute("data-wr-bookmark-card") === item.msg_token; });
+      (card || row).scrollIntoView({ block: "center", behavior: "smooth" });
+      return true;
+    }
+    if (deleted(item)) { unavailable.add(targetKey); notify(L("Mensagem indisponível. O marcador foi mantido.", "Message unavailable. The bookmark was kept.")); return; }
+    if (show()) return;
+    const wpp = root.WPP;
+    if (!wpp || !wpp.isReady || !wpp.chat || typeof wpp.chat.openChatAt !== "function") { unavailable.add(targetKey); notify(L("Mensagem indisponível. Tente novamente.", "Message unavailable. Try again.")); return; }
+    const ids = [];
+    if (/^(true|false)_/.test(item.msg_id)) ids.push(item.msg_id);
+    ids.push("false_" + chat + "_" + item.msg_token, "true_" + chat + "_" + item.msg_token);
+    (async function () {
+      for (const id of [...new Set(ids)]) {
+        if (captured !== key(chat) || activeChat() !== chat) return;
+        try {
+          let timer;
+          const opened = await Promise.race([
+            Promise.resolve().then(function () { return wpp.chat.openChatAt(chat, id); }),
+            new Promise(function (_, reject) { timer = setTimeout(function () { reject(new Error("timeout")); }, 5000); })
+          ]).finally(function () { clearTimeout(timer); });
+          if (opened === false) continue;
+          for (let i = 0; i < 12; i++) {
+            if (show()) return;
+            if (captured !== key(chat) || activeChat() !== chat) return;
+            await new Promise(function (resolve) { setTimeout(resolve, 250); });
+          }
+        } catch (_) {}
+      }
+      if (captured === key(chat) && activeChat() === chat) { unavailable.add(targetKey); notify(L("Mensagem indisponível. O marcador foi mantido.", "Message unavailable. The bookmark was kept.")); }
+    })();
+  }
+  function preserveScroll(row, change) {
+    const main = doc.getElementById("main");
+    let scroller = row.parentElement;
+    while (scroller && scroller !== main) {
+      const overflow = root.getComputedStyle(scroller).overflowY;
+      if ((overflow === "auto" || overflow === "scroll" || overflow === "overlay") && scroller.scrollHeight > scroller.clientHeight) break;
+      scroller = scroller.parentElement;
+    }
+    if (!scroller || !scroller.clientHeight) { change(); return; }
+    const rowTop = row.getBoundingClientRect().top;
+    const above = rowTop < scroller.getBoundingClientRect().top;
+    const oldHeight = scroller.scrollHeight;
+    const oldScrollTop = scroller.scrollTop;
+    change();
+    if (above) scroller.scrollTop = oldScrollTop + scroller.scrollHeight - oldHeight;
+  }
+  function paint() {
+    const chat = activeChat();
+    const main = doc.getElementById("main");
+    if (!main) return;
+    const valid = currentKey && currentKey === key(chat);
+    if (valid && root.__whatrustPageBusy && root.__whatrustPageBusy()) return;
+    const byToken = new Map((valid ? entries : []).map(function (item) { return [item.msg_token, item]; }));
+    main.querySelectorAll("[data-wr-bookmark-card]").forEach(function (card) {
+      const parent = card.parentElement;
+      const item = parent && byToken.get(token(parent.getAttribute("data-id")));
+      if (!item || !matchesMessage(item, parent.getAttribute("data-id")) || card.getAttribute("data-wr-bookmark-card") !== item.msg_token || card.getAttribute("data-wr-bookmark-name") !== item.name || card.getAttribute("data-wr-bookmark-lang") !== (root.__WR_LANG || "")) {
+        if (parent) preserveScroll(parent, function () { card.remove(); });
+        else card.remove();
+      }
+    });
+    if (!valid) return;
+    const seen = new Set();
+    rows().forEach(function (row) {
+      const item = byToken.get(token(row.getAttribute("data-id")));
+      if (!item || !matchesMessage(item, row.getAttribute("data-id")) || seen.has(item.msg_token)) return;
+      seen.add(item.msg_token);
+      if (Array.from(row.children).some(function (child) { return child.getAttribute("data-wr-bookmark-card") === item.msg_token; })) return;
+      const card = doc.createElement("div");
+      card.setAttribute("data-wr-bookmark-card", item.msg_token);
+      card.setAttribute("data-wr-bookmark-name", item.name);
+      card.setAttribute("data-wr-bookmark-lang", root.__WR_LANG || "");
+      card.style.cssText = "box-sizing:border-box;display:flex;flex-wrap:wrap;align-items:center;gap:5px;margin:5px auto;padding:4px 8px;width:fit-content;max-width:90%;border-radius:8px;background:#d9f3e6;color:#174737;font:13px system-ui";
+      const name = doc.createElement("span"); name.textContent = "🔖 " + item.name; name.style.cssText = "min-width:0;overflow-wrap:anywhere";
+      const captured = currentKey;
+      const rename = button(L("Renomear", "Rename"), function () {
+        if (inContext(chat, captured)) editName(chat, item, false); else watch();
+      });
+      rename.setAttribute("data-wr-bookmark-rename", item.msg_token);
+      card.append(name, rename, button(L("Remover", "Remove"), function () {
+        if (inContext(chat, captured)) remove(chat, item); else watch();
+      }));
+      preserveScroll(row, function () { row.insertBefore(card, row.firstChild); });
+    });
+  }
+  function schedulePaint() { if (!repaintTimer) repaintTimer = setTimeout(function () { repaintTimer = 0; paint(); }, 200); }
+  function watch() {
+    const chat = activeChat(); const next = key(chat);
+    if (next === currentKey) { schedulePaint(); return; }
+    currentKey = next; entries = []; ++generation; closeModal();
+    if (menuContext) {
+      const context = menuContext; menuContext = null;
+      if (context.panel.isConnected && context.host.style.display !== "none") context.close();
+    }
+    paint();
+    if (next) {
+      const load = function () {
+        if (currentKey !== next || key(chat) !== next || activeChat() !== chat) return;
+        refresh(chat).catch(function () { setTimeout(load, 2000); });
+      };
+      load();
+    }
+  }
+  root.__wrBookmarkAdd = function (extract, chatId) {
+    const chat = normalize(chatId), msgId = extract.msg_id || "";
+    let msgToken = extract.msg_token;
+    if (msgId.startsWith("true_") && msgToken === token(msgId) + "_out") msgToken = token(msgId);
+    const item = { msg_token: msgToken, msg_id: msgId };
+    if (!chat || activeChat() !== chat || !key(chat) || !item.msg_token) return;
+    editName(chat, item, true);
+  };
+  root.__wrBookmarkMenu = function (host, chatInfo, back, close, resize) {
+    const chat = normalize(chatInfo && chatInfo.id), captured = key(chat);
+    const panel = doc.createElement("div"); panel.style.cssText = "box-sizing:border-box;width:100%;padding:6px;max-height:60vh;overflow:auto"; host.appendChild(panel);
+    menuContext = { close: close, panel: panel, host: host };
+    function leave() { menuContext = null; close(); }
+    function backButton() { return button(L("← Voltar", "← Back"), function () { menuContext = null; back(); }); }
+    function render() {
+      if (!panel.isConnected || captured !== key(chat) || activeChat() !== chat) return;
+      const restoreFocus = panel.contains(doc.activeElement);
+      panel.replaceChildren();
+      const backControl = backButton();
+      panel.appendChild(backControl);
+      const title = doc.createElement("div"); title.textContent = L("Marcadores", "Bookmarks"); title.style.cssText = "padding:8px;font-weight:600"; panel.appendChild(title);
+      if (!entries.length) { const empty = doc.createElement("div"); empty.textContent = L("Nenhum marcador nesta conversa.", "No bookmarks in this chat."); empty.style.padding = "8px"; panel.appendChild(empty); }
+      entries.forEach(function (item) {
+        const line = doc.createElement("div"); line.style.cssText = "border-top:1px solid #8696a044;padding:4px 0";
+        const open = button(item.name, function () { jump(chat, item, captured, leave); }); open.style.cssText += ";display:block;width:100%;overflow-wrap:anywhere;font-weight:600";
+        line.appendChild(open);
+        if (item.created_at) {
+          const date = doc.createElement("div"); date.textContent = new Date(item.created_at).toLocaleDateString(); date.style.cssText = "padding:0 9px;font-size:12px;opacity:.7"; line.appendChild(date);
+        }
+        if (deleted(item) || unavailable.has(captured + "|" + item.msg_token)) {
+          const status = doc.createElement("div"); status.textContent = L("Mensagem indisponível. Tente novamente.", "Message unavailable. Try again."); status.style.cssText = "padding:0 9px;font-size:12px"; line.appendChild(status);
+        }
+        const rename = button(L("Renomear", "Rename"), function () {
+          if (inContext(chat, captured)) editName(chat, item, false, render); else watch();
+        });
+        rename.setAttribute("data-wr-bookmark-rename", item.msg_token);
+        line.append(rename, button(L("Remover", "Remove"), function () {
+          if (inContext(chat, captured)) remove(chat, item, render); else watch();
+        }));
+        panel.appendChild(line);
+      });
+      if (resize) resize();
+      if (restoreFocus) backControl.focus({ preventScroll: true });
+    }
+    menuContext.render = render;
+    if (!captured || activeChat() !== chat) { close(); return; }
+    function load() {
+      panel.replaceChildren();
+      const backControl = backButton();
+      panel.appendChild(backControl);
+      backControl.focus({ preventScroll: true });
+      const status = doc.createElement("div"); status.textContent = L("Carregando…", "Loading…"); status.style.padding = "8px"; panel.appendChild(status);
+      refresh(chat).then(render).catch(function () {
+        if (!panel.isConnected || !inContext(chat, captured)) return;
+        status.textContent = L("Não foi possível carregar os marcadores.", "Could not load bookmarks.");
+        panel.appendChild(button(L("Tentar novamente", "Try again"), load));
+        if (resize) resize();
+      });
+    }
+    load();
+  };
+  const previousRelang = root.__wrRelang;
+  root.__wrRelang = function () {
+    if (typeof previousRelang === "function") previousRelang();
+    schedulePaint();
+  };
+  if (typeof MutationObserver === "function") new MutationObserver(schedulePaint).observe(doc.documentElement, { childList: true, subtree: true });
+  setInterval(watch, 1000); watch();
+})(window);

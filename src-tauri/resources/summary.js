@@ -991,8 +991,29 @@
       fillRanges();
       return;
     }
+    if (mode === "bookmarks" && typeof root.__wrBookmarkMenu === "function") {
+      root.__wrBookmarkMenu(companion, pending.chat, function () {
+        pending.mode = "main";
+        showCompanion();
+        var backToBookmarks = companion.querySelector && companion.querySelector('[data-wr-summary-action="bookmarks"]');
+        if (backToBookmarks && backToBookmarks.focus) backToBookmarks.focus({ preventScroll: true });
+      }, function () {
+        var trigger = pending && pending.trigger;
+        hideCompanion();
+        // Dismiss WhatsApp's menu without sending Escape to the chat itself.
+        if (document.body && typeof MouseEvent === "function") {
+          var OutsideEvent = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
+          document.body.dispatchEvent(new OutsideEvent("pointerdown", { bubbles: true, button: 0 }));
+          document.body.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, button: 0 }));
+          document.body.dispatchEvent(new MouseEvent("click", { bubbles: true, button: 0 }));
+        }
+        if (trigger && trigger.isConnected && trigger.focus) trigger.focus({ preventScroll: true });
+      }, function () { if (pending && pending.mode === "bookmarks") placeCompanion(pending.pinned); });
+      return;
+    }
     companion.appendChild(buttonRow(L("Criar resumo", "Create summary"), "", "open"));
     companion.appendChild(buttonRow(L("Mensagens agendadas", "Scheduled messages"), "", "scheduled"));
+    if (typeof root.__wrBookmarkMenu === "function") companion.appendChild(buttonRow(L("Marcadores", "Bookmarks"), "", "bookmarks"));
   }
 
   function findMenu(point) {
@@ -1086,7 +1107,8 @@
 
   function arm(button, explicit, x, y) {
     var rect = button && button.getBoundingClientRect ? button.getBoundingClientRect() : { left: x, top: y, right: x + 32, bottom: y + 32, width: 240 };
-    pending = { at: Date.now(), x: x, y: y, explicit: explicit, mode: "create", button: pinRect(rect), trigger: button, chat: activeChat() };
+    pending = { at: Date.now(), x: x, y: y, explicit: explicit, mode: "create", button: pinRect(rect), trigger: button, chat: activeChat(),
+      identity: typeof root.__wrMediaAccountIdentity === "function" ? root.__wrMediaAccountIdentity() : "" };
     hold(true);
     clearTimeout(menuTimer);
     pumpCompanion();
@@ -1823,6 +1845,12 @@
 
   function onCompanionAction(action) {
     if (!pending) return;
+    if (action === "bookmarks") {
+      if (!sameChat(pending.chat) || (typeof root.__wrMediaAccountIdentity === "function" && (!pending.identity || pending.identity !== root.__wrMediaAccountIdentity()))) { hideCompanion(); return; }
+      pending.mode = "bookmarks";
+      showCompanion();
+      return;
+    }
     if (action === "close") {
       hideCompanion();
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));

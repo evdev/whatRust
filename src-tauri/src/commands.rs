@@ -1224,6 +1224,7 @@ pub async fn remove_account(
     // Clean up new-feature data once the account record has been removed,
     // even if closing its webview reports an error.
     crate::chat_summary::delete_account(&app, &removed.id);
+    crate::bookmarks::delete_account(&app, &removed.id);
     crate::autoreply::delete_account(&app, &removed.id);
     crate::scheduled_messages::remove_account(&app, &removed.id);
 

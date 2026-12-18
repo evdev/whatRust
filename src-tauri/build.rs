@@ -62,6 +62,7 @@ fn main() {
             "chat_summary_save",
             "chat_summaries",
             "chat_summary_delete",
+            "bookmarks",
             "todo_list",
             "todo_add",
             "todo_star_state",

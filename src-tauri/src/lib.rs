@@ -13,6 +13,7 @@ mod aumid;
 mod autoreply;
 mod badge;
 mod biometric;
+mod bookmarks;
 mod calendar_event;
 mod chat_summary;
 mod clipboard;
@@ -371,6 +372,7 @@ pub fn run() {
             chat_summary::chat_summary_save,
             chat_summary::chat_summaries,
             chat_summary::chat_summary_delete,
+            bookmarks::bookmarks,
             chat_summary::clear_chat_summary_consent,
             voice::fluidvoice_status,
             voice::open_fluidvoice_windows,

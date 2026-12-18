@@ -15,7 +15,7 @@
       for (var i = 0; node && i < 8; i++) {
         var id = node.id ? String(node.id) : "";
         if (id.indexOf("__whatrust") === 0) return true;
-        if (node.getAttribute && (node.getAttribute("data-whatrust-standin") || node.getAttribute("data-wr-todo-menu") || node.getAttribute("data-wr-voice") || node.getAttribute("data-wr-summary-menu") || node.getAttribute("data-wr-chat-summary"))) return true;
+        if (node.getAttribute && (node.getAttribute("data-whatrust-standin") || node.getAttribute("data-wr-todo-menu") || node.getAttribute("data-wr-voice") || node.getAttribute("data-wr-summary-menu") || node.getAttribute("data-wr-chat-summary") || node.getAttribute("data-wr-bookmark-card"))) return true;
         node = node.parentElement;
       }
       return false;
@@ -68,7 +68,7 @@
   document.addEventListener("pointerdown", function (event) {
     var target = event.target;
     if (!target || !target.closest) return;
-    if (target.closest("[data-whatrust-standin], [data-wr-todo-menu], [data-wr-todo-badge], [data-wr-voice], [data-wr-summary-menu], [data-wr-chat-summary], [id^='__whatrust']")) return;
+    if (target.closest("[data-whatrust-standin], [data-wr-todo-menu], [data-wr-todo-badge], [data-wr-voice], [data-wr-summary-menu], [data-wr-chat-summary], [data-wr-bookmark-card], [id^='__whatrust']")) return;
     if (target.closest("#main header button, #main header [role='button']")) {
       window.__whatrustHeaderHold = true;
       clearTimeout(headerHoldTimer);
@@ -231,7 +231,7 @@
     if (!node || !node.closest) return null;
     var el = node.closest("button, [role='button']");
     if (!el || !el.closest) return null;
-    if (el.closest("[id^='__whatrust'], [data-whatrust-standin], [data-wr-todo-menu], [data-wr-todo-badge], [data-wr-voice], [data-wr-summary-menu], [data-wr-chat-summary]")) return null;
+    if (el.closest("[id^='__whatrust'], [data-whatrust-standin], [data-wr-todo-menu], [data-wr-todo-badge], [data-wr-voice], [data-wr-summary-menu], [data-wr-chat-summary], [data-wr-bookmark-card]")) return null;
     var testid = el.getAttribute("data-testid") || "";
     if (testid === "link_device_qr_expired_refresh_button" || testid === "link_device_qr_offline_refresh_button") return null;
     var label = [el.getAttribute("aria-label"), el.getAttribute("title"), el.innerText]

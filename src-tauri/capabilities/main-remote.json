@@ -55,6 +55,7 @@
     "allow-chat-summary-save",
     "allow-chat-summaries",
     "allow-chat-summary-delete",
+    "allow-bookmarks",
     "allow-todo-list",
     "allow-attention-list",
     "allow-attention-checks",

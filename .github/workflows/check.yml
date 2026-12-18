@@ -115,7 +115,9 @@ jobs:
 
       - name: todo.js tests — message capture, rail, filters
         if: matrix.js
-        run: node src-tauri/resources/todo.test.mjs
+        run: |
+          node src-tauri/resources/todo.test.mjs
+          node --test src-tauri/resources/todo-menu.test.mjs
 
       - name: Needs Attention collection, UI, and settings tests
         if: matrix.js
@@ -128,6 +130,10 @@ jobs:
       - name: WhatsApp context menu bounds tests
         if: matrix.js
         run: node --test src-tauri/resources/context-menu-bounds.test.mjs src-tauri/resources/context-menu-bounds.browser.test.mjs
+
+      - name: Bookmark interaction tests
+        if: matrix.js
+        run: node --test src-tauri/resources/bookmarks.browser.test.mjs
 
       - name: summary.js tests — ranges and menu placement
         if: matrix.js

@@ -317,6 +317,7 @@ macro_rules! account_webview {
             .initialization_script(wajs_when_ready())
             .initialization_script(include_str!("../resources/media-storage-core.js"))
             .initialization_script(include_str!("../resources/media-storage-navigation.js"))
+            .initialization_script(include_str!("../resources/bookmarks.js"))
             .initialization_script(include_str!("../resources/media-storage.js"))
             .initialization_script(include_str!("../resources/voice.js"))
             // Source-device icon beside the message time. The flag is the saved

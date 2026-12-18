@@ -3607,6 +3607,7 @@
   }
 
   function menuLabel(action) {
+    if (action === "bookmark") return L("Adicionar marcador", "Add a bookmark");
     if (action === "summarize") return L("Resumir", "Summarize");
     if (action === "translate") return L("Traduzir", "Translate");
     if (action === "add") return L("Adicionar à lista de tarefas", "Add to To-Do");
@@ -3647,6 +3648,7 @@
     var tasks = matches.filter(isTask);
     var watches = matches.filter(isWatch);
     var actions = menuActions(tasks[0], watches[0], mine);
+    if (extract && extract.msg_token && typeof root.__wrBookmarkAdd === "function") actions.push("bookmark");
     if (extract && (extract.kind === "text" || extract.kind === "voice" || extract.kind === "other")) actions.unshift("summarize", "translate");
     if (root.__wrAttention) actions.push("attention");
     return actions.flatMap(function (action) {
@@ -3662,10 +3664,10 @@
     });
   }
 
-  function runMenuAction(action, extract, existing) {
+  function runMenuAction(action, extract, existing, captured) {
     var nativeMenu = menuFound && locateMenu();
     stopMenuWatch();
-    if (nativeMenu && (action === "summarize" || action === "translate") && document.body && typeof MouseEvent === "function") {
+    if (nativeMenu && (action === "summarize" || action === "translate" || action === "bookmark") && document.body && typeof MouseEvent === "function") {
       // An Escape at document level can close the conversation after WhatsApp
       // has already closed its menu. An outside press only dismisses the menu.
       var OutsideEvent = typeof PointerEvent === "function" ? PointerEvent : MouseEvent;
@@ -3679,7 +3681,14 @@
         document.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true }));
       } finally { closingNativeMenu = false; }
     }
-    if (action === "summarize") withExtract(extract, summarizeMessage);
+    if (action === "bookmark") {
+      var bookmarkChat = captured && captured.chat;
+      var bookmarkIdentity = captured && captured.identity;
+      withExtract(extract, function (next) {
+        if (bookmarkChat && openChatId() === bookmarkChat && bookmarkIdentity && root.__wrMediaAccountIdentity() === bookmarkIdentity) root.__wrBookmarkAdd(next, bookmarkChat);
+      });
+    }
+    else if (action === "summarize") withExtract(extract, summarizeMessage);
     else if (action === "translate") withExtract(extract, translateMessage);
     else if (action === "add") withExtract(extract, function (next) { addExtract(next, null); });
     else if (action === "remind") withExtract(extract, function (next) { addExtract(next, { remind: true }); });
@@ -4308,7 +4317,7 @@
     }
     var id = node.getAttribute("data-wr-todo-item-id");
     var existing = id ? matchingMenuItems(extract).find(function (item) { return item.id === id; }) : null;
-    runMenuAction(action, extract, existing);
+    runMenuAction(action, extract, existing, { chat: pending.chat, identity: pending.identity });
   }
 
   function ensureCompanion() {
@@ -4569,7 +4578,8 @@
   function armMenuWatch(extract, x, y, fallback) {
     if (!extract) return;
     hideCompanion();
-    pending = { extract: extract, at: Date.now(), x: x, y: y, fallback: !!fallback };
+    pending = { extract: extract, at: Date.now(), x: x, y: y, fallback: !!fallback,
+      chat: openChatId(), identity: typeof root.__wrMediaAccountIdentity === "function" ? root.__wrMediaAccountIdentity() : "" };
     menuFound = false;
     menuGone = 0;
     if (typeof root.__whatrustMenuHold === "function") root.__whatrustMenuHold("todo", true);
@@ -4627,7 +4637,7 @@
   function isOurControl(node) {
     var cur = node;
     for (var i = 0; cur && i < 8; i++) {
-      if (attr(cur, "data-wr-todo-badge") || attr(cur, "data-wr-todo-menu")) return true;
+      if (attr(cur, "data-wr-todo-badge") || attr(cur, "data-wr-todo-menu") || attr(cur, "data-wr-bookmark-card")) return true;
       if (cur.id && String(cur.id).indexOf("__whatrust_todo") === 0) return true;
       cur = cur.parentElement;
     }
