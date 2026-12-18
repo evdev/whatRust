@@ -208,7 +208,9 @@ pub async fn bookmarks(
         jsonfile::Loaded::Corrupt => return Err("bookmark_storage_corrupt".into()),
     };
     if action != "list" {
-        apply_change(&mut file, &action, &chat_id, msg_token, msg_id, name, sent_at)?;
+        apply_change(
+            &mut file, &action, &chat_id, msg_token, msg_id, name, sent_at,
+        )?;
         jsonfile::save(&path, &file).map_err(|e| e.to_string())?;
     }
     let mut items: Vec<_> = file

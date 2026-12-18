@@ -19,6 +19,11 @@ static AudioObjectPropertyAddress address(AudioObjectPropertySelector selector) 
     return (AudioObjectPropertyAddress){selector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 }
 
+static BOOL supportsProcessTaps(void) {
+    NSOperatingSystemVersion minimum = {14, 2, 0};
+    return [[NSProcessInfo processInfo] isOperatingSystemAtLeastVersion:minimum];
+}
+
 static BOOL scalar(AudioObjectID object, AudioObjectPropertySelector selector, void *value, UInt32 size) {
     AudioObjectPropertyAddress prop = address(selector);
     return AudioObjectGetPropertyData(object, &prop, 0, NULL, &size, value) == noErr;
@@ -53,7 +58,7 @@ static NSRunningApplication *owner(pid_t pid) {
 // JSON contains only an owning app's PID and bundle ID, never audio content.
 char *wr_audio_mute_candidates(void) {
     @autoreleasepool {
-        if (@available(macOS 14.2, *)) {
+        if (supportsProcessTaps()) {
             NSMutableDictionary<NSString *, NSDictionary *> *apps = [NSMutableDictionary dictionary];
             for (NSNumber *number in audioObjects()) {
                 AudioObjectID object = number.unsignedIntValue;
@@ -88,7 +93,7 @@ void wr_audio_mute_destroy(void *opaque) {
 
 void *wr_audio_mute_create(pid_t expectedPID, const char *expectedBundle) {
     @autoreleasepool {
-        if (@available(macOS 14.2, *)) {
+        if (supportsProcessTaps()) {
             NSString *bundle = expectedBundle ? [NSString stringWithUTF8String:expectedBundle] : nil;
             if (!bundle || expectedPID <= 0) return NULL;
             NSMutableArray<NSNumber *> *objects = [NSMutableArray array];
@@ -107,7 +112,9 @@ void *wr_audio_mute_create(pid_t expectedPID, const char *expectedBundle) {
             WRMute *mute = calloc(1, sizeof(*mute));
             if (!mute) return NULL;
             NSUUID *uuid = [NSUUID UUID];
-            CATapDescription *tap = [[CATapDescription alloc] initStereoMixdownOfProcesses:objects];
+            Class tapClass = NSClassFromString(@"CATapDescription");
+            if (!tapClass) { free(mute); return NULL; }
+            CATapDescription *tap = [[tapClass alloc] initStereoMixdownOfProcesses:objects];
             tap.UUID = uuid;
             tap.name = @"whatRust temporary media mute";
             tap.privateTap = YES;

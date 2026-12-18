@@ -159,6 +159,9 @@ fn pause_outcome(expected_pid: i32, result: Option<platform::CommandResult>) -> 
 #[derive(Default)]
 struct PauseCoverage(HashMap<(Generation, String), bool>);
 
+type TargetRecords =
+    HashMap<(Generation, Player), (platform::Target, Option<String>, Option<String>)>;
+
 impl PauseCoverage {
     fn record(&mut self, generation: Generation, bundle: String, confirmed: bool) {
         self.0
@@ -175,10 +178,7 @@ impl PauseCoverage {
 fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
     let mut coordinator = Coordinator::default();
     let mut helper: Option<platform::Helper> = None;
-    let mut targets: HashMap<
-        (Generation, Player),
-        (platform::Target, Option<String>, Option<String>),
-    > = HashMap::new();
+    let mut targets = TargetRecords::new();
     let mut coverage = PauseCoverage::default();
     let mut deferred = Vec::new();
     let mut applied_cancel_epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
