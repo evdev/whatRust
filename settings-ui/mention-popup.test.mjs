@@ -23,6 +23,7 @@ test("resize requests reserve room for reply controls that overflow the card", (
     getComputedStyle: () => ({ rowGap: "0px" }),
     requestAnimationFrame: (fn) => { frame = fn; return 1; },
     cancelAnimationFrame() {},
+    setTimeout: () => 1, clearTimeout() {},
     invoke: (command, args) => { request = { command, args }; return Promise.resolve(); },
   };
   vm.createContext(context);
@@ -35,6 +36,28 @@ test("resize requests reserve room for reply controls that overflow the card", (
   assert.equal(request.args.minimumHeight, 230);
 });
 
+test("a background popup measures its growing transcript without an animation frame", () => {
+  let timer, request;
+  const content = { clientHeight: 75, children: [{ offsetHeight: 350, getClientRects: () => [1] }] };
+  const context = {
+    window: { innerHeight: 200 },
+    document: { querySelector: (s) => s === ".message-content" ? content : { scrollHeight: 180, clientHeight: 180 },
+      getElementById: (id) => id === "video-player" ? { hidden: true } : {} },
+    getComputedStyle: () => ({ rowGap: "0px" }),
+    requestAnimationFrame: () => 1, cancelAnimationFrame() {},
+    setTimeout: (fn) => { timer = fn; return 1; }, clearTimeout() {},
+    invoke: (command, args) => { request = { command, args }; return Promise.resolve(); },
+  };
+  vm.createContext(context);
+  const start = source.indexOf("let resizeFrame = 0;");
+  const end = source.indexOf("window.__whatrustResizeMention", start);
+  vm.runInContext(source.slice(start, end), context);
+  vm.runInContext("schedulePopupResize()", context);
+  timer();
+  assert.equal(request.command, "mention_resize");
+  assert.equal(request.args.height, 475);
+});
+
 function popup(lookup) {
   const transcript = { textContent: "", hidden: true };
   const timers = [];
@@ -43,7 +66,7 @@ function popup(lookup) {
     document: { getElementById: () => transcript },
     requestAnimationFrame: () => 1,
     cancelAnimationFrame: () => {},
-    setTimeout: (fn, delay) => { timers.push({ fn, delay }); return timers.length; },
+    setTimeout: (fn, delay) => { if (delay !== 100) timers.push({ fn, delay }); return timers.length || 1; },
     clearTimeout: () => {},
   };
   vm.createContext(context);
@@ -51,6 +74,36 @@ function popup(lookup) {
   vm.runInContext('currentMessage = "voice-1"; transcriptWatchId = 1;', context);
   return { context, timers, transcript, watch: () => vm.runInContext("watchTranscript(1)", context) };
 }
+
+test("a selected voice note stays visible when its transcript loads below earlier messages", () => {
+  let position = 0;
+  let limit = 40;
+  const content = {
+    get scrollTop() { return position; },
+    set scrollTop(value) { position = Math.max(0, Math.min(limit, value)); },
+    getBoundingClientRect: () => ({ top: 0 }),
+  };
+  const heard = { getBoundingClientRect: () => ({ top: 100 - position }) };
+  const transcript = { textContent: "", set hidden(value) { if (!value) limit = 100; } };
+  const context = {
+    document: { querySelector: () => content, getElementById: (id) => id === "heard" ? heard : transcript },
+    schedulePopupResize() {},
+  };
+  vm.createContext(context);
+  const reveal = source.slice(source.indexOf("function revealSelectedVoice()"), source.indexOf("function paintHeard()"));
+  const set = source.slice(source.indexOf("function setTranscript("), source.indexOf("async function watchTranscript("));
+  vm.runInContext("let pendingVoiceReveal = null, transcriptPlaceholder = false;\n" + reveal + set, context);
+  vm.runInContext("pendingVoiceReveal = revealSelectedVoice()", context);
+  assert.equal(position, 40);
+  vm.runInContext('setTranscript("A transcript", false)', context);
+  assert.equal(position, 100);
+
+  position = 40;
+  vm.runInContext("pendingVoiceReveal = 40", context);
+  position = 10; // The user scrolled to read an earlier message.
+  vm.runInContext('setTranscript("Updated transcript", false)', context);
+  assert.equal(position, 10);
+});
 
 test("a transcript that takes longer than the initial wait is still displayed", async () => {
   let ready = false;

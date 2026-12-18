@@ -325,10 +325,18 @@ pub fn popup_origin(
     (x, y.min(bottom))
 }
 
-fn automatic_popup_height(desired: f64, minimum: f64, work_height: f64, frame_height: f64) -> f64 {
-    // Reserve space for four popups when the display permits it. The minimum
-    // takes priority on shorter displays so the reply controls remain visible.
-    let outer_limit = (work_height - 2.0 * POPUP_MARGIN - 3.0 * POPUP_GAP) / 4.0;
+fn automatic_popup_height(
+    desired: f64,
+    minimum: f64,
+    work_width: f64,
+    work_height: f64,
+    outer_width: f64,
+    frame_height: f64,
+) -> f64 {
+    // Bound the window to one quarter of the work area's area and at most
+    // half its height. The control minimum takes priority on small screens.
+    let outer_limit =
+        (work_width * work_height / (4.0 * outer_width.max(1.0))).min(work_height / 2.0);
     let available = (work_height - 2.0 * POPUP_MARGIN - frame_height).max(POPUP_MIN_H);
     let minimum = minimum.clamp(POPUP_MIN_H, available);
     desired
@@ -1187,11 +1195,21 @@ pub fn mention_resize(
             .ok()
             .flatten()
             .or_else(|| handle.primary_monitor().ok().flatten());
-        let work_height = monitor.map_or(800.0, |m| {
-            f64::from(m.work_area().size.height) / m.scale_factor()
+        let (work_width, work_height) = monitor.map_or((1280.0, 800.0), |m| {
+            (
+                f64::from(m.work_area().size.width) / m.scale_factor(),
+                f64::from(m.work_area().size.height) / m.scale_factor(),
+            )
         });
         let frame_height = f64::from(actual.size.height.saturating_sub(inner_size.height)) / scale;
-        let target = automatic_popup_height(height, minimum_height, work_height, frame_height);
+        let target = automatic_popup_height(
+            height,
+            minimum_height,
+            work_width,
+            work_height,
+            f64::from(actual.size.width) / scale,
+            frame_height,
+        );
         let current_height = f64::from(inner_size.height) / scale;
         if (target - current_height).abs() < 1.0 {
             return;
@@ -2904,11 +2922,30 @@ mod tests {
 
     #[test]
     fn automatic_height_includes_the_native_frame_in_the_screen_limit() {
-        assert_eq!(automatic_popup_height(120.0, 170.0, 1200.0, 25.0), 200.0);
-        assert_eq!(automatic_popup_height(600.0, 170.0, 1200.0, 25.0), 263.0);
-        assert_eq!(automatic_popup_height(600.0, 170.0, 600.0, 0.0), 200.0);
-        assert_eq!(automatic_popup_height(260.0, 260.0, 800.0, 25.0), 260.0);
-        assert_eq!(automatic_popup_height(2000.0, 2000.0, 600.0, 25.0), 551.0);
+        assert_eq!(
+            automatic_popup_height(120.0, 170.0, 1920.0, 1000.0, 368.0, 25.0),
+            200.0
+        );
+        assert_eq!(
+            automatic_popup_height(350.0, 170.0, 1920.0, 1000.0, 368.0, 25.0),
+            350.0
+        );
+        assert_eq!(
+            automatic_popup_height(600.0, 170.0, 1920.0, 1000.0, 368.0, 25.0),
+            475.0
+        );
+        assert_eq!(
+            automatic_popup_height(600.0, 170.0, 400.0, 600.0, 400.0, 0.0),
+            200.0
+        );
+        assert_eq!(
+            automatic_popup_height(260.0, 260.0, 1280.0, 800.0, 368.0, 25.0),
+            260.0
+        );
+        assert_eq!(
+            automatic_popup_height(2000.0, 2000.0, 400.0, 600.0, 400.0, 25.0),
+            551.0
+        );
     }
 
     #[test]
@@ -2952,13 +2989,12 @@ mod tests {
     }
 
     #[test]
-    fn four_capped_popups_fit_on_a_narrow_screen() {
-        let size = LogicalSize::new(368.0, automatic_popup_height(1000.0, 200.0, 1000.0, 0.0));
-        let slots = popup_slots((0.0, 0.0, 400.0, 1000.0), size, &[], 4);
-        for pair in slots.windows(2) {
-            assert!(pair[0].y + size.height < pair[1].y);
-        }
-        assert!(slots[3].y + size.height <= 1000.0 - 12.0);
+    fn automatic_popup_fits_within_a_quarter_of_a_narrow_screen() {
+        let size = LogicalSize::new(
+            368.0,
+            automatic_popup_height(1000.0, 200.0, 400.0, 1000.0, 368.0, 0.0),
+        );
+        assert!(size.width * size.height <= 400.0 * 1000.0 / 4.0);
     }
 
     #[test]

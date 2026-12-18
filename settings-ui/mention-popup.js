@@ -23,10 +23,15 @@ function showError(message) {
 // Measure the content at the current width, including controls outside the
 // scroll area. Native code applies the screen limit and respects manual sizes.
 let resizeFrame = 0;
+let resizeTimer = 0;
 function schedulePopupResize() {
   if (resizeFrame) cancelAnimationFrame(resizeFrame);
-  resizeFrame = requestAnimationFrame(() => {
+  if (resizeTimer) clearTimeout(resizeTimer);
+  const measure = () => {
+    if (resizeFrame) cancelAnimationFrame(resizeFrame);
+    if (resizeTimer) clearTimeout(resizeTimer);
     resizeFrame = 0;
+    resizeTimer = 0;
     const content = document.querySelector(".message-content");
     const card = document.querySelector(".card");
     const children = Array.from(content.children).filter((child) => child.getClientRects().length);
@@ -49,7 +54,11 @@ function schedulePopupResize() {
     // recording, attachments, or wrapped button labels make the form taller.
     const minimumHeight = Math.ceil(fixedHeight + 44);
     invoke("mention_resize", { height: Math.ceil(fixedHeight + contentHeight), minimumHeight }).catch(() => {});
-  });
+  };
+  resizeFrame = requestAnimationFrame(measure);
+  // WebKit may suspend animation frames for a background popup even though
+  // transcript polling continues. Do not leave the window at its old size.
+  resizeTimer = setTimeout(measure, 100);
 }
 window.__whatrustResizeMention = schedulePopupResize;
 
@@ -77,7 +86,9 @@ async function load() {
   if (sequence !== loadSequence) return false;
   if (currentMessage && currentMessage !== card.msg_id && heardStarting && !voiceContinuing) return false;
   currentSelectionRevision = card.selection_revision || 0;
-  if (currentMessage !== card.msg_id) {
+  const selectionChanged = currentMessage !== card.msg_id;
+  if (selectionChanged) {
+    pendingVoiceReveal = null;
     releaseInlineVideoInterruption();
     if (!voiceContinuing) voiceGeneration += 1;
     currentMessage = card.msg_id;
@@ -175,7 +186,10 @@ async function load() {
   text.textContent = card.body || (card.preview || card.voice || card.video ? "" : "New message");
   document.getElementById("body").hidden = !!((card.voice || card.video) && !card.body && (!card.preview || card.video));
   document.getElementById("heard").hidden = !card.voice;
-  if (card.voice) showHeard(card);
+  if (card.voice) {
+    showHeard(card);
+    if (selectionChanged) pendingVoiceReveal = revealSelectedVoice();
+  }
   schedulePopupResize();
   return true;
 }
@@ -200,6 +214,7 @@ let transcriptTries = 0;
 let transcriptPlaceholder = false;
 let transcriptTimer = 0;
 let transcriptWatchId = 0;
+let pendingVoiceReveal = null;
 
 function showHeard(card) {
   heardSeconds = Number(card.seconds) || 0;
@@ -207,6 +222,15 @@ function showHeard(card) {
   document.getElementById("heard-duration").textContent = clockText(heardSeconds);
   clearTimeout(transcriptTimer);
   watchTranscript(++transcriptWatchId);
+}
+
+function revealSelectedVoice() {
+  const content = document.querySelector(".message-content");
+  const heard = document.getElementById("heard");
+  // Earlier messages precede the selected note. Start at the note so both its
+  // player and the beginning of its transcript are visible without scrolling.
+  content.scrollTop += heard.getBoundingClientRect().top - content.getBoundingClientRect().top;
+  return content.scrollTop;
 }
 
 function paintHeard() {
@@ -224,6 +248,15 @@ function setTranscript(text, placeholder) {
   transcriptPlaceholder = placeholder;
   node.textContent = text;
   node.hidden = false;
+  if (pendingVoiceReveal !== null) {
+    const content = document.querySelector(".message-content");
+    if (Math.abs(content.scrollTop - pendingVoiceReveal) < 1) {
+      pendingVoiceReveal = revealSelectedVoice();
+    } else {
+      pendingVoiceReveal = null;
+    }
+    if (!placeholder) pendingVoiceReveal = null;
+  }
   schedulePopupResize();
 }
 
