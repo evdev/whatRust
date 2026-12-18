@@ -104,6 +104,7 @@ jobs:
           - platform: macos-15
             target: aarch64-apple-darwin
             args: --target aarch64-apple-darwin --bundles dmg
+            signing_identity: '-'
     name: build (${{ matrix.platform }}${{ matrix.target && format(', {0}', matrix.target) || '' }})
     runs-on: ${{ matrix.platform }}
     steps:
@@ -151,6 +152,8 @@ jobs:
       - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Have Tauri sign the full macOS bundle before putting it in the DMG.
+          APPLE_SIGNING_IDENTITY: ${{ matrix.signing_identity }}
         with:
           # Only create a release for a version tag (pushed, or given to a manual
           # run); otherwise tagName is empty so it just builds (no release
@@ -164,8 +167,9 @@ jobs:
 
       # Tauri builds the .app and DMG, but this updater also needs an archive
       # containing the .app for in-place macOS updates.
-      - name: Package macOS update archive
-        if: startsWith(matrix.platform, 'macos-') && env.RELEASE_TAG != ''
+      - name: Verify macOS signing and package update archive
+        id: macos
+        if: startsWith(matrix.platform, 'macos-')
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -189,12 +193,33 @@ jobs:
           executable="$app/Contents/MacOS/whatrust"
           test -x "$executable"
           lipo -archs "$executable" | grep -qw "$machine"
-          version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
-          [ "$version" = "${RELEASE_TAG#v}" ] || { echo "::error::disk image version does not match release"; exit 1; }
-          archive="$RUNNER_TEMP/whatRust_${RELEASE_TAG#v}_${arch}.app.tar.gz"
+          version="${RELEASE_TAG#v}"
+          if [ -z "$version" ]; then version=$(jq -er '.version' src-tauri/tauri.conf.json); fi
+          bundle_version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
+          [ "$bundle_version" = "$version" ] || { echo "::error::disk image version does not match build version $version"; exit 1; }
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+          archive="$RUNNER_TEMP/whatRust_${version}_${arch}.app.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "$archive" -C "$mount" whatRust.app
-          test -s "$archive"
-          gh release upload "$RELEASE_TAG" "$archive" --clobber
+          extracted=$(mktemp -d "$RUNNER_TEMP/whatrust-archive.XXXXXX")
+          tar -xzf "$archive" -C "$extracted"
+          codesign --verify --deep --strict --verbose=2 "$extracted/whatRust.app"
+          if [ -n "$RELEASE_TAG" ]; then
+            gh release upload "$RELEASE_TAG" "$archive" --clobber
+          fi
+          echo "dmg=${images[0]}" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Keep macOS installers (build-only runs)
+        if: env.RELEASE_TAG == '' && startsWith(matrix.platform, 'macos-')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: macos-installers-aarch64
+          path: |
+            ${{ steps.macos.outputs.dmg }}
+            ${{ steps.macos.outputs.archive }}
+          retention-days: 14
+          if-no-files-found: error
 
       # Build-only runs (no tag) publish nothing, so keep the Windows installers
       # as run artifacts for testing a branch before it is released.
