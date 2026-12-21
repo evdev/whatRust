@@ -1,6 +1,6 @@
 [package]
 name = "whatrust"
-version = "0.7.13"
+version = "0.7.14"
 edition = "2021"
 rust-version = "1.90"
 
@@ -98,7 +98,7 @@ windows-future = "0.3"
 # version the notification plugin already pulls in, so no new crate is vendored.
 tauri-winrt-notification = "0.8"
 
-[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+[target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
 zip = { version = "9.4.1", default-features = false, features = ["deflate"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

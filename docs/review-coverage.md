@@ -1,6 +1,6 @@
 # whatRust fork review coverage
 
-Comparison for all fork features: upstream/master (merge base 33a74f54bf9089c4c36a3acb46eb5b63aa89b7c8); requested origin/master review comparison: a02c84ee68e9e6f5dfb1854a7dac21a6ae353f87. A feature is complete only after the implementation, integration, failure paths and relevant platform tests are reviewed. Partial evidence is not a completion claim.
+Comparison for all fork features: upstream/master (merge base 33a74f54bf9089c4c36a3acb46eb5b63aa89b7c8); requested origin/master review comparison at the start of the review: a02c84ee68e9e6f5dfb1854a7dac21a6ae353f87. Subsequent remote changes through 0ba959f5b0c607152ce381f1e612f82a29aab3d0 were integrated. A feature is complete only after the implementation, integration, failure paths and relevant platform tests are reviewed. Partial evidence is not a completion claim.
 
 | Feature | Evidence observed in this thread | Status / remaining evidence |
 |---|---|---|
@@ -19,4 +19,4 @@ Comparison for all fork features: upstream/master (merge base 33a74f54bf9089c4c3
 | Sync recovery, controls and appearance | Sync recovery read failures, report retries, account-scoped watermarks, reconnect listeners, unreadable notification settings, and native report identity/lock guards reviewed and fixed with tests. | Partial; Recovery acknowledgments now wait for native submission and preserve pending retries across timeouts; Windows toast behavior and live reconnect/relink remain unverified. Other controls and appearance remain to review. |
 | Build, installers and release automation | Root AGENTS instructions apply; no publishing requested. | Partial; Windows compiler and Linux-only ACL execution unavailable on this macOS host; release builds not requested. |
 
-Latest broad checks: 799 Rust tests passed, 13 ignored; full JavaScript suite passed at reduced concurrency (474 passed, 1 skipped); Clippy passed. Counts and coverage are not a measure of percentage reviewed.
+Latest broad checks: After integrating the remote changes: 801 Rust library tests passed, 13 ignored; the JavaScript test command covering resources, settings and scripts passed at reduced concurrency (467 passed, 1 skipped); formatting and Clippy passed. Counts and coverage are not a measure of percentage reviewed.

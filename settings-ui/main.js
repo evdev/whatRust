@@ -340,7 +340,7 @@ async function load() {
   document.getElementById("geniex_model_row").hidden = !hostGeniex || hostCohere;
   document.getElementById("transcription_setup_row").hidden = s.platform !== "windows" || (!hostGeniex && !hostCohere) || (hostGeniex && hostCohere);
   document.getElementById("transcription_model_choice_row").hidden = !hostCohere || hostGeniex;
-  document.getElementById("transcription_repair_row").hidden = !hostCohere || hostGeniex;
+  document.getElementById("transcription_repair_row").hidden = !hostCohere;
   // Title bar (Linux): auto hides it on tiling window managers like Hyprland.
   document.getElementById("theme").value = ["light", "dark"].includes(s.theme) ? s.theme : "system";
   document.getElementById("title_bar_row").hidden = s.platform !== "linux";
@@ -1162,7 +1162,8 @@ window.addEventListener("DOMContentLoaded", () => {
   aiBin.addEventListener("change", () => refreshCliModelCatalog(shownCli));
   standinBin.addEventListener("change", () => refreshCliModelCatalog(standinShown));
   document.getElementById("test_fluidvoice").addEventListener("click", testFluidVoice);
-  document.getElementById("setup_transcription").addEventListener("click", setupTranscription);
+  document.getElementById("setup_transcription").addEventListener("click", () => setupTranscription(false));
+  document.getElementById("transcription_repair").addEventListener("click", () => setupTranscription(true));
   document.getElementById("install_fluidvoice").addEventListener("click", () => {
     offerFluidVoiceInstall(false);
   });
@@ -1626,16 +1627,18 @@ async function offerTranscriptionSetup() {
   finally { transcriptionOfferPending = false; }
 }
 
-async function setupTranscription() {
+async function setupTranscription(replace = false) {
   const button = document.getElementById("setup_transcription");
+  const repair = document.getElementById("transcription_repair");
   const status = document.getElementById("fluidvoice_status");
   const model = document.getElementById("transcription_model_choice").value;
-  const replace = document.getElementById("transcription_repair").checked;
   const detail = hostGeniex && !hostCohere
     ? "This installs Qualcomm GenieX if needed and downloads the Qwen model (about 1.2 GiB)."
+    : hostGeniex ? "This downloads and tests Cohere Transcribe 2 Nano for CPU transcription. The existing setup is kept until the test succeeds."
     : "This downloads and tests the Cohere runtime and model. The larger model needs several gigabytes of storage.";
   if (!await Dlg.confirm(detail, { title: "Set up transcription", okLabel: "Start setup", cancelLabel: "Not now" })) return;
   button.disabled = true;
+  repair.disabled = true;
   status.textContent = "Setting up transcription. Downloads and model tests may take several minutes…";
   let unlisten;
   try {
@@ -1644,7 +1647,7 @@ async function setupTranscription() {
     await refreshTranscriptionStatus();
   } catch (e) {
     status.textContent = t("Transcription setup failed. Check the connection and available storage, then retry: {0}", [errorText(e)]);
-  } finally { if (unlisten) unlisten(); button.disabled = false; }
+  } finally { if (unlisten) unlisten(); button.disabled = false; repair.disabled = false; }
 }
 
 async function refreshTranscriptionStatus() {
@@ -1654,8 +1657,8 @@ async function refreshTranscriptionStatus() {
     const port = parseInt(document.getElementById("fluidvoice_port").value, 10) || 47733;
     const result = await invoke("fluidvoice_status", { port });
     status.textContent = result.ok && result.version
-      ? result.detail + " (" + result.version + ")"
-      : result.detail;
+      ? t(result.detail) + " (" + result.version + ")"
+      : t(result.detail);
   } catch (e) {
     status.textContent = String(e);
   }

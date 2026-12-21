@@ -63,7 +63,7 @@ fn fallback_device(device: Device, model: Model) -> Device {
 
 #[cfg(test)]
 mod fallback_tests {
-    use super::{fallback_device, transcription_timeout, Device, Model};
+    use super::{fallback_device, transcription_timeout, valid_config, Config, Device, Model};
     use std::time::Duration;
 
     #[test]
@@ -82,6 +82,19 @@ mod fallback_tests {
             Duration::from_secs(1380)
         );
         assert_eq!(transcription_timeout(usize::MAX), Duration::from_secs(3300));
+    }
+
+    #[test]
+    fn legacy_cpu_config_does_not_require_an_npu_encoder() {
+        let mut config: Config = serde_json::from_value(serde_json::json!({
+            "bundle_dir": "C:\\whatrust\\cohere", "model": "nano"
+        }))
+        .unwrap();
+        assert!(valid_config(&config));
+        config.qnn_encoder = "../outside.onnx".into();
+        assert!(!valid_config(&config));
+        config.qnn_encoder = "encoder.onnx".into();
+        assert!(valid_config(&config));
     }
 }
 
@@ -117,16 +130,19 @@ fn load_config(app: &AppHandle) -> Result<Config, &'static str> {
     let path = config_file(app).ok_or("cohere_config")?;
     let config: Config = serde_json::from_slice(&std::fs::read(path).map_err(|_| "cohere_config")?)
         .map_err(|_| "cohere_config")?;
-    let mut components = Path::new(&config.qnn_encoder).components();
-    if !config.bundle_dir.is_absolute()
-        || (cfg!(target_arch = "aarch64")
-            && (!matches!(components.next(), Some(Component::Normal(_)))
-                || components.next().is_some()
-                || !config.qnn_encoder.ends_with(".onnx")))
-    {
+    if !valid_config(&config) {
         return Err("cohere_config");
     }
     Ok(config)
+}
+
+fn valid_config(config: &Config) -> bool {
+    let mut components = Path::new(&config.qnn_encoder).components();
+    config.bundle_dir.is_absolute()
+        && (config.qnn_encoder.is_empty()
+            || (matches!(components.next(), Some(Component::Normal(_)))
+                && components.next().is_none()
+                && config.qnn_encoder.ends_with(".onnx")))
 }
 
 pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
@@ -152,6 +168,10 @@ pub(crate) fn status(app: &AppHandle) -> (bool, &'static str) {
                 "The Cohere model or runtime is missing. Choose repair in Settings > Transcription."
             },
         );
+    }
+    if cfg!(target_arch = "aarch64") && config.model == Model::Nano && config.qnn_encoder.is_empty()
+    {
+        return (true, "Cohere Transcribe 2 Nano is configured for CPU transcription on Windows ARM. Use Reinstall to repair it.");
     }
     let detail = match ENGINE.try_lock() {
         Ok(engine) => match engine.as_ref().filter(|engine| engine.config == config) {
@@ -338,8 +358,10 @@ fn with_engine<T>(
         Device::Cuda
     } else if config.model == Model::Nano {
         Device::Cpu
-    } else if cfg!(target_arch = "aarch64") {
+    } else if cfg!(target_arch = "aarch64") && !config.qnn_encoder.is_empty() {
         Device::Npu
+    } else if cfg!(target_arch = "aarch64") {
+        Device::Cpu
     } else {
         Device::Gpu
     };

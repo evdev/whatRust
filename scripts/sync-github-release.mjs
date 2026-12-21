@@ -13,7 +13,7 @@ export function syncRelease(root, source, tag) {
   if (configured !== version) throw new Error(`Release ${tag} does not match the current app version ${configured}`);
   const { windows, macos } = installerNames(version);
   const sums = readFileSync(join(source, 'SHA256SUMS'), 'utf8');
-  const windowsOnly = tag === 'v0.7.4';
+  const windowsOnly = tag === 'v0.7.4' || tag === 'v0.7.14';
   for (const name of [...windows, ...(windowsOnly ? [] : macos)]) {
     const entries = sums.split(/\r?\n/).map(line => /^([a-fA-F0-9]{64})\s+\*?(.+)$/.exec(line)).filter(m => m && m[2] === name);
     if (entries.length !== 1) throw new Error(`Release must have one checksum for ${name}`);

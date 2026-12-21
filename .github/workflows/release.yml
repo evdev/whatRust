@@ -11,6 +11,10 @@ on:
         description: "Release tag to create from this branch (e.g. v0.6.4); empty = build only"
         required: false
         default: ""
+      windows_refresh:
+        description: "Replace Windows assets on the current stable release"
+        type: boolean
+        default: false
       resume_run:
         description: "Previous release run ID to resume after manually supplying macOS assets"
         required: false
@@ -26,6 +30,7 @@ jobs:
       actions: read
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
+      windows_refresh: ${{ steps.tag.outputs.windows_refresh }}
       resume_run: ${{ steps.tag.outputs.resume_run }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -34,6 +39,7 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
           INPUT_RUN: ${{ inputs.resume_run }}
+          WINDOWS_REFRESH: ${{ inputs.windows_refresh }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           if [ "$GITHUB_REF_TYPE" = tag ]; then
@@ -48,6 +54,15 @@ jobs:
               *) echo "::error::tag $tag does not match the version being built (v$version)"; exit 1 ;;
             esac
           fi
+          if [ "$WINDOWS_REFRESH" = true ]; then
+            [ "$GITHUB_REF_TYPE" != tag ] && [ -n "$tag" ] && [ -z "$INPUT_RUN" ] || { echo 'Windows refresh requires a tag and no resume run'; exit 1; }
+            latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+            [ "$latest" = "$tag" ] || { echo 'Windows refresh requires the latest stable release'; exit 1; }
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo 'windows_refresh=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo 'windows_refresh=false' >> "$GITHUB_OUTPUT"
           if [ -n "$INPUT_RUN" ]; then
             [[ "$INPUT_RUN" =~ ^[0-9]+$ ]] || { echo 'Invalid run ID'; exit 1; }
             [ "$GITHUB_REF_TYPE" != tag ] && [ -n "$tag" ] || { echo 'Resume requires a manual release tag'; exit 1; }
@@ -84,7 +99,7 @@ jobs:
 
   build:
     needs: prepare
-    if: needs.prepare.outputs.resume_run == ''
+    if: needs.prepare.outputs.resume_run == '' && needs.prepare.outputs.windows_refresh != 'true'
     env:
       RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
     permissions:
@@ -260,7 +275,7 @@ jobs:
   flatpak:
     name: Flatpak (${{ matrix.variant.arch }})
     needs: prepare
-    if: needs.prepare.outputs.resume_run == ''
+    if: needs.prepare.outputs.resume_run == '' && needs.prepare.outputs.windows_refresh != 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -288,7 +303,7 @@ jobs:
 
   publish-flatpak:
     name: Attach Flatpaks to release
-    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.tag != '' && ((needs.prepare.outputs.resume_run != '' && needs.build.result == 'skipped' && needs.flatpak.result == 'skipped') || (needs.build.result == 'success' && needs.flatpak.result == 'success'))
+    if: always() && needs.prepare.result == 'success' && needs.prepare.outputs.tag != '' && needs.prepare.outputs.windows_refresh != 'true' && ((needs.prepare.outputs.resume_run != '' && needs.build.result == 'skipped' && needs.flatpak.result == 'skipped') || (needs.build.result == 'success' && needs.flatpak.result == 'success'))
     needs: [prepare, build, flatpak]
     runs-on: ubuntu-24.04
     permissions:
@@ -339,13 +354,19 @@ jobs:
           # A release must carry the bundles the updater looks for; fail rather than
           # publish one it cannot use.
           for pattern in '*_x64-setup.exe' '*_x64_en-US.msi' '*_arm64-setup.exe' '*_arm64_en-US.msi' \
-                         '*_aarch64.dmg' '*_aarch64.app.tar.gz' \
                          '*_amd64.deb' '*_amd64.AppImage' '*_arm64.deb' '*_aarch64.AppImage' \
                          '*.x86_64.rpm' '*.aarch64.rpm' \
                          'whatRust_x86_64.flatpak' 'whatRust_aarch64.flatpak'; do
             compgen -G "release-assets/$pattern" >/dev/null \
               || { echo "::error::release $RELEASE_TAG has no asset matching $pattern"; exit 1; }
           done
+          # v0.7.14 was explicitly released without new macOS builds.
+          if [ "$RELEASE_TAG" != v0.7.14 ]; then
+            for pattern in '*_aarch64.dmg' '*_aarch64.app.tar.gz'; do
+              compgen -G "release-assets/$pattern" >/dev/null \
+                || { echo "::error::release $RELEASE_TAG has no asset matching $pattern"; exit 1; }
+            done
+          fi
           rm -f release-assets/SHA256SUMS
           (cd release-assets && sha256sum -- * > SHA256SUMS)
           echo "--- SHA256SUMS ---"; cat release-assets/SHA256SUMS
@@ -357,6 +378,130 @@ jobs:
   sync-release-installers:
     needs: [prepare, publish-flatpak]
     if: always() && needs.prepare.result == 'success' && needs.publish-flatpak.result == 'success' && needs.prepare.outputs.tag != ''
+    uses: ./.github/workflows/sync-release-installers.yml
+    permissions:
+      contents: write
+    with:
+      tag: ${{ needs.prepare.outputs.tag }}
+
+  refresh-windows:
+    name: Refresh Windows (${{ matrix.arch }})
+    needs: prepare
+    if: needs.prepare.outputs.windows_refresh == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-latest
+            arch: x64
+            machine: 34404
+          - runner: windows-11-arm
+            arch: arm64
+            machine: 43620
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+      - uses: swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: './src-tauri -> target'
+      - name: Put clang on PATH (Windows ARM64)
+        if: matrix.arch == 'arm64'
+        shell: pwsh
+        run: |
+          $clang = Get-Command clang.exe -ErrorAction SilentlyContinue
+          if (-not $clang) {
+            $clang = Get-ChildItem -Path "$env:ProgramFiles\LLVM","$env:ProgramFiles\Microsoft Visual Studio" -Filter clang.exe -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+          }
+          if (-not $clang) { throw 'clang.exe not found' }
+          $path = if ($clang.Source) { $clang.Source } else { $clang.FullName }
+          Split-Path $path | Add-Content -Path $env:GITHUB_PATH -Encoding utf8NoBOM
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
+        with:
+          args: --bundles nsis,msi -- --locked
+      - name: Verify installers and start the packaged app
+        shell: pwsh
+        env:
+          EXPECTED_MACHINE: ${{ matrix.machine }}
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $version = $env:RELEASE_TAG.Substring(1)
+          $setups = @(Get-ChildItem src-tauri/target -Filter "whatRust_${version}_$($env:EXPECTED_ARCH)-setup.exe" -Recurse)
+          $msis = @(Get-ChildItem src-tauri/target -Filter "whatRust_${version}_$($env:EXPECTED_ARCH)_en-US.msi" -Recurse)
+          if ($setups.Count -ne 1 -or $msis.Count -ne 1) { throw 'Expected one NSIS installer and one MSI' }
+          $installer = Start-Process -FilePath $setups[0].FullName -ArgumentList '/S' -Wait -PassThru
+          if ($installer.ExitCode -ne 0) { throw "Installer exited with $($installer.ExitCode)" }
+          $exe = Join-Path $env:LOCALAPPDATA 'whatRust\whatrust.exe'
+          $stream = [System.IO.File]::OpenRead($exe)
+          try {
+            $reader = [System.IO.BinaryReader]::new($stream)
+            $stream.Position = 0x3c; $offset = $reader.ReadInt32()
+            $stream.Position = $offset
+            if ($reader.ReadUInt32() -ne 0x4550 -or $reader.ReadUInt16() -ne [int]$env:EXPECTED_MACHINE) { throw 'Wrong executable architecture' }
+          } finally { $stream.Dispose() }
+          $app = Start-Process -FilePath $exe -WindowStyle Hidden -PassThru
+          try {
+            Start-Sleep -Seconds 12
+            $app.Refresh()
+            if ($app.HasExited) { throw "App exited during startup: $($app.ExitCode)" }
+          } finally { if (-not $app.HasExited) { Stop-Process -Id $app.Id -Force } }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: refresh-windows-${{ matrix.arch }}
+          path: |
+            src-tauri/target/**/release/bundle/nsis/*.exe
+            src-tauri/target/**/release/bundle/msi/*.msi
+          if-no-files-found: error
+
+  publish-windows-refresh:
+    needs: [prepare, refresh-windows]
+    if: needs.prepare.outputs.windows_refresh == 'true' && needs.refresh-windows.result == 'success'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    concurrency:
+      group: windows-release-refresh
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: refresh-windows-*
+          path: new-assets
+          merge-multiple: true
+      - name: Verify and replace Windows assets and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          [ "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$RELEASE_TAG" ] || { echo 'Latest release changed'; exit 1; }
+          mkdir release-assets
+          gh release download "$RELEASE_TAG" --dir release-assets
+          (cd release-assets && sha256sum -c SHA256SUMS)
+          version=${RELEASE_TAG#v}
+          for name in "whatRust_${version}_x64-setup.exe" "whatRust_${version}_arm64-setup.exe" "whatRust_${version}_x64_en-US.msi" "whatRust_${version}_arm64_en-US.msi"; do
+            mapfile -t matches < <(find new-assets -type f -name "$name")
+            [ "${#matches[@]}" -eq 1 ] && [ -s "${matches[0]}" ] && [ -f "release-assets/$name" ] || { echo "Missing or duplicate $name"; exit 1; }
+            cp "${matches[0]}" "release-assets/$name"
+          done
+          rm release-assets/SHA256SUMS
+          (cd release-assets && sha256sum -- * > SHA256SUMS)
+          # An absent checksum is safer than a stale checksum while assets change.
+          gh release delete-asset "$RELEASE_TAG" SHA256SUMS --yes
+          for name in "whatRust_${version}_x64-setup.exe" "whatRust_${version}_arm64-setup.exe" "whatRust_${version}_x64_en-US.msi" "whatRust_${version}_arm64_en-US.msi"; do
+            gh release upload "$RELEASE_TAG" "release-assets/$name" --clobber
+          done
+          gh release upload "$RELEASE_TAG" release-assets/SHA256SUMS
+          mkdir verify-assets
+          gh release download "$RELEASE_TAG" --dir verify-assets
+          (cd verify-assets && sha256sum -c SHA256SUMS)
+
+  sync-windows-refresh:
+    needs: [prepare, publish-windows-refresh]
+    if: needs.publish-windows-refresh.result == 'success'
     uses: ./.github/workflows/sync-release-installers.yml
     permissions:
       contents: write

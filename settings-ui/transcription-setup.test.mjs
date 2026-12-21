@@ -9,7 +9,7 @@ function harness(accept) {
   const calls = [];
   const elements = {
     setup_transcription: { disabled: false }, fluidvoice_status: { textContent: "" },
-    transcription_model_choice: { value: "full" }, transcription_repair: { checked: true },
+    transcription_model_choice: { value: "full" }, transcription_repair: { disabled: false },
   };
   const context = {
     hostPlatform: "windows", hostGeniex: false, hostCohere: true, transcriptionOfferPending: false,
@@ -26,19 +26,27 @@ function harness(accept) {
 
 test("declining setup performs no installation", async () => {
   const h = harness(false);
-  await h.context.setupTranscription();
+  await h.context.setupTranscription(true);
   assert.deepEqual(h.calls, []);
   assert.equal(h.elements.setup_transcription.disabled, false);
 });
 
 test("setup passes the user's model and repair choices and releases the listener", async () => {
   const h = harness(true);
-  await h.context.setupTranscription();
+  await h.context.setupTranscription(true);
   assert.equal(h.calls[0][0], "setup_transcription");
   assert.equal(h.calls[0][1].model, "full");
   assert.equal(h.calls[0][1].replace, true);
   assert.deepEqual(h.calls.slice(1), ["refresh", "unlisten"]);
   assert.equal(h.elements.setup_transcription.disabled, false);
+});
+
+test("ARM repair requests replacement of the Cohere setup", async () => {
+  const h = harness(true);
+  h.context.hostGeniex = true;
+  await h.context.setupTranscription(true);
+  assert.equal(h.calls[0][1].replace, true);
+  assert.deepEqual(h.calls.slice(1), ["refresh", "unlisten"]);
 });
 
 test("first-launch acceptance opens transcription settings", async () => {

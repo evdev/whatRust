@@ -4,12 +4,12 @@
 //! staged in a newly created directory until setup has completed successfully.
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use std::io;
 use std::io::{Read, Write};
 use std::path::Path;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(serde::Deserialize)]
 struct Package {
     name: String,
@@ -74,7 +74,7 @@ pub(crate) fn complete_offer(app: &tauri::AppHandle) -> Result<(), String> {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 #[derive(serde::Deserialize)]
 struct Manifest {
     python: Package,
@@ -134,7 +134,7 @@ fn run_owned(command: &mut std::process::Command) -> Result<std::process::ExitSt
     child.wait().map_err(|e| e.to_string())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn unpack(archive: &Path, destination: &Path) -> Result<(), String> {
     let file = File::open(archive).map_err(|e| e.to_string())?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
@@ -216,7 +216,7 @@ pub(crate) fn install_geniex(report: impl Fn(&str)) -> Result<(), String> {
     crate::geniex::test_npu().map_err(str::to_owned)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn install_package(package: &Package, cache: &Path, destination: &Path) -> Result<(), String> {
     if Path::new(&package.name)
         .file_name()
@@ -231,7 +231,7 @@ fn install_package(package: &Package, cache: &Path, destination: &Path) -> Resul
     fs::remove_file(path).map_err(|e| e.to_string())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
@@ -248,7 +248,7 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn run_helper(python: &Path, helper: &Path, bundle: &Path, args: &[&str]) -> Result<(), String> {
     use std::io::{Seek, SeekFrom};
     use std::os::windows::process::CommandExt;
@@ -284,7 +284,7 @@ fn run_helper(python: &Path, helper: &Path, bundle: &Path, args: &[&str]) -> Res
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn has_nvidia_gpu() -> bool {
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
     let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
@@ -301,7 +301,7 @@ fn has_nvidia_gpu() -> bool {
     false
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn cleanup_failed_staging(staging: tempfile::TempDir, error: String) -> String {
     let path = staging.path().to_path_buf();
     match staging.close() {
@@ -318,7 +318,7 @@ fn cleanup_failed_staging(staging: tempfile::TempDir, error: String) -> String {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn publish_cohere_config(
     config: &Path,
     old: Option<Vec<u8>>,
@@ -360,7 +360,7 @@ fn publish_cohere_config(
     Ok(())
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn install_cohere(
     app: &tauri::AppHandle,
     model: &str,
@@ -378,7 +378,7 @@ pub(crate) fn install_cohere(
     install_cohere_at(&config, &base, model, replace, report)
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 fn install_cohere_at(
     config: &Path,
     base: &Path,
@@ -693,14 +693,16 @@ mod tests {
         assert!(error.contains("-I") || error.contains("option"), "{error}");
     }
 
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[test]
     #[ignore = "downloads and tests the real Cohere Nano runtime and model"]
     fn real_nano_setup_in_an_isolated_directory() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("app-data/cohere-asr.json");
         let bundles = dir.path().join("local-data/cohere");
-        install_cohere_at(&config, &bundles, "nano", false, |message| {
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(&config, b"{\"model\":\"old\"}").unwrap();
+        install_cohere_at(&config, &bundles, "nano", true, |message| {
             eprintln!("{message}")
         })
         .expect("real Nano setup");
@@ -710,7 +712,20 @@ mod tests {
         assert!(bundle.starts_with(&bundles));
         assert!(bundle.join("python/python.exe").is_file());
         assert!(bundle.join("model/config.json").is_file());
-        dir.close()
-            .expect("remove isolated setup files after the test");
+        if std::env::var_os("WHATRUST_KEEP_REINSTALL_TEST").is_some() {
+            eprintln!("Retained test bundle: {}", bundle.display());
+            let _ = dir.keep();
+            return;
+        }
+        let path = dir.path().to_path_buf();
+        if let Err(first) = dir.close() {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            fs::remove_dir_all(&path).unwrap_or_else(|error| {
+                panic!(
+                    "Could not remove {} after setup: {first}; {error}",
+                    path.display()
+                )
+            });
+        }
     }
 }

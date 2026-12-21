@@ -221,6 +221,43 @@ impl Helper {
         Ok(sources)
     }
 
+    // Re-query the original session handles rather than replacing them with
+    // objects returned by a second GetSessions call. WinRT does not promise
+    // that separate enumerations return the same COM wrapper identities.
+    pub fn list_for_targets(&mut self, targets: &[Target]) -> Result<Vec<Source>, String> {
+        let mut sources = Vec::new();
+        for target in targets
+            .iter()
+            .filter(|target| !mute::MuteControl::owns(target))
+        {
+            let Some((client, session)) = self.sessions.get(&target.pid) else {
+                continue;
+            };
+            if client != &target.client_bundle {
+                continue;
+            }
+            let title = session
+                .TryGetMediaPropertiesAsync()
+                .ok()
+                .and_then(
+                    |operation| match await_result(&operation, Duration::from_millis(500)) {
+                        AsyncResult::Completed(properties) => properties.Title().ok(),
+                        _ => None,
+                    },
+                )
+                .map(|value| value.to_string_lossy());
+            sources.push(Source {
+                pid: target.pid,
+                client_bundle: Some(client.clone()),
+                app_bundle: Some(client.to_ascii_lowercase()),
+                state: state(session).unwrap_or("Other").to_owned(),
+                title,
+            });
+        }
+        sources.extend(self.muted_sessions.list());
+        Ok(sources)
+    }
+
     pub fn command(
         &mut self,
         pause: bool,

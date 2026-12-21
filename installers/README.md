@@ -7,11 +7,11 @@ clear the quarantine flag once with
 The in-app updater does not install that disk image. It installs
 `whatRust_<version>_aarch64.app.tar.gz`, packed from the same `whatRust.app`.
 For a macOS release the installer workflow builds that archive with the disk image.
-v0.7.4 does not include a macOS update.
+v0.7.4 and v0.7.14 do not include a macOS update.
 
 ## Windows installers
 
-The checked-in setup files install version 0.7.13 of this fork for the current Windows user.
+The checked-in setup files install version 0.7.14 of this fork for the current Windows user.
 Choose `arm64` for a Windows-on-ARM PC or `x64` for an Intel/AMD PC. The
 setup executable is unsigned; Windows may ask you to confirm that you trust it.
 The wizard offers to install the local transcription tools. ARM64 installs
@@ -26,6 +26,6 @@ the filenames and hashes in `install.ps1` and the links in the main README in
 the same commit. The Windows installer check runs the checked-in installers on
 both architectures in GitHub Actions.
 
-Published GitHub Releases are the source for in-app updates. v0.7.4 includes both
-Windows installers and SHA256SUMS but omits macOS. Publishing synchronizes the
+Published GitHub Releases are the source for in-app updates. v0.7.4 and v0.7.14 include both
+Windows installers and SHA256SUMS but omit macOS. Publishing synchronizes the
 available installers, download links and Windows bootstrap hashes to this directory.

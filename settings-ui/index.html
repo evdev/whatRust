@@ -178,11 +178,11 @@
               <span class="row-subtitle">The larger model needs a supported GPU, at least 24 GB of installed RAM, and more storage. Otherwise setup uses Nano.</span></span>
             <select id="transcription_model_choice" aria-label="Transcription model"><option value="nano">Nano (CPU)</option><option value="full">Larger model (GPU)</option></select>
           </label>
-          <label class="row" id="transcription_repair_row" hidden>
+          <div class="row" id="transcription_repair_row" hidden>
             <span class="row-text"><span class="row-title">Repair or replace transcription setup</span>
               <span class="row-subtitle">The existing setup is preserved until the new setup succeeds.</span></span>
-            <input type="checkbox" id="transcription_repair" />
-          </label>
+            <button type="button" id="transcription_repair" class="secondary">Reinstall</button>
+          </div>
           <label class="row">
             <span class="row-text"><span class="row-title">Replace original text with translations</span>
               <span class="row-subtitle">Reopen a chat to apply this setting. Hover over a translation to see the original.</span></span>
