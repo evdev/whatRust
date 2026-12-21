@@ -7,7 +7,7 @@ const source = readFileSync(new URL("./todo.js", import.meta.url), "utf8")
   .replace("  function showToast(text, action) {", "  function showToast(text, action) { root.notices.push(text); return;")
   .replace(
   "  root.__whatrustTodoAlarm = function (payload) {",
-  "  root.testNavigation = { jumpTo: jumpTo, findRow: findRow, openBottom: openBottom, highlight: highlight, setOwner: (id, owner) => { boundTodoIdentity = replyIdentity(); boundTodoFingerprint = '1'; messageOwners[id] = owner; } }; return;\n  root.__whatrustTodoAlarm = function (payload) {"
+  "  root.testNavigation = { jumpTo: jumpTo, findRow: findRow, openBottom: openBottom, highlight: highlight, tokenBase: tokenBase, idParts: idParts, setOwner: (id, owner) => { boundTodoIdentity = replyIdentity(); boundTodoFingerprint = '1'; messageOwners[id] = owner; } }; return;\n  root.__whatrustTodoAlarm = function (payload) {"
 );
 
 function deferred() {
@@ -124,6 +124,18 @@ test("an outgoing jump tries both the suffixed and unsuffixed key", async () => 
   assert.ok(tried.some(id => /^true_2@c\.us_/.test(id)), "the saved outgoing direction is tried");
   assert.ok(tried.length >= 2, "a failed key is followed by another candidate");
   assert.deepEqual(f.calls.at(-1), ["bottom", "2@c.us"]);
+});
+
+test("only an outgoing token may carry the _out suffix", () => {
+  const f = fixture();
+  assert.equal(f.api.tokenBase("true_2@c.us_ABC123DEF456_out"), "ABC123DEF456");
+  assert.equal(f.api.tokenBase("true_2@c.us_ABC123DEF456"), "ABC123DEF456");
+  // An incoming token that happens to end in _out is a different message.
+  assert.equal(f.api.tokenBase("false_2@c.us_ABC123DEF456_out"), "ABC123DEF456_out");
+  const parts = f.api.idParts("true_2@c.us_ABC123DEF456");
+  assert.equal(parts.direction, "true");
+  assert.equal(parts.chat, "2@c.us");
+  assert.equal(parts.participant, "");
 });
 
 test("a jump does not highlight another message that shares the token", () => {

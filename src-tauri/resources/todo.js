@@ -44,7 +44,8 @@
 
   // WhatsApp sometimes appends `_out` to an outgoing id while the row keeps
   // the unsuffixed token. The direction and the group participant decide
-  // whether two ids are the same message; the token alone does not.
+  // whether two ids are the same message; the token alone does not. Only an
+  // outgoing id may carry the suffix, so an incoming token is left intact.
   function tokenBase(value) {
     var token = messageToken(value);
     if (!token) {
@@ -52,7 +53,10 @@
       var raw = String(value || "").trim();
       if (/^[0-9A-Za-z_]{1,80}$/.test(raw)) token = raw;
     }
-    return /_out$/.test(token) ? token.slice(0, -4) : token;
+    if (/^(?:true_|true$)/.test(String(value || "")) || /^true_/.test(token)) {
+      return /_out$/.test(token) ? token.slice(0, -4) : token;
+    }
+    return token;
   }
 
   function idParts(id) {

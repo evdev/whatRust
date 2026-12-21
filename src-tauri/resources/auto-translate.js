@@ -103,7 +103,8 @@
     var host = raw.slice(at + 1).toLowerCase();
     var colon = local.indexOf(":");
     if (colon > 0) local = local.slice(0, colon);
-    if (!local || !host) return "";
+    // A status broadcast is not a chat, and a second colon is not a host.
+    if (!local || !host || host === "broadcast" || host.indexOf(":") !== -1) return "";
     return local + "@" + host;
   }
   function messageChat(message, id) {

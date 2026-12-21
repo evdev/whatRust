@@ -1798,6 +1798,11 @@ pub fn attention_action(
 ) -> Result<serde_json::Value, String> {
     let account_id = remote(&window, &app)?;
     let identity = expected_identity(identity.as_deref())?;
+    // Clear a transfer left behind by a move that stopped before it wrote its
+    // to-do. Without this, an item stuck behind `move_pending` could never be
+    // done, dismissed, or snoozed, because only the list and the move dialog
+    // ran recovery.
+    recover_moves(&app, &account_id, identity)?;
     let note = account_transaction_for(&app, &account_id, identity, |tx, _| {
         let at = now();
         match action.as_str() {
