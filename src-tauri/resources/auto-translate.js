@@ -12,11 +12,35 @@
   var COMPLETED_LIMIT = 512;
   var COMPLETED_TEXT_LIMIT = 4096;
   var cacheEpoch = 0;
-  var scanning = false;
-  var watching = false;
+  var stateRevision = 0;
+  var scanning = null;
+  var refreshRequested = false;
+  var watching = null;
+  var watched = new WeakSet();
   var promptChat = "";
   var promptHost = null;
+  var promptRequest = null;
   var mountedInfo = null;
+  var scopeWpp = root.WPP || null;
+  var scopeIdentity = accountIdentity();
+
+  function accountIdentity() {
+    if (typeof root.__wrMediaAccountIdentity !== "function") return null;
+    try { return root.__wrMediaAccountIdentity() || ""; } catch (_) { return ""; }
+  }
+  function syncScope() {
+    var wpp = root.WPP || null, identity = accountIdentity();
+    if (wpp !== scopeWpp || identity !== scopeIdentity) {
+      scopeWpp = wpp; scopeIdentity = identity;
+      cacheEpoch++; stateRevision++;
+      states = Object.create(null); pending = Object.create(null); completed.clear();
+      scanning = null; refreshRequested = false;
+      clearPrompt();
+      if (mountedInfo) mountedInfo.control.remove();
+      mountedInfo = null;
+    }
+    return !!wpp && (identity === null || !!identity);
+  }
 
   function beforeAnchor(control, anchor) {
     if (!anchor || control.parentElement !== anchor.parentElement) return false;
@@ -25,6 +49,7 @@
   }
 
   function infoIsSettled() {
+    if (root.__whatrustLocked || !syncScope()) return false;
     var item = mountedInfo;
     if (!item || item.chat !== activeChat() || !item.control.isConnected || !item.panel.isConnected || item.awaitingMembers) return false;
     return !item.anchor || (item.anchor.isConnected && beforeAnchor(item.control, item.anchor));
@@ -33,6 +58,7 @@
   function L(pt, en) { return root.__WR_LANG === "en" ? en : pt; }
   function invoke(command, args) {
     var core = root.__TAURI__ && root.__TAURI__.core;
+    if (typeof root.__wrVoiceInvoke === "function") return root.__wrVoiceInvoke(command, args);
     return core && core.invoke ? core.invoke(command, args || {}) : Promise.reject(new Error("unavailable"));
   }
   function wid(value) {
@@ -64,7 +90,7 @@
     return String(message && (message.body || message.text) || attrs.body || "");
   }
   async function processMessage(message, expectedChat, live) {
-    if (root.__whatrustLocked) return;
+    if (root.__whatrustLocked || !syncScope()) return;
     var id = messageId(message);
     if (!incoming(message, id)) return;
     var chat = messageChat(message, id);
@@ -72,42 +98,73 @@
     var at = messageTime(message);
     if (!state || !state.enabled || chat !== expectedChat || !at || at < Math.floor(state.since_ms / 1000) * 1000) return;
     var key = chat + "\n" + id;
-    if (pending[key]) return;
-    pending[key] = true;
+    var initialText = messageText(message);
+    if (pending[key]) {
+      // Preserve an edit seen while the previous version is translating.
+      // Repeated scans of the same text need no additional work.
+      if (initialText !== null) pending[key].latest = { message: message, live: live };
+      return;
+    }
+    var work = pending[key] = { text: initialText, latest: null };
     var epoch = cacheEpoch;
+    function currentWork() {
+      if (root.__whatrustLocked || !syncScope() || epoch !== cacheEpoch) return false;
+      var current = states[chat];
+      return !!current && current.enabled && current.generation === state.generation;
+    }
     try {
-      var text = messageText(message);
+      var text = initialText;
       if (text === null) text = await invoke("voice_transcript_text", { id: id });
-      if (!text || !String(text).trim()) return;
+      if (!currentWork() || !text || !String(text).trim()) return;
       text = String(text);
       var cached = completed.get(key);
       if (cached && cached.generation === state.generation && cached.text === text) return;
       if (cached) completed.delete(key);
       var result = await invoke("auto_translate_message", { chatId: chat, id: id, text: text, timestampMs: at });
-      var current = states[chat];
-      if (result && result.done && !root.__whatrustLocked && epoch === cacheEpoch && current && current.enabled && current.generation === state.generation && text.length <= COMPLETED_TEXT_LIMIT) {
+      // WhatsApp may mutate a message model in place without emitting another
+      // event. Never paint the previous version over the edited message.
+      var latest = work.latest || { message: message, live: live };
+      if (initialText !== null && messageText(latest.message) !== initialText) {
+        work.latest = latest;
+        return;
+      }
+      work.latest = null;
+      if (result && result.done && currentWork() && text.length <= COMPLETED_TEXT_LIMIT) {
         if (completed.has(key)) completed.delete(key);
         // Catch-up visits older pages repeatedly. Once full, preserve the
         // newest working set instead of evicting it on every historical scan.
         if (live && completed.size >= COMPLETED_LIMIT) completed.delete(completed.keys().next().value);
         if (completed.size < COMPLETED_LIMIT) completed.set(key, { generation: state.generation, text: text });
       }
-      if (result && result.translation && !root.__whatrustLocked && epoch === cacheEpoch && current && current.enabled && current.generation === state.generation && typeof root.__whatrustTranslationChanged === "function") root.__whatrustTranslationChanged(chat, id, result.translation);
+      if (result && result.translation && currentWork() && typeof root.__whatrustTranslationChanged === "function") root.__whatrustTranslationChanged(chat, id, result.translation);
     } finally {
-      delete pending[key];
+      if (pending[key] === work) delete pending[key];
+      var latestWork = work.latest || { message: message, live: live };
+      if (currentWork() && work.text !== null && messageText(latestWork.message) !== work.text) {
+        processMessage(latestWork.message, expectedChat, latestWork.live).catch(function () {});
+      }
     }
   }
   root.__wrAutoTranslateLockChanged = function () {
-    if (root.__whatrustLocked) { cacheEpoch++; completed.clear(); }
+    if (root.__whatrustLocked) {
+      cacheEpoch++; completed.clear(); scanning = null; refreshRequested = false; clearPrompt();
+      if (mountedInfo) mountedInfo.control.remove();
+      mountedInfo = null;
+    }
+    else refresh();
   };
   async function scanChat(chat, state) {
     var api = root.WPP && root.WPP.chat;
     if (!api || typeof api.getMessages !== "function") return;
     var before = state.cursor || "";
     var seen = Object.create(null);
+    var epoch = cacheEpoch;
+    function current() { return !root.__whatrustLocked && syncScope() && epoch === cacheEpoch && states[chat] === state; }
     for (var page = 0; page < 20; page++) {
+      if (!current()) return;
       var args = before ? { count: 100, direction: "before", id: before } : { count: 100 };
       var messages = await api.getMessages(chat, args);
+      if (!current()) return;
       if (!Array.isArray(messages) || !messages.length) {
         if (state.cursor) await invoke("auto_translate_cursor", { chatId: chat, generation: state.generation, beforeId: null });
         state.cursor = null;
@@ -115,6 +172,7 @@
       }
       var oldest = null;
       for (var i = 0; i < messages.length; i++) {
+        if (!current()) return;
         var item = messages[i], id = messageId(item), at = messageTime(item);
         if (id && at && (!oldest || at < oldest.at)) oldest = { id: id, at: at };
         if (!id || seen[id]) continue;
@@ -128,14 +186,20 @@
       }
       before = oldest.id;
       await invoke("auto_translate_cursor", { chatId: chat, generation: state.generation, beforeId: before });
+      if (!current()) return;
       state.cursor = before;
     }
   }
   async function refresh() {
-    if (scanning || !root.WPP || !root.WPP.isReady || root.__whatrustLocked) return;
-    scanning = true;
+    if (!syncScope()) return;
+    if (scanning) { refreshRequested = true; return; }
+    if (!root.WPP || !root.WPP.isReady || root.__whatrustLocked) return;
+    var scan = scanning = {};
+    var revision = stateRevision, epoch = cacheEpoch;
     try {
-      states = await invoke("auto_translate_chats") || Object.create(null);
+      var next = await invoke("auto_translate_chats") || Object.create(null);
+      if (!syncScope() || revision !== stateRevision || epoch !== cacheEpoch || root.__whatrustLocked) return;
+      states = next;
       completed.forEach(function (item, key) {
         var chat = key.slice(0, key.indexOf("\n")), state = states[chat];
         if (!state || !state.enabled || state.generation !== item.generation) completed.delete(key);
@@ -145,26 +209,39 @@
         try { await scanChat(chats[i], states[chats[i]]); } catch (_) { /* Retry on the next scan. */ }
       }
     } catch (_) { /* Account or app may be locked while it loads. */ }
-    finally { scanning = false; }
+    finally {
+      if (scanning === scan) {
+        scanning = null;
+        if (refreshRequested) { refreshRequested = false; refresh(); }
+      }
+    }
   }
   function arm() {
-    if (!watching && root.WPP && root.WPP.isReady && typeof root.WPP.on === "function") {
+    syncScope();
+    var wpp = root.WPP;
+    if (wpp && wpp.isReady && typeof wpp.on === "function" && !watched.has(wpp)) {
       try {
-        root.WPP.on("chat.new_message", function (message) {
+        wpp.on("chat.new_message", function (message) {
+          if (root.WPP !== wpp) return;
           var id = messageId(message);
           var chat = messageChat(message, id);
           processMessage(message, chat, true).catch(function () {});
         });
-        root.WPP.on("chat.active_chat", function (chat) {
+        wpp.on("chat.active_chat", function (chat) {
+          if (root.WPP !== wpp) return;
           if (typeof root.__whatrustReplacementChatChanged === "function") root.__whatrustReplacementChatChanged(wid(chat && (chat.id || chat)));
         });
-        watching = true;
+        watched.add(wpp);
       } catch (_) {}
     }
+    watching = wpp && wpp.isReady && watched.has(wpp) ? wpp : null;
     refresh();
     root.setTimeout(arm, watching ? 30000 : 1000);
   }
   async function setEnabled(chat, enabled) {
+    if (root.__whatrustLocked || !syncScope()) throw new Error("account_unavailable");
+    var epoch = cacheEpoch;
+    function current() { return !root.__whatrustLocked && syncScope() && epoch === cacheEpoch; }
     var boundaryIds = [];
     if (enabled) {
       var api = root.WPP && root.WPP.chat;
@@ -173,6 +250,7 @@
       for (var page = 0; page < 5; page++) {
         var args = before ? { count: 100, direction: "before", id: before } : { count: 100 };
         var recent = await api.getMessages(chat, args);
+        if (!current()) throw new Error("account_unavailable");
         if (!Array.isArray(recent)) throw new Error("history_unavailable");
         var oldest = null;
         recent.forEach(function (item) {
@@ -185,18 +263,31 @@
         before = oldest.id;
       }
     }
+    if (!current()) throw new Error("account_unavailable");
     var activationMs = Date.now();
     var state = await invoke("auto_translate_set", { chatId: chat, enabled: enabled, offered: true, activationMs: activationMs, boundaryIds: boundaryIds });
+    if (!current()) throw new Error("account_unavailable");
+    stateRevision++;
     if (state.enabled) states[chat] = state;
     else delete states[chat];
     refresh();
     return state;
   }
+  function clearPrompt(request) {
+    if (request && promptRequest !== request) return;
+    if (promptHost) promptHost.remove();
+    promptHost = null; promptChat = ""; promptRequest = null;
+  }
   root.__whatrustOfferAutoTranslate = function (chat) {
-    if (!chat || promptChat || activeChat() !== chat) return;
+    if (root.__whatrustLocked || !syncScope() || !chat || promptChat || activeChat() !== chat) return;
     promptChat = chat;
+    var request = promptRequest = { epoch: cacheEpoch };
+    function current() {
+      return !root.__whatrustLocked && syncScope() && promptRequest === request &&
+        request.epoch === cacheEpoch && activeChat() === chat;
+    }
     invoke("auto_translate_state", { chatId: chat }).then(function (state) {
-      if (!state || state.offered || activeChat() !== chat) { promptChat = ""; return; }
+      if (!current() || !state || state.offered) { clearPrompt(request); return; }
       var host = doc.createElement("div");
       host.setAttribute("role", "dialog");
       host.setAttribute("aria-label", L("Traduzir automaticamente", "Always translate"));
@@ -211,8 +302,8 @@
         node.style.cssText = "padding:8px;margin-right:8px;cursor:pointer";
         node.addEventListener("click", function () {
           node.disabled = true;
-          if (activeChat() !== chat) { host.remove(); promptHost = null; promptChat = ""; return; }
-          setEnabled(chat, enabled).then(function () { host.remove(); promptHost = null; promptChat = ""; }).catch(function () { node.disabled = false; });
+          if (!current()) { clearPrompt(request); return; }
+          setEnabled(chat, enabled).then(function () { clearPrompt(request); }).catch(function () { if (current()) node.disabled = false; });
         });
         host.appendChild(node);
       }
@@ -220,7 +311,7 @@
       button(L("Agora não", "Not now"), false);
       doc.body.appendChild(host);
       promptHost = host;
-    }).catch(function () { promptChat = ""; });
+    }).catch(function () { clearPrompt(request); });
   };
   function infoInsertionPoint(panel, isGroup) {
     var headings = panel.querySelectorAll ? panel.querySelectorAll("h1,h2,[role=heading]") : [];
@@ -250,12 +341,10 @@
     return anchor.parentElement ? { parent: anchor.parentElement, before: anchor } : null;
   }
   function mountInfo() {
-    if (!doc.querySelectorAll || root.__whatrustLocked) return;
+    if (!doc.querySelectorAll || root.__whatrustLocked || !syncScope()) return;
     var chat = activeChat();
     if (promptHost && chat !== promptChat) {
-      promptHost.remove();
-      promptHost = null;
-      promptChat = "";
+      clearPrompt();
     }
     if (!chat) return;
     var headings = doc.querySelectorAll("h1,h2,[role=heading]");
@@ -275,8 +364,10 @@
         continue;
       }
       (function (parent, chatId, isGroup) {
+        var epoch = cacheEpoch;
+        function current() { return !root.__whatrustLocked && syncScope() && epoch === cacheEpoch && activeChat() === chatId; }
         invoke("auto_translate_state", { chatId: chatId }).then(function (state) {
-          if (!parent.isConnected || activeChat() !== chatId || parent.querySelector("[data-wr-auto-translate]")) return;
+          if (!current() || !parent.isConnected || parent.querySelector("[data-wr-auto-translate]")) return;
           var label = doc.createElement("div");
           label.setAttribute("data-wr-auto-translate", chatId);
           label.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:16px;margin:8px 0;padding:18px 24px;background:var(--panel-background,transparent);color:var(--primary,inherit);font:15px/1.4 system-ui";
@@ -301,6 +392,7 @@
           }
           paint(!!state.enabled);
           toggle.addEventListener("click", function () {
+            if (!current() || !label.isConnected) return;
             var previous = toggle.getAttribute("aria-checked") === "true";
             paint(!previous);
             toggle.disabled = true;
@@ -323,6 +415,6 @@
       timer = root.setTimeout(function () { timer = 0; mountInfo(); }, 300);
     }).observe(doc.documentElement, { childList: true, subtree: true });
   }
-  if (root.__WHATRUST_TEST) root.__whatrustAutoTranslateTest = { refresh: refresh, mountInfo: mountInfo, processMessage: processMessage };
+  if (root.__WHATRUST_TEST) root.__whatrustAutoTranslateTest = { refresh: refresh, mountInfo: mountInfo, processMessage: processMessage, setEnabled: setEnabled, arm: arm };
   root.setTimeout(arm, 1000);
 })();

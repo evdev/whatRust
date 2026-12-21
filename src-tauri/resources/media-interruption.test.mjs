@@ -74,6 +74,41 @@ test("voice continuation keeps external media paused until the last message ends
   assert.deepEqual(h.calls.map(call => call.event), ["begin", "begin", "end"]);
 });
 
+test("a failed voice message releases the interruption unless another note takes over", () => {
+  const h = harness(), first = new h.Audio(), next = new h.Audio();
+  h.setVoice(true);
+  first.play(); first.emit("playing");
+  first.paused = true; first.emit("error");
+  next.play(); next.emit("playing");
+  h.flush();
+  assert.deepEqual(h.calls.map(call => call.event), ["begin", "begin"]);
+  next.emit("error"); h.flush();
+  assert.deepEqual(h.calls.map(call => call.event), ["begin", "begin", "end"]);
+});
+
+test("unloading a stopped voice releases external playback without interrupting a continuing note", () => {
+  for (const event of ["emptied", "abort"]) {
+    const h = harness(), note = new h.Audio();
+    h.setVoice(true);
+    note.play(); note.emit("playing");
+    note.emit(event); h.flush();
+    assert.deepEqual(h.calls.map(call => call.event), ["begin"]);
+    note.paused = true; note.src = ""; note.emit(event); h.flush();
+    assert.deepEqual(h.calls.map(call => call.event), ["begin", "end"]);
+  }
+});
+
+test("a new voice cancels the release of an unloaded previous voice", () => {
+  const h = harness(), first = new h.Audio(), next = new h.Audio();
+  h.setVoice(true);
+  first.play(); first.emit("playing");
+  first.paused = true; first.src = ""; first.emit("emptied");
+  next.play(); next.emit("playing"); h.flush();
+  assert.deepEqual(h.calls.map(call => call.event), ["begin", "begin"]);
+  next.emit("ended"); h.flush();
+  assert.deepEqual(h.calls.map(call => call.event), ["begin", "begin", "end"]);
+});
+
 test("video remains active while the viewer or popout is open", () => {
   const h = harness();
   const video = new h.Video();
@@ -83,6 +118,41 @@ test("video remains active while the viewer or popout is open", () => {
   assert.deepEqual(h.calls.map(call => call.event), ["begin"]);
   h.window.__wrMediaInterruption.popoutClosed(); h.flush();
   assert.deepEqual(h.calls.map(call => call.event), ["begin", "end"]);
+});
+
+test("opening a popout while video close is pending still permits a later release", () => {
+  const h = harness(), video = new h.Video();
+  h.setViewer(true); h.emit("playing", video);
+  h.setViewer(false);
+  h.window.__wrMediaInterruption.popoutOpened();
+  h.window.__wrMediaInterruption.popoutClosed();
+  h.flush();
+  assert.deepEqual(h.calls.map(call => call.event), ["begin", "end"]);
+});
+
+test("late voice detection from a hidden page cannot start an interruption after restoration", () => {
+  const h = harness(), note = new h.Audio();
+  note.play(); note.emit("playing");
+  h.emit("pagehide");
+  h.setVoice(true);
+  h.emit("pageshow");
+  h.flush();
+  assert.deepEqual(h.calls, []);
+  note.play(); note.emit("playing");
+  assert.deepEqual(h.calls.map(call => call.event), ["begin"]);
+  note.emit("ended"); h.flush();
+  assert.deepEqual(h.calls.map(call => call.event), ["begin", "end"]);
+});
+
+test("a hidden page abandons active playback and can start afresh when restored", () => {
+  const h = harness(), note = new h.Audio();
+  h.setVoice(true);
+  note.play(); note.emit("playing");
+  h.emit("pagehide");
+  h.emit("pageshow");
+  note.play(); note.emit("playing");
+  note.emit("ended"); h.flush();
+  assert.deepEqual(h.calls.map(call => call.event), ["begin", "abandon", "begin", "end"]);
 });
 
 test("a late ended event from the old note cannot finish a newer note", () => {

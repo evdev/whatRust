@@ -145,7 +145,7 @@ pub async fn mention_video_load(
         .fetch_add(1, Ordering::Relaxed)
         .to_string();
     let (tx, rx) = oneshot::channel();
-    let (account, message) = {
+    let (account, message, identity) = {
         let state = popups(&app);
         let inner = lock::guard(&state.inner);
         let card = inner.cards.get(&label).ok_or(ERROR)?;
@@ -171,16 +171,17 @@ pub async fn mention_video_load(
                 done: Some(tx),
             },
         );
-        (account, message)
+        (account, message, card.identity_address.clone())
     };
     let args = (
         serde_json::to_string(&message).unwrap(),
         serde_json::to_string(&label).unwrap(),
         serde_json::to_string(&request).unwrap(),
+        serde_json::to_string(&identity).unwrap(),
     );
     let script = format!(
-        "window.__whatrustMentionVideo&&window.__whatrustMentionVideo({},{},{})",
-        args.0, args.1, args.2
+        "window.__whatrustMentionVideo&&window.__whatrustMentionVideo({},{},{},{})",
+        args.0, args.1, args.2, args.3
     );
     let sent = app
         .get_webview(&account)

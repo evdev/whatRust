@@ -268,11 +268,53 @@
     }
   }
 
+  var paintedStyles = new WeakMap();
+  var iconOwners = new WeakMap();
+  var clockStyles = { display: "inline-flex", alignItems: "center", columnGap: "3px", whiteSpace: "nowrap", width: "max-content", maxWidth: "none", overflow: "visible" };
+
+  function restoreLayer(state) {
+    if (state && state.layer && state.layer.style && state.layer.style.zIndex === "2") state.layer.style.zIndex = state.zIndex;
+    if (state) state.layer = null;
+  }
+
+  function restorePaint(row) {
+    var state = paintedStyles.get(row);
+    if (!state) return;
+    restoreLayer(state);
+    if (state.clock && state.clock.style) Object.keys(clockStyles).forEach(function (key) {
+      if (state.clock.style[key] === clockStyles[key]) state.clock.style[key] = state.original[key];
+    });
+    paintedStyles.delete(row);
+  }
+
+  function styleClock(row, clock) {
+    var state = paintedStyles.get(row);
+    if (state && state.clock !== clock) { restorePaint(row); state = null; }
+    if (!state && clock.style) {
+      state = { clock: clock, original: {} };
+      Object.keys(clockStyles).forEach(function (key) { state.original[key] = clock.style[key] || ""; });
+      paintedStyles.set(row, state);
+    }
+    if (state) Object.keys(clockStyles).forEach(function (key) { clock.style[key] = clockStyles[key]; });
+  }
+
+  function styleLayer(row, layer) {
+    var state = paintedStyles.get(row);
+    if (!state || state.layer === layer) return;
+    restoreLayer(state);
+    if (layer && layer.style && !layer.style.zIndex) {
+      state.layer = layer;
+      state.zIndex = layer.style.zIndex || "";
+      layer.style.zIndex = "2";
+    }
+  }
+
   function clearMarks(node) {
     if (!node || !node.querySelector) return;
     var existing = node.querySelector("[data-wr-device]");
     if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
     removeSpacers(node);
+    restorePaint(node);
   }
 
   // Reserve only the horizontal clearance missing beside the corner metadata.
@@ -513,6 +555,7 @@
 
   function paint(node) {
     if (!node || !node.getAttribute) return;
+    restoreVoiceLayout(node);
     var kind = enabled ? deviceOf(messageToken(attr(node, "data-id"))) : "";
     if (!kind) {
       clearMarks(node);
@@ -529,27 +572,21 @@
     var placed = existing && existing.parentNode === clock && clock.children && clock.children[0] === existing && existing.getAttribute("data-wr-device") === kind;
     if (!placed) {
       if (existing && existing.parentNode) existing.parentNode.removeChild(existing);
+      styleClock(node, clock);
       var icon = iconElement(kind, clock);
+      iconOwners.set(icon, node);
       var before = clock.firstChild || null;
       if (clock.insertBefore) clock.insertBefore(icon, before);
       else if (clock.appendChild) clock.appendChild(icon);
-      if (clock.style) {
-        clock.style.display = "inline-flex";
-        clock.style.alignItems = "center";
-        clock.style.columnGap = "3px";
-        clock.style.whiteSpace = "nowrap";
-        clock.style.width = "max-content";
-        clock.style.maxWidth = "none";
-        clock.style.overflow = "visible";
-      }
     }
     if (layoutVoice(node, clock)) {
+      styleLayer(node, null);
       removeSpacers(node);
       return;
     }
     var layer = outOfFlow(clock, node);
+    styleLayer(node, layer);
     if (layer) {
-      if (layer.style && !layer.style.zIndex) layer.style.zIndex = "2";
       reserve(node, layer, clock);
     } else {
       removeSpacers(node);
@@ -583,7 +620,11 @@
     }
     var icons = main.querySelectorAll("[data-wr-device]");
     for (var j = 0; j < icons.length; j++) {
-      if (seen.indexOf(icons[j]) === -1 && icons[j].parentNode) icons[j].parentNode.removeChild(icons[j]);
+      if (seen.indexOf(icons[j]) === -1) {
+        var owner = iconOwners.get(icons[j]);
+        if (owner) { restoreVoiceLayout(owner); clearMarks(owner); }
+        else if (icons[j].parentNode) icons[j].parentNode.removeChild(icons[j]);
+      }
     }
   }
 
@@ -663,7 +704,7 @@
         var target = record.target;
         return target === main || main.contains(target) || (target.contains && target.contains(main));
       })) schedule();
-    }).observe(root.document.documentElement, { childList: true, subtree: true });
+    }).observe(root.document.documentElement, { childList: true, characterData: true, attributes: true, attributeFilter: ["data-id", "data-pre-plain-text"], subtree: true });
     root.document.addEventListener("scroll", function (event) {
       var main = root.document.getElementById("main"), target = event.target;
       if (main && target && (target === main || (main.contains(target) && target.querySelector && target.querySelector('[data-id],[data-testid="msg-container"]')))) schedule();

@@ -62,6 +62,7 @@ const document = {
 const window = {
   __WR_LANG: "en",
   innerWidth: 1000,
+  innerHeight: 600,
   getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1", getPropertyValue: () => "" }),
   addEventListener() {}
 };
@@ -166,9 +167,43 @@ runTimers();
 incoming.msg.setAttribute("data-id", "false_1@c.us_REUSED");
 shortcut.handlers.click(click);
 assert.equal(events.length, 1, "a recycled row cannot quote a different message");
+move(null, incoming.text);
+runTimers();
+incoming.msg.setAttribute("data-id", "false_1@c.us_REUSED_AGAIN");
+listeners.mouseover({ target: incoming.text, relatedTarget: incoming.text });
+runTimers();
+shortcut.handlers.click(click);
+assert.equal(events.length, 2, "a new hover on a recycled row binds the new message");
+assert.equal(events[1].target, incoming.msg);
+
+const delayed = messageRow("false_1@c.us_DELAYED", 30, 120, 100);
+list.appendChild(delayed.wrapper);
+move(null, delayed.text);
+for (let i = 0; i < 15; i++) runTimers();
+assert.equal(shortcut.style.display, "none", "an absent reaction control hides the shortcut");
+delayed.wrapper.appendChild(delayed.reaction);
+listeners.mouseover({ target: delayed.text, relatedTarget: delayed.msg });
+runTimers();
+assert.equal(shortcut.style.display, "flex", "another hover retries after a late reaction control appears");
+delayed.reaction.isConnected = false;
+delayed.wrapper.children.splice(delayed.wrapper.children.indexOf(delayed.reaction), 1);
+const replacement = element({ tag: "button", "aria-label": "React" }, {
+  left: 118, right: 150, top: 120, bottom: 152, width: 32, height: 32
+});
+delayed.wrapper.appendChild(replacement);
+listeners.mouseover({ target: delayed.text, relatedTarget: delayed.msg });
+runTimers();
+assert.equal(shortcut.style.left, "154px", "a replaced reaction control moves the shortcut to its new position");
+const edge = messageRow("true_1@c.us_EDGE", 40, 180, 4);
+edge.wrapper.appendChild(edge.reaction);
+list.appendChild(edge.wrapper);
+move(delayed.text, edge.text);
+runTimers();
+assert.equal(shortcut.style.left, "4px", "the shortcut stays on screen when React is near the left edge");
+assert.equal(shortcut.style.top, "144px", "the shortcut moves above the control when there is no space beside it");
 move(null, outgoing.text);
 runTimers();
 window.__whatrustLocked = true;
 shortcut.handlers.click(click);
-assert.equal(events.length, 1, "a locked window cannot open reply mode");
+assert.equal(events.length, 2, "a locked window cannot open reply mode");
 console.log("quick reply tests passed");

@@ -25,6 +25,9 @@ pub struct Bookmark {
 #[derive(Default, Serialize, Deserialize)]
 struct File {
     items: Vec<Bookmark>,
+    /// LID stores already imported into this phone account.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    imported_lids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -44,16 +47,24 @@ fn profile(window: &Webview, app: &AppHandle) -> Result<String, String> {
     let id = accounts::id_from_label(window.label())
         .filter(|id| crate::todo::valid_account_id(id))
         .ok_or("forbidden")?;
-    if !accounts::load(app).accounts.iter().any(|a| a.id == id) {
-        return Err("forbidden".into());
-    }
+    require_profile(id, accounts::load_checked(app))?;
     Ok(id.to_owned())
 }
 
-async fn identity(window: &Webview) -> Result<String, String> {
+fn require_profile(
+    id: &str,
+    accounts: Result<accounts::AccountsFile, String>,
+) -> Result<(), String> {
+    if !accounts?.accounts.iter().any(|a| a.id == id) {
+        return Err("forbidden".into());
+    }
+    Ok(())
+}
+
+async fn identity(window: &Webview) -> Result<(String, Option<String>), String> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     window
-        .eval_with_callback("window.__wrMediaAccountIdentity?.() || ''", move |value| {
+        .eval_with_callback("(() => { const a=window.__wrMediaAccountIdentity?.() || ''; const lid=window.__wrLegacyAccountIdentity?.() || ''; return a && a === window.__wrMediaAccountIdentity?.() ? a+'|'+lid : ''; })()", move |value| {
             let _ = tx.try_send(value);
         })
         .map_err(|_| "identity_unavailable")?;
@@ -61,11 +72,21 @@ async fn identity(window: &Webview) -> Result<String, String> {
         .await
         .map_err(|_| "identity_unavailable")?
         .ok_or("identity_unavailable")?;
-    let id: String = serde_json::from_str(&raw).map_err(|_| "identity_unavailable")?;
-    if id.is_empty() || id.len() > 100 {
+    let text: String = serde_json::from_str(&raw).map_err(|_| "identity_unavailable")?;
+    let (phone, lid) = text.split_once('|').ok_or("identity_unavailable")?;
+    if phone.len() > 100
+        || !phone.ends_with("@c.us")
+        || crate::todo::identity_digest(phone).is_err()
+    {
         return Err("identity_unavailable".into());
     }
-    Ok(id)
+    let lid = if lid.is_empty() {
+        None
+    } else {
+        crate::todo::legacy_lid_digest(phone, Some(lid))?;
+        Some(lid.to_string())
+    };
+    Ok((phone.to_string(), lid))
 }
 
 fn store_path(root: &std::path::Path, account: &str, identity: &str) -> PathBuf {
@@ -80,6 +101,47 @@ fn path(app: &AppHandle, account: &str, identity: &str) -> Result<PathBuf, Strin
     let path = store_path(&root, account, identity);
     std::fs::create_dir_all(path.parent().ok_or("bad_path")?).map_err(|e| e.to_string())?;
     Ok(path)
+}
+
+fn load_file(path: &std::path::Path) -> Result<File, String> {
+    match jsonfile::read(path) {
+        jsonfile::Loaded::Ok(file) | jsonfile::Loaded::Recovered(file) => Ok(file),
+        jsonfile::Loaded::Missing => Ok(File::default()),
+        jsonfile::Loaded::Corrupt => Err("bookmark_storage_corrupt".into()),
+    }
+}
+
+fn import_legacy_lid(
+    root: &std::path::Path,
+    account: &str,
+    phone: &str,
+    lid: Option<&str>,
+    file: &mut File,
+) -> Result<bool, String> {
+    let Some(lid) = lid else { return Ok(false) };
+    crate::todo::legacy_lid_digest(phone, Some(lid))?;
+    let marker = format!("{:x}", Sha256::digest(lid.as_bytes()));
+    if file.imported_lids.contains(&marker) {
+        return Ok(false);
+    }
+    let path = store_path(root, account, lid);
+    let old = match jsonfile::read::<File>(&path) {
+        jsonfile::Loaded::Ok(file) | jsonfile::Loaded::Recovered(file) => file,
+        jsonfile::Loaded::Missing => return Ok(false),
+        jsonfile::Loaded::Corrupt => return Err("bookmark_storage_corrupt".into()),
+    };
+    for item in old.items {
+        if !file
+            .items
+            .iter()
+            .any(|have| have.chat_id == item.chat_id && have.msg_token == item.msg_token)
+        {
+            file.items.push(item);
+        }
+    }
+    // Keep the old file as a recovery copy, but never re-import deleted items.
+    file.imported_lids.push(marker);
+    Ok(true)
 }
 
 fn canonical_chat(chat: &str) -> Option<String> {
@@ -179,6 +241,7 @@ pub async fn bookmarks(
     app: AppHandle,
     request: BookmarkRequest,
 ) -> Result<Vec<Bookmark>, String> {
+    let generation = lock::unlocked_generation(&app)?;
     let BookmarkRequest {
         action,
         chat_id,
@@ -189,24 +252,25 @@ pub async fn bookmarks(
         sent_at,
     } = request;
     let account = profile(&window, &app)?;
-    let who = identity(&window).await?;
+    let (who, lid) = identity(&window).await?;
     if who != expected_identity
         || profile(&window, &app)? != account
-        || identity(&window).await? != who
+        || identity(&window).await? != (who.clone(), lid.clone())
     {
         return Err("bad_request".into());
     }
     let chat_id = canonical_chat(&chat_id).ok_or("bad_request")?;
     let _guard = crate::lock::guard(&GATE);
+    lock::require_generation(&app, generation)?;
     if profile(&window, &app)? != account {
         return Err("forbidden".into());
     }
     let path = path(&app, &account, &who)?;
-    let mut file: File = match jsonfile::read(&path) {
-        jsonfile::Loaded::Ok(f) | jsonfile::Loaded::Recovered(f) => f,
-        jsonfile::Loaded::Missing => File::default(),
-        jsonfile::Loaded::Corrupt => return Err("bookmark_storage_corrupt".into()),
-    };
+    let mut file = load_file(&path)?;
+    let root = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    if import_legacy_lid(&root, &account, &who, lid.as_deref(), &mut file)? {
+        jsonfile::save(&path, &file).map_err(|e| e.to_string())?;
+    }
     if action != "list" {
         apply_change(
             &mut file, &action, &chat_id, msg_token, msg_id, name, sent_at,
@@ -226,23 +290,46 @@ pub async fn bookmarks(
     Ok(items)
 }
 
-fn delete_account_data(root: &std::path::Path, account: &str) {
+fn delete_account_data(root: &std::path::Path, account: &str) -> Result<(), String> {
     if !crate::todo::valid_account_id(account) {
-        return;
+        return Err("bad_account".into());
     }
-    let _ = std::fs::remove_dir_all(root.join("bookmarks").join(account));
+    let path = root.join("bookmarks").join(account);
+    match std::fs::remove_dir_all(&path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "Could not remove bookmarks {}: {error}",
+            path.display()
+        )),
+    }
 }
 
-pub fn delete_account(app: &AppHandle, account: &str) {
+pub fn delete_account(app: &AppHandle, account: &str) -> Result<(), String> {
     let _guard = crate::lock::guard(&GATE);
-    if let Ok(dir) = app.path().app_data_dir() {
-        delete_account_data(&dir, account);
-    }
+    let dir = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    delete_account_data(&dir, account)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_check_rejects_unreadable_and_removed_profiles() {
+        assert_eq!(
+            require_profile("default", Err("accounts_corrupt".into())),
+            Err("accounts_corrupt".into())
+        );
+        assert!(require_profile("default", Ok(accounts::AccountsFile::default())).is_ok());
+        assert_eq!(
+            require_profile("acct-unknown", Ok(accounts::AccountsFile::default())),
+            Err("forbidden".into())
+        );
+    }
 
     #[test]
     fn ipc_request_requires_the_captured_account_identity() {
@@ -468,6 +555,68 @@ mod tests {
     }
 
     #[test]
+    fn legacy_lid_bookmarks_import_once_without_overwriting_phone_bookmarks() {
+        let dir =
+            std::env::temp_dir().join(format!("whatrust-bookmarks-lid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let old_path = store_path(&dir, "default", "999@lid");
+        std::fs::create_dir_all(old_path.parent().unwrap()).unwrap();
+        let mut old = File::default();
+        edit(&mut old, "add", "456@c.us", "SHARED", "SHARED", "old name").unwrap();
+        edit(
+            &mut old,
+            "add",
+            "456@c.us",
+            "OLDONLY",
+            "OLDONLY",
+            "old bookmark",
+        )
+        .unwrap();
+        jsonfile::save(&old_path, &old).unwrap();
+        let mut current = File::default();
+        edit(
+            &mut current,
+            "add",
+            "456@c.us",
+            "SHARED",
+            "SHARED",
+            "current name",
+        )
+        .unwrap();
+        assert!(
+            import_legacy_lid(&dir, "default", "111@c.us", Some("999@lid"), &mut current).unwrap()
+        );
+        assert_eq!(current.items.len(), 2);
+        assert_eq!(
+            current
+                .items
+                .iter()
+                .find(|item| item.msg_token == "SHARED")
+                .unwrap()
+                .name,
+            "current name"
+        );
+        let phone_path = store_path(&dir, "default", "111@c.us");
+        jsonfile::save(&phone_path, &current).unwrap();
+        let mut reloaded = load_file(&phone_path).unwrap();
+        edit(&mut reloaded, "remove", "456@c.us", "OLDONLY", "", "").unwrap();
+        assert!(
+            !import_legacy_lid(&dir, "default", "111@c.us", Some("999@lid"), &mut reloaded)
+                .unwrap()
+        );
+        assert_eq!(reloaded.items.len(), 1);
+        assert!(
+            old_path.exists(),
+            "the original remains available for recovery"
+        );
+        assert!(
+            import_legacy_lid(&dir, "default", "111@c.us", Some("222@c.us"), &mut reloaded)
+                .is_err()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_relinked_account_uses_a_separate_local_store() {
         let dir = std::env::temp_dir().join(format!(
             "whatrust-bookmarks-identity-{}",
@@ -516,11 +665,22 @@ mod tests {
         jsonfile::save(&removed, &File::default()).unwrap();
         jsonfile::save(&kept, &File::default()).unwrap();
         assert!(jsonfile::backup_path(&removed).exists());
-        delete_account_data(&dir, "../acct-2");
+        assert!(delete_account_data(&dir, "../acct-2").is_err());
         assert!(kept.exists());
-        delete_account_data(&dir, "acct-1");
+        delete_account_data(&dir, "acct-1").unwrap();
         assert!(!removed.parent().unwrap().exists());
         assert!(kept.exists());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_bookmark_cleanup_reports_the_path_and_keeps_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bookmarks/default");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"saved data").unwrap();
+        let error = delete_account_data(dir.path(), "default").unwrap_err();
+        assert!(error.contains(&path.display().to_string()));
+        assert_eq!(std::fs::read(path).unwrap(), b"saved data");
     }
 }

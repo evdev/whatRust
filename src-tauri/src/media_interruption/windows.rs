@@ -102,6 +102,7 @@ pub(super) struct CommandResult {
 
 pub(super) struct Helper {
     manager: Option<SessionManager>,
+    manager_failure: Option<Instant>,
     sessions: HashMap<i32, (String, Session)>,
     next_id: i32,
     muted_sessions: mute::MuteControl,
@@ -137,15 +138,9 @@ impl Helper {
     pub fn start() -> Result<Self, String> {
         unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok() }.map_err(|e| e.to_string())?;
         let apartment = ComApartment;
-        let manager =
-            SessionManager::RequestAsync().ok().and_then(|operation| {
-                match await_result(&operation, Duration::from_secs(3)) {
-                    AsyncResult::Completed(manager) => Some(manager),
-                    _ => None,
-                }
-            });
         Ok(Self {
-            manager,
+            manager: None,
+            manager_failure: None,
             sessions: HashMap::new(),
             next_id: 0,
             muted_sessions: mute::MuteControl::default(),
@@ -154,10 +149,26 @@ impl Helper {
     }
 
     pub fn list(&mut self) -> Result<Vec<Source>, String> {
-        let items = self
-            .manager
-            .as_ref()
-            .and_then(|manager| manager.GetSessions().ok());
+        if self.manager.is_none()
+            && super::media_manager_retry_due(self.manager_failure, Instant::now())
+        {
+            self.manager = SessionManager::RequestAsync().ok().and_then(|operation| {
+                match await_result(&operation, Duration::from_secs(3)) {
+                    AsyncResult::Completed(manager) => Some(manager),
+                    _ => None,
+                }
+            });
+            self.manager_failure = self.manager.is_none().then(Instant::now);
+        }
+        let items = match self.manager.as_ref().map(|manager| manager.GetSessions()) {
+            Some(Ok(items)) => Some(items),
+            Some(Err(_)) => {
+                self.manager = None;
+                self.manager_failure = Some(Instant::now());
+                None
+            }
+            None => None,
+        };
         let mut live = HashMap::new();
         let mut sources = Vec::new();
         if let Some(items) = items {
@@ -204,8 +215,8 @@ impl Helper {
                 });
                 live.insert(id, (client, session));
             }
+            self.sessions = live;
         }
-        self.sessions = live;
         sources.extend(self.muted_sessions.list());
         Ok(sources)
     }

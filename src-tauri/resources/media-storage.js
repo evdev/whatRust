@@ -667,13 +667,24 @@
           for (const entry of confirmed) entries.set(entry.hash, entry);
           progress.textContent = L("Removendo cópias locais…", "Removing local copies…");
           const recheck = core.watchNewReferences(initial.read, cursor, selected, task.signal);
+          const lateSkipped = new Set();
           const result = await core.remove(initial.store, eligible, valid, (counts, entry) => {
             outcomes.set(entry.hash, entry.status);
-            if (entry.status !== "failed") { entries.delete(entry.hash); chosen.delete(entry.hash); }
+            if (entry.status === "skipped") lateSkipped.add(entry.hash);
+            else if (entry.status !== "failed") entries.delete(entry.hash);
+            if (entry.status !== "failed") chosen.delete(entry.hash);
             const checked = counts.removed + counts.missing + counts.skipped + counts.failed;
             progress.textContent = L(`Processadas: ${checked} de ${eligible.length}`, `Processed ${checked} of ${eligible.length}`);
           }, recheck);
           if (!valid()) return;
+          if (lateSkipped.size) {
+            try {
+              await core.refreshEntries(initial.read, initial.store, task.signal, entries, lateSkipped, {
+                sizes, deferSizes: true, yieldControl, chatName: root.__wrMediaChatName,
+              });
+            } catch (_) { /* Omit stale entries until the gallery is reopened. */ }
+            if (!valid()) return;
+          }
           const unavailable = selected.size - confirmed.length + result.missing;
           const skipped = noLongerMatches + eligible.length - result.removed - result.missing - result.failed;
           for (const e of confirmed) if (!eligibleKeys.has(e.hash)) chosen.delete(e.hash);

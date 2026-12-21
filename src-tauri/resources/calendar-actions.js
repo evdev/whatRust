@@ -80,11 +80,15 @@
   async function sentDate(body) {
     var row = body.closest("[data-id]");
     var id = row && row.getAttribute("data-id");
-    var chat = window.WPP && window.WPP.chat;
-    if (!/^(?:true|false)_/.test(id || "") || !chat || typeof chat.getMessageById !== "function") return null;
+    var wpp = window.WPP, model = wpp && wpp.conn, chat = wpp && wpp.chat;
+    var identity = null;
+    try { if (typeof window.__wrMediaAccountIdentity === "function") identity = window.__wrMediaAccountIdentity() || ""; }
+    catch (_) { return null; }
+    if ((identity !== null && !identity) || !/^(?:true|false)_/.test(id || "") || !chat || typeof chat.getMessageById !== "function") return null;
     try {
       var message = await chat.getMessageById(id);
-      if (row.getAttribute("data-id") !== id) return null;
+      if (row.getAttribute("data-id") !== id || window.WPP !== wpp || (wpp && wpp.conn) !== model ||
+          (identity !== null && window.__wrMediaAccountIdentity() !== identity)) return null;
       var timestamp = Number(message && (message.t || (message.attributes && message.attributes.t)));
       if (timestamp > 0 && timestamp < 1e12) timestamp *= 1000;
       if (!Number.isFinite(timestamp) || timestamp <= 0 || timestamp > Date.now() + 86400000) return null;
@@ -93,7 +97,7 @@
   }
 
   function label(pt, en) { return window.__WR_LANG === "en" ? en : pt; }
-  var preview = null;
+  var preview = null, previewSequence = 0;
   function dismiss() {
     if (!preview) return;
     var dialog = preview;
@@ -188,9 +192,16 @@
     shadow.append(style, form);
     document.body.append(dialog);
     preview = dialog;
+    var previewToken = (window.crypto && typeof window.crypto.randomUUID === "function")
+      ? window.crypto.randomUUID() : String(Date.now()) + "-" + (++previewSequence) + "-" + Math.random();
+    window.__wrCalendarPreviewCurrent = function (token) {
+      return token === previewToken && preview === dialog && available();
+    };
 
     async function handoff(exportOnly) {
-      if (open.disabled || !available() || preview !== dialog || !form.reportValidity()) return;
+      if (open.disabled || preview !== dialog) return;
+      if (!available()) { dismiss(); return; }
+      if (!form.reportValidity()) return;
       var messages = {
         invalid_time: label("Verifique a data e a hora.", "Check the date and time."),
         missing_time: label("Este horário não existe no fuso exibido. Escolha outro horário.", "This time does not exist in the displayed time zone. Choose a different time."),
@@ -205,7 +216,7 @@
       try {
         var done = await window.__TAURI__.core.invoke("calendar_event", {
           draft: { title: title.value.trim(), start: start.value, end: end.value, zone: zone },
-          save: exportOnly
+          save: exportOnly, previewToken: previewToken
         });
         if (done && preview === dialog) dismiss();
       } catch (error) {

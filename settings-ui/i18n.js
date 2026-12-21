@@ -11,6 +11,7 @@
 // page switches it live with I18n.setLang().
 (function (root) {
   var PT = {
+    "The stand-in writes as you and only says it is an assistant if asked directly. A program uses the login you already made in it. whatRust does not read that login. Hermes and Grok Bot may keep a copy of this chat and use tools. Per-chat tool choices are instructions to the agent, not enforced restrictions; configure its permissions in the agent itself. whatRust sends the replies it selects, but cannot prevent an agent from using its own tools to act separately. Replies happen only while whatRust is running. In Flatpak, the command-line programs are not available. Continuous use can hit your plan limit.": "O assistente responde em seu nome e só diz que é um assistente se perguntarem diretamente. Um programa usa a sessão já iniciada nele; o whatRust não lê essa sessão. Hermes e Grok Bot podem guardar uma cópia desta conversa e usar ferramentas. As escolhas de ferramentas por conversa são instruções ao agente, não restrições impostas; configure as permissões no próprio agente. O whatRust envia as respostas escolhidas, mas não pode impedir que o agente use suas próprias ferramentas para agir separadamente. As respostas só ocorrem enquanto o whatRust estiver em execução. No Flatpak, os programas de linha de comando não estão disponíveis. O uso contínuo pode atingir o limite do seu plano.",
     "Replace original text with translations": "Substituir o texto original pela tradução",
     "Reopen a chat to apply this setting. Hover over a translation to see the original.": "Reabra a conversa para aplicar. Passe o cursor sobre a tradução para ver o original.",
     "Transcribes voice notes locally with Cohere Transcribe 2.": "Transcreve mensagens de voz localmente com Cohere Transcribe 2.",
@@ -844,13 +845,14 @@
     "Restore backup…": "Restaurar backup…",
     "Backup saved ✓": "Backup salvo ✓",
     "Backup restored ✓": "Backup restaurado ✓",
+    "Backup restored. Restart the app to reopen your account.": "Backup restaurado. Reinicie o aplicativo para reabrir sua conta.",
     "Backup restored. {0} new account(s) open after a restart and ask for the QR code.": "Backup restaurado. {0} conta(s) nova(s) abrem após reiniciar e pedem o QR code.",
     "Restart now?": "Reiniciar agora?",
     "Restart": "Reiniciar",
     "whatRust controls in WhatsApp's header": "Controles do whatRust no cabeçalho do WhatsApp",
     "Shows the account switcher and gear inside WhatsApp's header (Windows and single-window mode). Turn off to leave the page untouched. Applies after restarting whatRust.": "Mostra o seletor de contas e a engrenagem dentro do cabeçalho do WhatsApp (Windows e janela única). Desative para não alterar a página. Vale ao reiniciar o whatRust.",
     "Earlier messages": "Mensagens anteriores",
-    "Saves upstream and fork preferences and the account list. Sound files, credentials, logins, chats, schedules and transcripts stay on this computer.": "Salva as preferências e a lista de contas. Arquivos de som, credenciais, logins, conversas, agendamentos e transcrições permanecem neste computador.",
+    "Saves upstream and fork preferences and the account list. Chat summary approval, sound files, credentials, logins, chats, schedules and transcripts stay on this computer.": "Salva as preferências e a lista de contas. A autorização para resumos, arquivos de som, credenciais, logins, conversas, agendamentos e transcrições permanecem neste computador.",
   };
 
   var lang = root.__WR_LANG === "pt-BR" ? "pt-BR" : "en";

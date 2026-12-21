@@ -95,6 +95,31 @@ function fixture() {
   assert.equal(f.closes(), 1); assert.equal(f.changes.length, count, "pagehide suppresses stale completion"); assert.equal(f.errors.length, 0);
 }
 {
+  const f = fixture(); let decode;
+  f.root.AudioContext.prototype.decodeAudioData = () => new Promise(resolve => { decode = resolve; });
+  f.button.click(); await tick(); f.button.click(); await tick();
+  const timeout = [...f.timers.values()][0];
+  assert.equal(timeout.ms, 30000, "audio preparation has a deadline");
+  timeout.fn();
+  assert.equal(f.api.busy(), false); assert.equal(f.closes(), 1);
+  assert.match(f.errors[0], /Could not prepare/);
+  const count = f.changes.length;
+  decode({}); await tick();
+  assert.equal(f.changes.length, count, "a late decode cannot restore a timed-out recording");
+  assert.equal(f.errors.length, 1); f.api.dispose();
+}
+{
+  const f = fixture(); f.button.click(); await tick();
+  f.records[0].stop = function () { this.state = "inactive"; };
+  f.button.click();
+  assert.equal(f.tracks[0].stops, 1);
+  const timeout = [...f.timers.values()][0];
+  assert.equal(timeout.ms, 30000, "waiting for the recorder's stop event has a deadline");
+  timeout.fn();
+  assert.equal(f.api.busy(), false); assert.match(f.errors[0], /Could not prepare/);
+  f.api.dispose();
+}
+{
   const f = fixture(); f.button.click(); await tick();
   f.records[0].ondataavailable({ data: new Blob([new Uint8Array(8 * 1024 * 1024 + 1)]) });
   assert(!f.api.busy()); assert.match(f.errors[0], /too large/); assert.equal(f.tracks[0].stops, 1); f.api.dispose();

@@ -32,6 +32,7 @@
   function openWindow(controller) {
     const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), (byte) =>
       byte.toString(16).padStart(2, "0")).join("");
+    let entry, interruptionOpened = false;
     try {
       const popup = window.open(popupUrlPrefix + id, "_blank", "popup,width=720,height=480");
       if (!popup) return;
@@ -56,8 +57,9 @@
       doc.head.append(style, privacyStyle);
       doc.body.replaceChildren(host);
 
-      const entry = { id, window: popup, host, controller, mounted: false, accepted: false };
+      entry = { id, window: popup, host, controller, mounted: false, accepted: false };
       window.__wrMediaInterruption?.popoutOpened();
+      interruptionOpened = true;
       host.addEventListener("playing", ({ target }) => {
         if (target.localName === "video") window.__wrMediaInterruption?.popoutPlaying();
       }, true);
@@ -114,7 +116,11 @@
           handoff.resumeAt = 0;
         }
       }, true);
-      const abandon = () => { if (clear(entry)) closeWindow(id); };
+      const abandon = (stopPlayback = false) => {
+        if (!clear(entry)) return;
+        try { if (stopPlayback && entry.accepted) entry.controller.closePiP(); }
+        finally { closeWindow(id); }
+      };
       entry.observer = new MutationObserver(() => {
         applyPrivacy();
         if (host.childElementCount) {
@@ -130,9 +136,12 @@
       entry.observer.observe(document.documentElement, {
         attributes: true, attributeFilter: ["data-wr-privacy", "data-wr-idle"],
       });
-      entry.mountTimer = setTimeout(abandon, 15_000);
+      entry.mountTimer = setTimeout(() => abandon(true), 15_000);
       return entry;
     } catch (_) {
+      entry?.observer?.disconnect();
+      clearTimeout(entry?.mountTimer);
+      if (interruptionOpened) window.__wrMediaInterruption?.popoutClosed();
       closeWindow(id);
     }
   }

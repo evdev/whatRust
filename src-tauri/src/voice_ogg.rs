@@ -13,6 +13,10 @@ const FRAME: usize = 320;
 /// One 20 ms frame, counted in the 48 kHz units an Opus granule position uses.
 const GRANULE_STEP: i64 = 960;
 const MAX_PACKET: usize = 4_000;
+const MAX_SECONDS: u64 = 6 * 60;
+// Well beyond a six-minute preview even at Opus's 2.5 ms minimum frame size.
+// This bounds memory when a small Ogg file contains many empty packets.
+const MAX_OGG_PACKETS: usize = 500_000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum VoiceError {
@@ -35,6 +39,15 @@ impl VoiceError {
 
 pub fn ogg_opus_from_wav(wav: &[u8]) -> Result<Vec<u8>, VoiceError> {
     let (rate, channels, pcm) = wav_pcm(wav)?;
+    let frame_bytes = channels * 2;
+    if !pcm.len().is_multiple_of(frame_bytes) {
+        return Err(VoiceError::NotPcm);
+    }
+    // Limit decoded duration before downmixing and resampling. A small WAV
+    // with a very low sample rate could otherwise expand by many gigabytes.
+    if (pcm.len() / frame_bytes) as u64 > u64::from(rate) * MAX_SECONDS {
+        return Err(VoiceError::TooLong);
+    }
     let mono = downmix(pcm, channels)?;
     let samples = resample(&mono, rate, RATE);
     if samples.is_empty() {
@@ -102,7 +115,7 @@ pub fn wav_from_ogg(data: &[u8]) -> Result<Vec<u8>, VoiceError> {
             continue;
         };
         let n = n.min(pcm.len());
-        if samples.len().saturating_add(n) > RATE as usize * 60 * 6 {
+        if samples.len().saturating_add(n) > RATE as usize * MAX_SECONDS as usize {
             return Err(VoiceError::TooLong);
         }
         for sample in &pcm[..n] {
@@ -141,6 +154,9 @@ fn ogg_packets(data: &[u8]) -> Result<Vec<Vec<u8>>, VoiceError> {
             partial.extend_from_slice(&data[offset..offset + n]);
             offset += n;
             if lace < 255 {
+                if packets.len() >= MAX_OGG_PACKETS {
+                    return Err(VoiceError::TooLong);
+                }
                 packets.push(std::mem::take(&mut partial));
             }
         }
@@ -298,14 +314,6 @@ fn split_opus_packet(packet: &[u8]) -> Result<Vec<OpusFrame>, ()> {
         return Err(());
     }
     let mut pos = 2usize;
-    let mut sizes = Vec::new();
-    if flags & 0x80 != 0 {
-        for _ in 0..count - 1 {
-            let (size, next) = parse_frame_size(packet, pos)?;
-            sizes.push(size);
-            pos = next;
-        }
-    }
     let mut padding = 0usize;
     if flags & 0x40 != 0 {
         loop {
@@ -322,6 +330,14 @@ fn split_opus_packet(packet: &[u8]) -> Result<Vec<OpusFrame>, ()> {
     let end = packet.len().checked_sub(padding).ok_or(())?;
     if end < pos {
         return Err(());
+    }
+    let mut sizes = Vec::new();
+    if flags & 0x80 != 0 {
+        for _ in 0..count - 1 {
+            let (size, next) = parse_frame_size(&packet[..end], pos)?;
+            sizes.push(size);
+            pos = next;
+        }
     }
     let body = &packet[pos..end];
     if flags & 0x80 != 0 {
@@ -411,11 +427,8 @@ fn remux_opus(head: &[u8], tags: &[u8], frames: &[OpusFrame]) -> Result<Vec<u8>,
 }
 
 fn lacing_segments(packet: &[u8]) -> usize {
-    if packet.is_empty() {
-        1
-    } else {
-        packet.len().div_ceil(255)
-    }
+    // An exact multiple of 255 still needs a zero-length terminating lace.
+    packet.len() / 255 + 1
 }
 
 fn write_packets(
@@ -684,6 +697,24 @@ mod tests {
     }
 
     #[test]
+    fn rejects_excessive_duration_before_resampling() {
+        let unusual_but_short = pcm_wav(&[0], 1, 1);
+        assert!(ogg_opus_from_wav(&unusual_but_short).is_ok());
+        let too_long = pcm_wav(&vec![0; MAX_SECONDS as usize + 1], 1, 1);
+        assert_eq!(ogg_opus_from_wav(&too_long), Err(VoiceError::TooLong));
+    }
+
+    #[test]
+    fn an_ogg_with_excessive_empty_packets_is_rejected() {
+        let mut page = Vec::new();
+        let empty = [0u8; 0];
+        write_packets(&mut page, 0, 0, 1, 1, &vec![&empty[..]; 255]).unwrap();
+        let pages = MAX_OGG_PACKETS / 255 + 1;
+        let input = page.repeat(pages);
+        assert!(matches!(ogg_packets(&input), Err(VoiceError::TooLong)));
+    }
+
+    #[test]
     fn a_file_that_is_not_wav_is_refused() {
         assert_eq!(
             ogg_opus_from_wav(b"not a wav").unwrap_err(),
@@ -802,10 +833,52 @@ mod tests {
         let frame_packet = one_frame(&ogg);
         let frame = &frame_packet[1..];
         let mut packed = vec![frame_packet[0] | 0x03, 0x80 | 2, 252, 0];
-        packed.extend(std::iter::repeat(0x11).take(252));
+        packed.extend(std::iter::repeat_n(0x11, 252));
         packed.extend_from_slice(frame);
         // 252 followed by 0 means 252 bytes, so neither frame is empty.
         assert!(repair_opus(&wrap_packets(&ogg, &[&packed])).is_none());
+    }
+
+    #[test]
+    fn padded_vbr_packets_keep_their_frame_boundaries() {
+        let ogg = tone_ogg();
+        let frame_packet = one_frame(&ogg);
+        let frame = &frame_packet[1..];
+        assert!(frame.len() < 252);
+        let mut packed = vec![frame_packet[0] | 0x03, 0xc0 | 2, 3, frame.len() as u8];
+        packed.extend_from_slice(frame);
+        packed.extend_from_slice(frame);
+        packed.extend_from_slice(&[11, 22, 33]);
+        assert!(repair_opus(&wrap_packets(&ogg, &[&packed])).is_none());
+
+        let mut with_silence = vec![frame_packet[0] | 0x03, 0xc0 | 3, 3, 0, frame.len() as u8];
+        with_silence.extend_from_slice(frame);
+        with_silence.extend_from_slice(frame);
+        with_silence.extend_from_slice(&[11, 22, 33]);
+        let repaired = repair_opus(&wrap_packets(&ogg, &[&with_silence])).unwrap();
+        let audio: Vec<_> = ogg_packets(&repaired)
+            .unwrap()
+            .into_iter()
+            .filter(|packet| !packet.starts_with(b"Opus"))
+            .collect();
+        assert_eq!(audio, vec![frame_packet.clone(), frame_packet]);
+        assert!(wav_from_ogg(&repaired).unwrap().len() > 44);
+    }
+
+    #[test]
+    fn remux_splits_pages_when_packets_end_on_lacing_boundaries() {
+        let frames: Vec<_> = (0..48)
+            .map(|_| OpusFrame {
+                toc: 0xf8,
+                data: vec![0x42; 1274],
+                samples: 960,
+            })
+            .collect();
+        let repaired = remux_opus(&opus_head(), &opus_tags(), &frames).unwrap();
+        assert_pages_crc(&repaired);
+        let packets = ogg_packets(&repaired).unwrap();
+        assert_eq!(packets.len(), frames.len() + 2);
+        assert!(packets[2..].iter().all(|packet| packet.len() == 1275));
     }
 
     #[test]

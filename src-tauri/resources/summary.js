@@ -605,6 +605,7 @@
   function invoke(cmd, args) {
     var tauri = root.__TAURI__;
     if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") return Promise.reject("no_tauri");
+    if (["voice_transcripts", "summarize_chat", "chat_summary_save", "chat_summaries", "chat_summary_delete"].indexOf(cmd) !== -1 && typeof root.__wrVoiceInvoke === "function") return root.__wrVoiceInvoke(cmd, args);
     return tauri.core.invoke(cmd, args === undefined ? {} : args);
   }
 
@@ -636,6 +637,7 @@
   function explain(error) {
     var text = error && error.message ? error.message : error;
     text = String(text || "error");
+    if (text.indexOf("summary_storage_corrupt") !== -1) return L("Não foi possível ler os resumos salvos. Os arquivos foram preservados; corrija os dados antes de tentar novamente.", "Saved summaries could not be read. The files were preserved; repair the data before trying again.");
     if (text.indexOf("needs_consent") !== -1) return L("Confirme o envio antes de resumir.", "Confirm sending before summarizing.");
     if (text.indexOf("no_key") !== -1) return L("Falta a chave da API nas configurações.", "The API key is missing in Settings.");
     if (text === "cli_missing") return L("Programa não encontrado. Confira o caminho nas configurações.", "CLI executable not found. Check the program path in Settings.");
@@ -657,6 +659,7 @@
   }
 
   var openId = "";
+  var summaryStorageCorrupt = false;
   var entries = [];
   var ENTRY_CAP = 40;
   var entriesVersion = Object.create(null);
@@ -1164,6 +1167,39 @@
     if (run) run.drop = true;
   }
 
+  var sessionEpoch = 0;
+  function sessionContext() {
+    var identity = null;
+    if (typeof root.__wrMediaAccountIdentity === "function") {
+      try { identity = root.__wrMediaAccountIdentity() || ""; } catch (_) { identity = ""; }
+    }
+    return { wpp: root.WPP, identity: identity, epoch: sessionEpoch };
+  }
+
+  function sameSession(context) {
+    if (!context || context.epoch !== sessionEpoch || root.__whatrustLocked || root.WPP !== context.wpp) return false;
+    if (context.identity === null) return true;
+    try { return typeof root.__wrMediaAccountIdentity === "function" && (root.__wrMediaAccountIdentity() || "") === context.identity; }
+    catch (_) { return false; }
+  }
+
+  function currentRunValid(id) {
+    var run = runs[id];
+    return !!run && !run.drop && currentRun === id && sameSession(run.session);
+  }
+
+  root.__wrChatSummaryLockChanged = function () {
+    sessionEpoch++;
+    if (!root.__whatrustLocked) { watchChat(); return; }
+    setupSeq++;
+    if (currentRun) dropRun(currentRun);
+    currentRun = 0;
+    inflight = false;
+    hideCard();
+    syncEntriesSession();
+    paintAll();
+  };
+
   function rangeTitle(range) {
     if (range === "today") return L("Hoje", "Today");
     var match = /^(\d+)([hd])$/.exec(range);
@@ -1293,14 +1329,22 @@
     link(L("Copiar", "Copy"), function () { copyText(entry); });
     link(L("Atualizar", "Refresh"), function () { begin(entry.range); });
     link(L("Apagar", "Delete"), function () {
+      var session = sessionContext();
       Object.keys(runs).forEach(function (id) {
         var run = runs[id];
         if (run && run.chat === entry.chat_id && run.range === entry.range) run.drop = true;
       });
       invoke("chat_summary_delete", { id: entry.id }).then(function () {
+        if (!sameSession(session)) return;
+        entriesVersion[entry.chat_id] = (entriesVersion[entry.chat_id] || 0) + 1;
         entries = entries.filter(function (item) { return item.id !== entry.id; });
         if (box.parentNode) box.parentNode.removeChild(box);
-      }).catch(function () {});
+      }).catch(function (error) {
+        if (sameSession(session) && String(error && error.message || error).indexOf("summary_storage_corrupt") !== -1 && sameChat({ id: entry.chat_id })) {
+          summaryStorageCorrupt = true;
+          showStorageError(entry.chat_id);
+        }
+      });
     });
     box.appendChild(actions);
   }
@@ -1384,9 +1428,10 @@
   }
 
   function paintAll() {
+    syncEntriesSession();
     var main = document.getElementById("main");
     if (!main || !main.querySelectorAll) return;
-    if (typeof root.__whatrustPageBusy === "function" && root.__whatrustPageBusy()) {
+    if (!root.__whatrustLocked && typeof root.__whatrustPageBusy === "function" && root.__whatrustPageBusy()) {
       if (entries.length) paintDiagnostic("page busy");
       return;
     }
@@ -1448,15 +1493,36 @@
     }
   }
 
+  function showStorageError(chatId) {
+    paintCard(explain("summary_storage_corrupt"), [
+      { label: L("Tentar novamente", "Try again"), fn: function () {
+        if (!sameChat({ id: chatId })) { hideCard(); return; }
+        loadEntries(chatId).then(function (loaded) { if (loaded && sameChat({ id: chatId })) hideCard(); });
+      } },
+      { label: L("Fechar", "Close"), fn: hideCard },
+    ]);
+  }
+
   function loadEntries(chatId) {
+    var session = sessionContext();
     var version = entriesVersion[chatId] || 0;
     return invoke("chat_summaries", { chat_id: chatId }).then(function (list) {
-      if (chatId !== openId || version !== (entriesVersion[chatId] || 0)) return;
+      if (!sameSession(session) || chatId !== openId || version !== (entriesVersion[chatId] || 0)) return false;
+      summaryStorageCorrupt = false;
       entriesChat = chatId;
       entries = entries.filter(function (item) { return item.chat_id !== chatId; }).concat(list || []);
       trimEntries();
       paintAll();
-    }).catch(function () {});
+      return true;
+    }).catch(function (error) {
+      if (sameSession(session) && chatId === openId && version === (entriesVersion[chatId] || 0) &&
+          String(error && error.message || error).indexOf("summary_storage_corrupt") !== -1) {
+        summaryStorageCorrupt = true;
+        entriesChat = chatId;
+        if (!inflight && (!card || card.style.display === "none")) showStorageError(chatId);
+      }
+      return false;
+    });
   }
 
   function noteSender(raw) {
@@ -1543,8 +1609,7 @@
       return { messages: all, partial: incomplete, anchor: latestToken };
     }
     function step() {
-      var run = runs[runId];
-      if (!run || run.drop || currentRun !== runId) return Promise.resolve(pack(true));
+      if (!currentRunValid(runId)) return Promise.resolve({ messages: [], partial: true });
       if (pages >= 250 || all.length >= MAX_MESSAGES || chars >= MAX_CHARS) {
         crumb("summary: history collection limit reached");
         return Promise.resolve(pack(true));
@@ -1556,6 +1621,7 @@
         args.id = cursor;
       }
       return withTimeout(Promise.resolve().then(function () { return wpp.chat.getMessages(chatId, args); }), PAGE_WAIT_MS).then(function (result) {
+        if (!currentRunValid(runId)) return { messages: [], partial: true };
         if (!result.ok) {
           crumb("summary: history timed out");
           return pack(true);
@@ -1672,13 +1738,14 @@
 
   function finish(runId, entry) {
     var run = runs[runId];
+    var valid = currentRunValid(runId);
     delete runs[runId];
     var current = currentRun === runId;
     if (current) {
       currentRun = 0;
       inflight = false;
     }
-    if (run && run.drop) return;
+    if (!valid) { if (current) hideCard(); return; }
     if (!entry) return;
     entriesVersion[entry.chat_id] = (entriesVersion[entry.chat_id] || 0) + 1;
     remember(entry);
@@ -1711,20 +1778,20 @@
     inflight = true;
     var runId = ++runSeq;
     currentRun = runId;
-    runs[runId] = { drop: false, chat: chat.id, range: range };
+    runs[runId] = { drop: false, chat: chat.id, range: range, session: sessionContext() };
     var offset = tzOffset();
     var bounds = windowBounds(range, Date.now(), offset);
     showRun(runId, L("Lendo as mensagens…", "Reading messages…"), true);
     collect(chat.id, bounds.start, bounds.end, runId).then(function (result) {
       var messages = result && result.messages || [];
-      if (runId !== currentRun || (runs[runId] && runs[runId].drop)) return finish(runId, null);
+      if (!currentRunValid(runId)) return finish(runId, null);
       return attachVoice(messages).then(function () {
-        if (runId !== currentRun || (runs[runId] && runs[runId].drop)) return finish(runId, null);
+        if (!currentRunValid(runId)) return finish(runId, null);
         return fillNames(messages, chat).then(function () {
-        if (runId !== currentRun || (runs[runId] && runs[runId].drop)) return finish(runId, null);
+        if (!currentRunValid(runId)) return finish(runId, null);
         var preparing = tokenBudget ? fitTokenTranscript(messages, bounds.start, bounds.end, offset) : Promise.resolve(buildTranscript(messages, bounds.start, bounds.end, Math.min(MAX_CHARS, Number(transcriptBytes) || 20480), offset));
         return preparing.then(function (built) {
-        if (runId !== currentRun || (runs[runId] && runs[runId].drop)) return finish(runId, null);
+        if (!currentRunValid(runId)) return finish(runId, null);
         crumb("summary: messages=" + messages.length + " kept=" + built.count + " bytes=" + utf8Bytes(built.text) + (tokenBudget ? " token_budget=" + Number(tokenBudget) : " byte_budget=" + (Number(transcriptBytes) || 20480)) + " trimmed=" + built.sampled + " history_partial=" + !!(result && result.partial));
         var historyPartial = !!(result && result.partial);
         var contextPartial = built.sampled;
@@ -1757,7 +1824,7 @@
           message_count: built.count,
         }).then(function (draftId) {
           var run = runs[runId];
-          if (!run || run.drop || currentRun !== runId) {
+          if (!run || !currentRunValid(runId)) {
             return finish(runId, null);
           }
           showRun(runId, L("Salvando…", "Saving…"), false);
@@ -1769,15 +1836,21 @@
         });
       });
     }).catch(function (error) {
-      var dropped = runs[runId] && runs[runId].drop;
+      var run = runs[runId];
+      var dropped = run && (run.drop || !sameSession(run.session));
       delete runs[runId];
       if (runId !== currentRun || dropped) {
-        if (currentRun === 0 || currentRun === runId) inflight = false;
+        if (currentRun === 0 || currentRun === runId) { inflight = false; currentRun = 0; if (dropped) hideCard(); }
         return;
       }
       inflight = false;
       currentRun = 0;
-      if (sameChat(chat)) paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
+      if (sameChat(chat)) {
+        if (String(error && error.message || error).indexOf("summary_storage_corrupt") !== -1) {
+          summaryStorageCorrupt = true;
+          showStorageError(chat.id);
+        } else paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
+      }
     });
   }
 
@@ -1802,14 +1875,17 @@
       ]);
       return;
     }
+    if (summaryStorageCorrupt) { showStorageError(chat.id); return; }
     var pin = pending && (pending.pinned || pending.button);
     hideCompanion();
     var setup = ++setupSeq;
+    var session = sessionContext();
     paintCard(L("Verificando o modelo…", "Checking the model…"), [
       { label: L("Cancelar", "Cancel"), fn: function () { setupSeq++; hideCard(); } },
     ]);
     invoke("chat_summary_consent").then(function (view) {
       if (setup !== setupSeq || !sameChat(chat)) return;
+      if (!sameSession(session)) { hideCard(); return; }
       if (view && view.consented) {
         start(chat, range, view.transcript_bytes, view.token_budget);
         return;
@@ -1824,7 +1900,7 @@
           {
             label: L("Criar resumo", "Create summary"),
             fn: function () {
-              if (!sameChat(chat)) { hideCard(); return; }
+              if (!sameChat(chat) || !sameSession(session)) { hideCard(); return; }
               start(chat, range, view && view.transcript_bytes, view && view.token_budget);
             },
           },
@@ -1839,6 +1915,7 @@
       );
     }).catch(function (error) {
       if (setup !== setupSeq || !sameChat(chat)) return;
+      if (!sameSession(session)) { hideCard(); return; }
       paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
     });
   }
@@ -1931,9 +2008,10 @@
   }, true);
 
   function watchChat() {
+    var sessionChanged = syncEntriesSession();
     var chat = activeChat();
     var id = chat ? chat.id : "";
-    if (id === openId) return;
+    if (id === openId && !sessionChanged) return;
     setupSeq++;
     openId = id;
     if (pending) hideCompanion();
@@ -1945,21 +2023,34 @@
   }
 
   var entriesChat = "";
-  var entriesLoading = "";
+  var entriesLoading = null;
+  var entriesSession = null;
+
+  function syncEntriesSession() {
+    if (entriesSession && sameSession(entriesSession)) return false;
+    entriesSession = root.__whatrustLocked ? null : sessionContext();
+    summaryStorageCorrupt = false;
+    entries = [];
+    entriesVersion = Object.create(null);
+    entriesChat = "";
+    entriesLoading = null;
+    return true;
+  }
 
   function ensureEntries() {
-    if (!openId) return;
+    if (!openId || root.__whatrustLocked) return;
     if (entriesChat === openId) {
       schedulePaint();
       return;
     }
-    if (entriesLoading === openId) return;
+    if (entriesLoading && entriesLoading.chat === openId && sameSession(entriesLoading.session)) return;
     var chatId = openId;
-    entriesLoading = chatId;
+    var loading = { chat: chatId, session: sessionContext() };
+    entriesLoading = loading;
     Promise.resolve(loadEntries(chatId)).then(function () {
-      if (entriesLoading === chatId) entriesLoading = "";
+      if (entriesLoading === loading) entriesLoading = null;
     }, function () {
-      if (entriesLoading === chatId) entriesLoading = "";
+      if (entriesLoading === loading) entriesLoading = null;
     });
   }
 

@@ -31,15 +31,38 @@ const HOUR_MS: u64 = 3_600_000;
 const STALE_MS: u64 = 5 * 60 * 1000;
 const BURST_MS: u64 = 120_000;
 const BURST_MAX: usize = 4;
+const AGENT_NOTICE_VERSION: u8 = 1;
 
 pub const DECISION_SCHEMA: &str = r#"{"type":"object","properties":{"action":{"type":"string","enum":["reply","skip","search_chat","get_earlier_messages"]},"asked_if_ai":{"type":"boolean"},"text":{"type":"string"},"reason":{"type":"string"},"query":{"type":"string"},"before_id":{"type":"string"},"limit":{"type":"integer"},"count":{"type":"integer"}},"required":["action","asked_if_ai"]}"#;
 
 pub struct AutoreplyState {
     gate: Mutex<()>,
     cancel: Arc<AtomicBool>,
-    active: Mutex<Option<(String, String)>>,
+    active: Mutex<Option<ActiveTurn>>,
     /// One model call at a time, so two chats cannot launch two CLIs together.
     turn: tokio::sync::Mutex<()>,
+}
+
+struct ActiveTurn {
+    account: String,
+    chat: String,
+    settings: Settings,
+}
+
+fn same_turn_settings(original: &Settings, current: &Settings) -> bool {
+    current.standin_enabled
+        && original.standin_backend == current.standin_backend
+        && original.ai_provider == current.ai_provider
+        && original.standin_model() == current.standin_model()
+        && original.standin_program_model() == current.standin_program_model()
+        && original.standin_hermes_url == current.standin_hermes_url
+        && original.standin_agent_timeout_secs == current.standin_agent_timeout_secs
+        && original.standin_agent_runs_per_hour == current.standin_agent_runs_per_hour
+        && original.standin_hourly_limit == current.standin_hourly_limit
+        && original.voice_transcribe == current.voice_transcribe
+        && original.video_transcribe == current.video_transcribe
+        && CliBackend::parse(&original.standin_backend)
+            .is_none_or(|backend| original.cli_bin(backend) == current.cli_bin(backend))
 }
 
 impl Default for AutoreplyState {
@@ -89,6 +112,7 @@ pub struct ChatView {
     pub id: String,
     pub name: String,
     pub status: String,
+    pub pause_reason: String,
     pub aliases: Vec<String>,
     pub tokens: Vec<String>,
     pub answered_tokens: Vec<String>,
@@ -177,12 +201,38 @@ enum Verdict {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct Store {
+    /// Hash of the WhatsApp login that owns these per-profile rules.
+    #[serde(default)]
+    identity: Option<[u8; 32]>,
+    /// Existing instructions can remain in the former LID namespace after migration.
+    #[serde(default)]
+    doc_identity: Option<[u8; 32]>,
     #[serde(default)]
     privacy_ack: bool,
     /// Backend id the privacy confirmation was given for. Empty on a file
     /// written before agent backends existed.
     #[serde(default)]
     privacy_backend: String,
+    /// Agent confirmations made after explaining that tool limits are instructions.
+    #[serde(default)]
+    privacy_agent_notice_version: u8,
+    #[serde(default)]
+    chats: BTreeMap<String, ChatRow>,
+    /// Inactive logins retain their own rules and private reply history.
+    #[serde(default)]
+    profiles: BTreeMap<String, SavedRules>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct SavedRules {
+    #[serde(default)]
+    doc_identity: Option<[u8; 32]>,
+    #[serde(default)]
+    privacy_ack: bool,
+    #[serde(default)]
+    privacy_backend: String,
+    #[serde(default)]
+    privacy_agent_notice_version: u8,
     #[serde(default)]
     chats: BTreeMap<String, ChatRow>,
 }
@@ -205,6 +255,10 @@ struct ChatRow {
     armed_at_ms: u64,
     #[serde(default)]
     pause_reason: String,
+    /// A send whose outcome has not yet been durably recorded. The chat stays
+    /// paused after a crash or an ambiguous WhatsApp response.
+    #[serde(default)]
+    pending_send: Option<PendingSend>,
     #[serde(default)]
     tokens: Vec<String>,
     #[serde(default)]
@@ -241,6 +295,7 @@ impl Default for ChatRow {
             status: String::new(),
             armed_at_ms: 0,
             pause_reason: String::new(),
+            pending_send: None,
             tokens: Vec::new(),
             answered_tokens: Vec::new(),
             sent_at: Vec::new(),
@@ -253,6 +308,53 @@ impl Default for ChatRow {
             canned_hours: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingSend {
+    turn_id: String,
+    armed_at_ms: u64,
+}
+
+fn reserve_send(row: &mut ChatRow, armed_at_ms: u64, turn_id: &str) -> bool {
+    if row.status != "armed"
+        || row.armed_at_ms != armed_at_ms
+        || row.pending_send.is_some()
+        || turn_id.len() > 64
+        || !(turn_id.starts_with("turn-") || turn_id.starts_with("canned-"))
+        || !turn_id.rsplit_once('-').is_some_and(|(_, suffix)| {
+            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+        })
+    {
+        return false;
+    }
+    row.pending_send = Some(PendingSend {
+        turn_id: turn_id.into(),
+        armed_at_ms,
+    });
+    row.status = "paused".into();
+    row.pause_reason = "delivery".into();
+    true
+}
+
+fn finish_send(row: &mut ChatRow, turn_id: &str, confirmed_or_not_started: bool) -> bool {
+    let Some(pending) = row
+        .pending_send
+        .as_ref()
+        .filter(|pending| pending.turn_id == turn_id)
+    else {
+        return false;
+    };
+    if confirmed_or_not_started
+        && row.status == "paused"
+        && row.pause_reason == "delivery"
+        && row.armed_at_ms == pending.armed_at_ms
+    {
+        row.status = "armed".into();
+        row.pause_reason.clear();
+    }
+    row.pending_send = None;
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -395,10 +497,25 @@ fn persona_path(root: &Path) -> PathBuf {
 }
 
 fn chat_doc_path(root: &Path, account: &str, chat: &str) -> Result<PathBuf, String> {
-    if !crate::todo::valid_account_id(account) || direct_chat(chat).as_deref() != Some(chat) {
+    if crate::transcript_store::profile_of(account).is_err()
+        || direct_chat(chat).as_deref() != Some(chat)
+    {
         return Err(tr("That chat is not valid.").into());
     }
     Ok(root.join("chats").join(account).join(format!("{chat}.md")))
+}
+
+fn doc_account(
+    app: &AppHandle,
+    account: &str,
+    identity: Option<[u8; 32]>,
+) -> Result<String, String> {
+    let identity = identity.ok_or("identity_unavailable")?;
+    crate::transcript_store::storage_for_identity(
+        &data_root(app)?.join("owners"),
+        account,
+        identity,
+    )
 }
 
 fn state_path(root: &Path, account: &str) -> Result<PathBuf, String> {
@@ -438,13 +555,13 @@ fn write_doc(path: &Path, text: &str) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|err| err.to_string())
 }
 
-fn load_store(path: &Path) -> Store {
+fn load_store(path: &Path) -> Result<Store, String> {
     match crate::jsonfile::read(path) {
-        Loaded::Ok(store) | Loaded::Recovered(store) => store,
-        Loaded::Missing => Store::default(),
+        Loaded::Ok(store) | Loaded::Recovered(store) => Ok(store),
+        Loaded::Missing => Ok(Store::default()),
         Loaded::Corrupt => {
             crate::jsonfile::preserve_corrupt(path);
-            Store::default()
+            Err("standin_storage_corrupt".into())
         }
     }
 }
@@ -465,6 +582,19 @@ fn save_store(path: &Path, store: &Store) -> Result<(), String> {
     Ok(())
 }
 
+fn save_send_reservation(path: &Path, store: &Store) -> Result<(), String> {
+    save_store(path, store)?;
+    // Recovery must not restore the earlier armed state after submission.
+    let backup = crate::jsonfile::backup_path(path);
+    std::fs::copy(path, &backup).map_err(|err| err.to_string())?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&backup)
+        .and_then(|file| file.sync_all())
+        .map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 fn with_store<T>(
     app: &AppHandle,
     account: &str,
@@ -475,10 +605,33 @@ fn with_store<T>(
     require_account(app, account)?;
     let root = data_root(app)?;
     let path = state_path(&root, account)?;
-    let mut store = load_store(&path);
+    let mut store = load_store(&path)?;
     let value = edit(&mut store)?;
     save_store(&path, &store)?;
     Ok(value)
+}
+
+fn require_store_identity(store: &Store, identity: [u8; 32]) -> Result<(), String> {
+    if store.identity == Some(identity) {
+        Ok(())
+    } else {
+        Err("identity_changed".into())
+    }
+}
+
+fn snapshot_for_identity(
+    app: &AppHandle,
+    account: &str,
+    identity: [u8; 32],
+) -> Result<Snapshot, String> {
+    let state = app.state::<AutoreplyState>();
+    let _gate = state.gate.lock().unwrap_or_else(|err| err.into_inner());
+    require_account(app, account)?;
+    require_store_identity(
+        &load_store(&state_path(&data_root(app)?, account)?)?,
+        identity,
+    )?;
+    snapshot_of(app, account)
 }
 
 fn require_account(app: &AppHandle, account: &str) -> Result<(), String> {
@@ -493,23 +646,72 @@ fn require_account(app: &AppHandle, account: &str) -> Result<(), String> {
     }
 }
 
-pub fn delete_account(app: &AppHandle, account: &str) {
+pub fn delete_account(app: &AppHandle, account: &str) -> Result<(), String> {
     let state = app.state::<AutoreplyState>();
     let _gate = state.gate.lock().unwrap_or_else(|err| err.into_inner());
     let active = state.active.lock().unwrap_or_else(|err| err.into_inner());
-    if active.as_ref().is_some_and(|(owner, _)| owner == account) {
+    if active.as_ref().is_some_and(|turn| turn.account == account) {
         state.cancel.store(true, Ordering::Relaxed);
     }
-    if let Ok(root) = data_root(app) {
-        if let Ok(path) = state_path(&root, account) {
-            for file in crate::jsonfile::sidecar_paths(&path)
-                .into_iter()
-                .chain([path])
-            {
-                let _ = std::fs::remove_file(file);
+    let root = data_root(app)?;
+    let path = state_path(&root, account)?;
+    let mut failure = None;
+    for file in crate::jsonfile::sidecar_paths(&path)
+        .into_iter()
+        .chain([path])
+    {
+        if let Err(error) = std::fs::remove_file(&file) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                failure.get_or_insert_with(|| {
+                    format!(
+                        "Could not remove stand-in state {}: {error}",
+                        file.display()
+                    )
+                });
             }
-            let _ = std::fs::remove_dir_all(root.join("chats").join(account));
         }
+    }
+    let docs = remove_docs_and_owner(&root, account);
+    match failure {
+        Some(error) => Err(error),
+        None => docs,
+    }
+}
+
+fn remove_docs_and_owner(root: &Path, account: &str) -> Result<(), String> {
+    remove_chat_docs(&root.join("chats"), account)?;
+    crate::transcript_store::remove_account(&root.join("owners"), account)
+}
+
+fn remove_chat_docs(dir: &Path, account: &str) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Could not inspect stand-in instructions: {error}")),
+    };
+    let mut failure = None;
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("Could not inspect stand-in instructions: {error}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if crate::transcript_store::profile_of(name).ok() == Some(account) {
+            let path = entry.path();
+            if let Err(error) = std::fs::remove_dir_all(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    failure.get_or_insert_with(|| {
+                        format!(
+                            "Could not remove stand-in instructions {}: {error}",
+                            path.display()
+                        )
+                    });
+                }
+            }
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -532,7 +734,7 @@ fn snapshot_of(app: &AppHandle, account: &str) -> Result<Snapshot, String> {
     require_account(app, account)?;
     let settings = settings::load(app);
     let root = data_root(app)?;
-    let store = load_store(&state_path(&root, account)?);
+    let store = load_store(&state_path(&root, account)?)?;
     let agent = crate::agents::status(app);
     Ok(Snapshot {
         enabled: settings.standin_enabled,
@@ -552,6 +754,7 @@ fn snapshot_of(app: &AppHandle, account: &str) -> Result<Snapshot, String> {
                 id: id.clone(),
                 name: row.name.clone(),
                 status: row.status.clone(),
+                pause_reason: row.pause_reason.clone(),
                 aliases: row.aliases.clone(),
                 tokens: row.tokens.clone(),
                 answered_tokens: row.answered_tokens.clone(),
@@ -1105,7 +1308,10 @@ fn access_of(row: &ChatRow) -> &str {
 }
 
 fn ack_covers(store: &Store, backend: &str) -> bool {
-    store.privacy_ack && (!is_agent_backend(backend) || store.privacy_backend == backend)
+    store.privacy_ack
+        && (!is_agent_backend(backend)
+            || (store.privacy_backend == backend
+                && store.privacy_agent_notice_version == AGENT_NOTICE_VERSION))
 }
 
 /// The newest incoming message is too old to send once the run has finished.
@@ -1511,7 +1717,7 @@ fn user_prompt(
     )
 }
 
-fn hydrate(app: &AppHandle, account: &str, messages: &mut [ChatMessage]) {
+fn hydrate(app: &AppHandle, account: &str, identity: [u8; 32], messages: &mut [ChatMessage]) {
     for message in messages {
         if !message.text.trim().is_empty() {
             continue;
@@ -1523,7 +1729,7 @@ fn hydrate(app: &AppHandle, account: &str, messages: &mut [ChatMessage]) {
                 } else {
                     message.msg_token.as_str()
                 };
-                message.text = crate::voice::cached_transcript(app, account, token)
+                message.text = crate::voice::cached_transcript(app, account, identity, token)
                     .map(|text| format!("[Voice note transcript]: {text}"))
                     .unwrap_or_else(|| "[untranscribed voice note]".into());
             }
@@ -1632,6 +1838,9 @@ async fn complete(
     user: &str,
     cancel: Arc<AtomicBool>,
 ) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(tr("The request was cancelled.").into_owned());
+    }
     if is_agent_backend(&settings.standin_backend) {
         return complete_agent(app, settings, system, user, cancel).await;
     }
@@ -1700,9 +1909,8 @@ async fn complete(
     // message was finished, and the cut-off answer was dropped. A model with
     // a smaller output cap answers 400, which reads the same as a rejected
     // schema, so each attempt falls through to the next smaller request.
-    let attempts = [(8_192_u32, true), (8_192, false), (4_096, false)];
-    for (max_tokens, with_schema) in attempts {
-        let asked = llm::complete_turns(TurnJob {
+    complete_api_with_fallback(&cancel, |max_tokens, with_schema| {
+        llm::complete_turns(TurnJob {
             provider: &settings.ai_provider,
             model,
             key: &key,
@@ -1711,7 +1919,27 @@ async fn complete(
             max_tokens,
             json_schema: with_schema.then_some(DECISION_SCHEMA),
         })
-        .await;
+    })
+    .await
+}
+
+async fn complete_api_with_fallback<F, Fut>(
+    cancel: &AtomicBool,
+    mut request: F,
+) -> Result<String, String>
+where
+    F: FnMut(u32, bool) -> Fut,
+    Fut: std::future::Future<Output = Result<String, &'static str>>,
+{
+    let attempts = [(8_192_u32, true), (8_192, false), (4_096, false)];
+    for (max_tokens, with_schema) in attempts {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(tr("The request was cancelled.").into_owned());
+        }
+        let asked = request(max_tokens, with_schema).await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(tr("The request was cancelled.").into_owned());
+        }
         match asked {
             Ok(text) => return Ok(text),
             // An older model can reject the schema or the token cap. The same
@@ -1790,18 +2018,178 @@ fn prefs_label(settings: &Settings) -> String {
     llm::provider_label(id).into()
 }
 
-#[tauri::command]
-pub fn autoreply_state(window: tauri::Webview, app: AppHandle) -> Result<Snapshot, String> {
+#[tauri::command(rename_all = "snake_case")]
+pub fn autoreply_state(
+    window: tauri::Webview,
+    app: AppHandle,
+    expected_identity: String,
+) -> Result<Snapshot, String> {
     let account = account_of(&window)?;
-    snapshot_of(&app, &account)
+    snapshot_for_identity(&app, &account, identity_fingerprint(&expected_identity)?)
+}
+
+fn pause_for_identity(store: &mut Store, now: u64) {
+    for row in store.chats.values_mut() {
+        if row.status == "armed" {
+            row.status = "paused".into();
+            row.pause_reason = "identity".into();
+            row.armed_at_ms = now.max(row.armed_at_ms.saturating_add(1));
+        }
+    }
+    store.privacy_ack = false;
+    store.privacy_backend.clear();
+    store.privacy_agent_notice_version = 0;
+}
+
+fn profile_key(identity: [u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut key = String::with_capacity(64);
+    for byte in identity {
+        let _ = write!(key, "{byte:02x}");
+    }
+    key
+}
+
+fn bind_identity(store: &mut Store, identity: [u8; 32], now: u64) -> bool {
+    if store.identity == Some(identity) {
+        return false;
+    }
+    if let Some(previous) = store.identity {
+        pause_for_identity(store, now);
+        let rules = SavedRules {
+            doc_identity: store.doc_identity.take(),
+            privacy_ack: store.privacy_ack,
+            privacy_backend: std::mem::take(&mut store.privacy_backend),
+            privacy_agent_notice_version: store.privacy_agent_notice_version,
+            chats: std::mem::take(&mut store.chats),
+        };
+        store.profiles.insert(profile_key(previous), rules);
+        let rules = store
+            .profiles
+            .remove(&profile_key(identity))
+            .unwrap_or_default();
+        store.doc_identity = rules.doc_identity;
+        store.privacy_ack = rules.privacy_ack;
+        store.privacy_backend = rules.privacy_backend;
+        store.privacy_agent_notice_version = rules.privacy_agent_notice_version;
+        store.chats = rules.chats;
+        pause_for_identity(store, now);
+    } else if !store.chats.is_empty() || store.privacy_ack {
+        // Older rules have no owner; retain them for the first login but require review.
+        pause_for_identity(store, now);
+    }
+    store.identity = Some(identity);
+    true
+}
+
+/// Transfer rules created while the same connection exposed only a LID.
+/// Existing phone-owned rules take precedence and both copies remain saved.
+fn promote_legacy_lid(store: &mut Store, identity: [u8; 32], legacy: [u8; 32], now: u64) -> bool {
+    let phone_key = profile_key(identity);
+    let legacy_key = profile_key(legacy);
+    if store.identity == Some(legacy) && !store.profiles.contains_key(&phone_key) {
+        store.doc_identity = Some(store.doc_identity.unwrap_or(legacy));
+        store.identity = Some(identity);
+        pause_for_identity(store, now);
+        return true;
+    }
+    if store.identity == Some(identity) && store.chats.is_empty() && !store.privacy_ack {
+        if let Some(rules) = store.profiles.remove(&legacy_key) {
+            store.doc_identity = Some(rules.doc_identity.unwrap_or(legacy));
+            store.chats = rules.chats;
+            pause_for_identity(store, now);
+            return true;
+        }
+    }
+    if store.identity != Some(identity) && !store.profiles.contains_key(&phone_key) {
+        if let Some(mut rules) = store.profiles.remove(&legacy_key) {
+            rules.doc_identity = Some(rules.doc_identity.unwrap_or(legacy));
+            store.profiles.insert(phone_key, rules);
+            return true;
+        }
+    }
+    false
+}
+
+fn identity_fingerprint(identity: &str) -> Result<[u8; 32], String> {
+    use sha2::{Digest, Sha256};
+    if direct_chat(identity).as_deref() != Some(identity) {
+        return Err("identity_unavailable".into());
+    }
+    Ok(Sha256::digest(identity.as_bytes()).into())
+}
+
+/// Bind saved rules to the WhatsApp login in this profile. Legacy unbound
+/// rules are paused until reviewed because their original login is unknown.
+#[tauri::command]
+pub fn autoreply_bind_identity(
+    window: tauri::Webview,
+    app: AppHandle,
+    identity: String,
+    legacy_identity: Option<String>,
+) -> Result<Snapshot, String> {
+    let account = account_of(&window)?;
+    let digest = identity_fingerprint(&identity)?;
+    let legacy = crate::todo::legacy_lid_digest(&identity, legacy_identity.as_deref())?;
+    {
+        let state = app.state::<AutoreplyState>();
+        let _gate = state.gate.lock().unwrap_or_else(|err| err.into_inner());
+        require_account(&app, &account)?;
+        let path = state_path(&data_root(&app)?, &account)?;
+        let mut store = load_store(&path)?;
+        // Legacy chat notes belong to the login recorded before this switch.
+        // Claim that owner before loading rules for a newly linked login.
+        doc_account(
+            &app,
+            &account,
+            store.doc_identity.or(store.identity).or(Some(digest)),
+        )?;
+        let now = now_ms();
+        let promoted = if let Some(legacy) = legacy {
+            let root = data_root(&app)?;
+            let phone_docs = doc_account(&app, &account, Some(digest))?;
+            // Never hide an existing phone-owned instruction directory.
+            if root.join("chats").join(phone_docs).exists() {
+                false
+            } else {
+                promote_legacy_lid(&mut store, digest, legacy, now)
+            }
+        } else {
+            false
+        };
+        if bind_identity(&mut store, digest, now) || promoted {
+            let active = state.active.lock().unwrap_or_else(|err| err.into_inner());
+            if active.as_ref().is_some_and(|turn| turn.account == account) {
+                state.cancel.store(true, Ordering::Relaxed);
+            }
+            save_store(&path, &store)?;
+        }
+    }
+    snapshot_for_identity(&app, &account, digest)
+}
+
+/// Stop a running turn when this profile no longer has a live WhatsApp login.
+#[tauri::command]
+pub fn autoreply_suspend(window: tauri::Webview, app: AppHandle) -> Result<(), String> {
+    let account = account_of(&window)?;
+    let state = app.state::<AutoreplyState>();
+    let _gate = state.gate.lock().unwrap_or_else(|err| err.into_inner());
+    require_account(&app, &account)?;
+    let active = state.active.lock().unwrap_or_else(|err| err.into_inner());
+    if active.as_ref().is_some_and(|turn| turn.account == account) {
+        state.cancel.store(true, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 // The page sends the same snake_case keys as the other WhatsApp commands.
 // Tauri otherwise looks up camelCase and rejects the call before it runs.
 #[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)] // Preserve the page command arguments.
 pub fn autoreply_set_chat(
     window: tauri::Webview,
     app: AppHandle,
+    expected_identity: String,
     chat_id: String,
     chat_name: String,
     aliases: Vec<String>,
@@ -1810,6 +2198,7 @@ pub fn autoreply_set_chat(
 ) -> Result<Snapshot, String> {
     crate::lock::require_unlocked(&app)?;
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&expected_identity)?;
     let backend = settings::load(&app).standin_backend;
     let chat = direct_chat(&chat_id).ok_or_else(|| tr("That chat is not valid.").to_string())?;
     let aliases: Vec<String> = aliases
@@ -1818,7 +2207,8 @@ pub fn autoreply_set_chat(
         .take(4)
         .collect();
     let now = now_ms();
-    let key = with_store(&app, &account, |store| {
+    let _key = with_store(&app, &account, |store| {
+        require_store_identity(store, identity)?;
         let key = stored_key(store, &chat);
         let canned = store
             .chats
@@ -1834,6 +2224,11 @@ pub fn autoreply_set_chat(
         if ack_privacy {
             store.privacy_ack = true;
             store.privacy_backend = backend.clone();
+            store.privacy_agent_notice_version = if is_agent_backend(&backend) {
+                AGENT_NOTICE_VERSION
+            } else {
+                0
+            };
         }
         let key = stored_key(store, &chat);
         let row = store.chats.entry(key.clone()).or_default();
@@ -1844,8 +2239,9 @@ pub fn autoreply_set_chat(
         remember_alias(row, &key, &chat);
         match action.as_str() {
             "arm" | "resume" => {
+                row.pending_send = None;
                 row.status = "armed".into();
-                row.armed_at_ms = now;
+                row.armed_at_ms = now.max(row.armed_at_ms.saturating_add(1));
                 row.pause_reason.clear();
             }
             "pause" => {
@@ -1858,31 +2254,33 @@ pub fn autoreply_set_chat(
             }
             _ => return Err(tr("That chat is not valid.").into()),
         }
+        // Account removal uses this same gate, so it cannot remove the
+        // account between saving its state and creating its instructions.
+        if action == "arm" || action == "resume" {
+            let docs = doc_account(&app, &account, store.doc_identity.or(store.identity))?;
+            let path = chat_doc_path(&data_root(&app)?, &docs, &key)?;
+            if !path.exists() {
+                write_doc(&path, chat_template())?;
+            }
+        }
+        cancel_if(&app, &account, &key);
         Ok(key)
     })?;
-    if action == "arm" || action == "resume" {
-        let root = data_root(&app)?;
-        let path = chat_doc_path(&root, &account, &key)?;
-        if !path.exists() {
-            write_doc(&path, chat_template())?;
-        }
-    }
-    if action == "pause" || action == "off" {
-        cancel_if(&app, &account, &key);
-    }
-    snapshot_of(&app, &account)
+    snapshot_for_identity(&app, &account, identity)
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn autoreply_set_access(
     window: tauri::Webview,
     app: AppHandle,
+    expected_identity: String,
     chat_id: String,
     access: String,
     confirm: String,
 ) -> Result<Snapshot, String> {
     crate::lock::require_unlocked(&app)?;
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&expected_identity)?;
     let chat = direct_chat(&chat_id).ok_or_else(|| tr("That chat is not valid.").to_string())?;
     if !matches!(access.as_str(), "memory" | "read" | "full") {
         return Err(tr("That access level is not valid.").into());
@@ -1891,18 +2289,31 @@ pub fn autoreply_set_access(
         return Err(tr("Type allow tools to use the agent's own tools.").into());
     }
     with_store(&app, &account, |store| {
+        require_store_identity(store, identity)?;
         let key = stored_key(store, &chat);
-        let row = store.chats.entry(key).or_default();
-        row.access = access;
+        let row = store.chats.entry(key.clone()).or_default();
+        if change_access(row, &access, now_ms()) {
+            cancel_if(&app, &account, &key);
+        }
         Ok(())
     })?;
-    snapshot_of(&app, &account)
+    snapshot_for_identity(&app, &account, identity)
+}
+
+fn change_access(row: &mut ChatRow, access: &str, now: u64) -> bool {
+    if access_of(row) == access {
+        return false;
+    }
+    row.access = access.to_string();
+    row.armed_at_ms = now.max(row.armed_at_ms.saturating_add(1));
+    true
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn autoreply_set_reply_mode(
     window: tauri::Webview,
     app: AppHandle,
+    expected_identity: String,
     chat_id: String,
     mode: String,
     text: String,
@@ -1910,6 +2321,7 @@ pub fn autoreply_set_reply_mode(
 ) -> Result<Snapshot, String> {
     crate::lock::require_unlocked(&app)?;
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&expected_identity)?;
     let chat = direct_chat(&chat_id).ok_or_else(|| tr("That chat is not valid.").to_string())?;
     if !matches!(mode.as_str(), "ai" | "canned") || text.encode_utf16().count() > 10000 {
         return Err("Invalid reply settings.".into());
@@ -1923,7 +2335,8 @@ pub fn autoreply_set_reply_mode(
         }
     }
     let backend = settings::load(&app).standin_backend;
-    let key = with_store(&app, &account, |store| {
+    let _key = with_store(&app, &account, |store| {
+        require_store_identity(store, identity)?;
         let acknowledged = ack_covers(store, &backend);
         let key = stored_key(store, &chat);
         let row = store.chats.entry(key.clone()).or_default();
@@ -1934,10 +2347,10 @@ pub fn autoreply_set_reply_mode(
         row.canned_text = text.trim().to_string();
         row.canned_hours = canned_hours;
         row.armed_at_ms = now_ms().max(row.armed_at_ms.saturating_add(1));
+        cancel_if(&app, &account, &key);
         Ok(key)
     })?;
-    cancel_if(&app, &account, &key);
-    snapshot_of(&app, &account)
+    snapshot_for_identity(&app, &account, identity)
 }
 
 #[tauri::command]
@@ -1950,6 +2363,8 @@ pub fn set_standin_secret(
     remove: Option<bool>,
 ) -> Result<crate::agents::AgentSettingsStatus, String> {
     settings_window(&window, &app)?;
+    let state = app.state::<AutoreplyState>();
+    let _gate = state.gate.lock().unwrap_or_else(|err| err.into_inner());
     if remove.unwrap_or(false) {
         let cleared = match kind.as_str() {
             "grok_bot" => crate::agents::clear_grok(&app),
@@ -1957,6 +2372,7 @@ pub fn set_standin_secret(
             _ => Err("bad_key"),
         };
         cleared.map_err(|_| tr("The key was not accepted.").to_string())?;
+        cancel_backend(&state, &kind);
         return Ok(crate::agents::settings_status(&app));
     }
     match kind.as_str() {
@@ -1971,7 +2387,18 @@ pub fn set_standin_secret(
             .map_err(|_| tr("The key was not accepted.").to_string())?,
         _ => return Err(tr("The key was not accepted.").into()),
     }
+    cancel_backend(&state, &kind);
     Ok(crate::agents::settings_status(&app))
+}
+
+fn cancel_backend(state: &AutoreplyState, backend: &str) {
+    let active = state.active.lock().unwrap_or_else(|err| err.into_inner());
+    if active
+        .as_ref()
+        .is_some_and(|turn| turn.settings.standin_backend == backend)
+    {
+        state.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 #[tauri::command]
@@ -1983,19 +2410,48 @@ pub fn standin_agent_status(
     Ok(crate::agents::settings_status(&app))
 }
 
-fn resolved_chat(app: &AppHandle, account: &str, chat: &str) -> Result<String, String> {
-    require_account(app, account)?;
-    let root = data_root(app)?;
-    let store = load_store(&state_path(&root, account)?);
-    Ok(stored_key(&store, chat))
+fn with_chat_doc<T>(
+    app: &AppHandle,
+    account: &str,
+    chat: &str,
+    identity: [u8; 32],
+    edit: impl FnOnce(&Path) -> Result<T, String>,
+) -> Result<T, String> {
+    let state = app.state::<AutoreplyState>();
+    with_live_account(
+        &state.gate,
+        || require_account(app, account),
+        || {
+            let root = data_root(app)?;
+            let store = load_store(&state_path(&root, account)?)?;
+            require_store_identity(&store, identity)?;
+            let key = stored_key(&store, chat);
+            let docs = doc_account(app, account, store.doc_identity.or(store.identity))?;
+            edit(&chat_doc_path(&root, &docs, &key)?)
+        },
+    )
+}
+
+fn with_live_account<T>(
+    gate: &std::sync::Mutex<()>,
+    check: impl FnOnce() -> Result<(), String>,
+    edit: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _gate = gate.lock().unwrap_or_else(|err| err.into_inner());
+    check()?;
+    edit()
 }
 
 fn cancel_if(app: &AppHandle, account: &str, chat: &str) {
     let state = app.state::<AutoreplyState>();
+    cancel_active(&state, account, chat);
+}
+
+fn cancel_active(state: &AutoreplyState, account: &str, chat: &str) {
     let active = state.active.lock().unwrap_or_else(|err| err.into_inner());
     if active
         .as_ref()
-        .is_some_and(|(owner, key)| owner == account && key == chat)
+        .is_some_and(|turn| turn.account == account && turn.chat == chat)
     {
         state.cancel.store(true, Ordering::Relaxed);
     }
@@ -2005,65 +2461,73 @@ fn cancel_if(app: &AppHandle, account: &str, chat: &str) {
 pub fn autoreply_get_chat_doc(
     window: tauri::Webview,
     app: AppHandle,
+    expected_identity: String,
     chat_id: String,
 ) -> Result<String, String> {
     crate::lock::require_unlocked(&app)?;
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&expected_identity)?;
     let chat = direct_chat(&chat_id).ok_or_else(|| tr("That chat is not valid.").to_string())?;
-    let chat = resolved_chat(&app, &account, &chat)?;
-    let path = chat_doc_path(&data_root(&app)?, &account, &chat)?;
-    if !path.exists() {
-        write_doc(&path, chat_template())?;
-    }
-    Ok(read_doc(&path, chat_template()))
+    with_chat_doc(&app, &account, &chat, identity, |path| {
+        if !path.exists() {
+            write_doc(path, chat_template())?;
+        }
+        Ok(read_doc(path, chat_template()))
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn autoreply_save_chat_doc(
     window: tauri::Webview,
     app: AppHandle,
+    expected_identity: String,
     chat_id: String,
     text: String,
 ) -> Result<(), String> {
     crate::lock::require_unlocked(&app)?;
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&expected_identity)?;
     let chat = direct_chat(&chat_id).ok_or_else(|| tr("That chat is not valid.").to_string())?;
-    let chat = resolved_chat(&app, &account, &chat)?;
-    write_doc(&chat_doc_path(&data_root(&app)?, &account, &chat)?, &text)
+    with_chat_doc(&app, &account, &chat, identity, |path| {
+        write_doc(path, &text)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn autoreply_reset_chat_doc(
     window: tauri::Webview,
     app: AppHandle,
+    expected_identity: String,
     chat_id: String,
 ) -> Result<String, String> {
     crate::lock::require_unlocked(&app)?;
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&expected_identity)?;
     let chat = direct_chat(&chat_id).ok_or_else(|| tr("That chat is not valid.").to_string())?;
-    let chat = resolved_chat(&app, &account, &chat)?;
-    let template = chat_template().to_string();
-    write_doc(
-        &chat_doc_path(&data_root(&app)?, &account, &chat)?,
-        &template,
-    )?;
-    Ok(template)
+    with_chat_doc(&app, &account, &chat, identity, |path| {
+        let template = chat_template().to_string();
+        write_doc(path, &template)?;
+        Ok(template)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
 pub fn autoreply_open_chat_doc(
     window: tauri::Webview,
     app: AppHandle,
+    expected_identity: String,
     chat_id: String,
 ) -> Result<(), String> {
     crate::lock::require_unlocked(&app)?;
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&expected_identity)?;
     let chat = direct_chat(&chat_id).ok_or_else(|| tr("That chat is not valid.").to_string())?;
-    let chat = resolved_chat(&app, &account, &chat)?;
-    let path = chat_doc_path(&data_root(&app)?, &account, &chat)?;
-    if !path.exists() {
-        write_doc(&path, chat_template())?;
-    }
+    let path = with_chat_doc(&app, &account, &chat, identity, |path| {
+        if !path.exists() {
+            write_doc(path, chat_template())?;
+        }
+        Ok(path.to_path_buf())
+    })?;
     crate::opener::open_file(&app, path);
     Ok(())
 }
@@ -2261,6 +2725,7 @@ pub async fn standin_cli_status(
 pub async fn autoreply_turn(
     window: tauri::Webview,
     app: AppHandle,
+    identity: String,
     chat_id: String,
     chat_name: String,
     messages: Vec<ChatMessage>,
@@ -2269,6 +2734,7 @@ pub async fn autoreply_turn(
     round: u8,
 ) -> Result<Step, String> {
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&identity)?;
     let settings = settings::load(&app);
     if !settings.standin_enabled {
         return Ok(Step::Idle);
@@ -2284,7 +2750,11 @@ pub async fn autoreply_turn(
         require_account(&app, &account)?;
         let root = data_root(&app)?;
         let path = state_path(&root, &account)?;
-        let mut store = load_store(&path);
+        let mut store = load_store(&path)?;
+        if store.identity != Some(identity) {
+            return Ok(Step::Idle);
+        }
+        let acknowledged = ack_covers(&store, &settings.standin_backend);
         let ready = {
             let Some((key, row)) = find_row(&mut store, &chat) else {
                 return Ok(Step::Idle);
@@ -2298,6 +2768,9 @@ pub async fn autoreply_turn(
             let name = row.name.clone();
             let armed_at = row.armed_at_ms;
             let canned = row.reply_mode == "canned";
+            if !canned && !acknowledged {
+                return Ok(Step::Idle);
+            }
             if !canned
                 && is_agent_backend(&settings.standin_backend)
                 && !starts_agent_run(&settings.standin_backend, round)
@@ -2379,7 +2852,7 @@ pub async fn autoreply_turn(
         .take(history_limit(&settings.standin_backend))
         .collect();
     messages.reverse();
-    hydrate(&app, &account, &mut messages);
+    hydrate(&app, &account, identity, &mut messages);
     let incoming: Vec<ChatMessage> = messages
         .iter()
         .filter(|message| {
@@ -2406,6 +2879,7 @@ pub async fn autoreply_turn(
             .collect();
         if !suppressed.is_empty() {
             with_store(&app, &account, |store| {
+                require_store_identity(store, identity)?;
                 if let Some(row) = store.chats.get_mut(&key) {
                     remember_answered(
                         row,
@@ -2433,11 +2907,10 @@ pub async fn autoreply_turn(
     }
     let root = data_root(&app)?;
     let persona = read_doc(&persona_path(&root), persona_template());
-    let chat_doc = read_doc(
-        &chat_doc_path(&root, &account, &key).unwrap_or_else(|_| root.join("missing.md")),
-        "",
-    );
-    let stored = crate::voice::transcripts_for_chats(&app, &account, &chat_ids);
+    let chat_doc = with_chat_doc(&app, &account, &key, identity, |path| {
+        Ok(read_doc(path, ""))
+    })?;
+    let stored = crate::voice::transcripts_for_chats(&app, &account, identity, &chat_ids);
     let notes = notes_for_chats(&stored, &chat_ids);
     let docs = docs_of(&notes);
     let asks = search_asks(&exchanges);
@@ -2461,7 +2934,13 @@ pub async fn autoreply_turn(
     let access = {
         let _gate = state.gate.lock().unwrap_or_else(|err| err.into_inner());
         require_account(&app, &account)?;
-        let store = load_store(&state_path(&data_root(&app)?, &account)?);
+        if !same_turn_settings(&settings, &settings::load(&app)) {
+            return Ok(Step::Idle);
+        }
+        let store = load_store(&state_path(&data_root(&app)?, &account)?)?;
+        if store.identity != Some(identity) || !ack_covers(&store, &settings.standin_backend) {
+            return Ok(Step::Idle);
+        }
         let Some(row) = store
             .chats
             .get(&key)
@@ -2473,10 +2952,14 @@ pub async fn autoreply_turn(
         // updates. They can now cancel it without racing its registration.
         let mut active = state.active.lock().unwrap_or_else(|err| err.into_inner());
         state.cancel.store(false, Ordering::Relaxed);
-        *active = Some((account.clone(), key.clone()));
+        *active = Some(ActiveTurn {
+            account: account.clone(),
+            chat: key.clone(),
+            settings: settings.clone(),
+        });
         access_of(row).to_string()
     };
-    let vectors = crate::rag::prepare(&app, &settings, &docs, &queries).await;
+    let vectors = crate::rag::prepare(&app, &settings, &docs, &queries, state.cancel.clone()).await;
     if state.cancel.load(Ordering::Relaxed) {
         clear_active(&app, &account, &key);
         return Ok(Step::Idle);
@@ -2526,7 +3009,7 @@ pub async fn autoreply_turn(
         && !asked
         && incoming_is_stale(&incoming, now_ms())
     {
-        return stale_reply(&app, &account, &key, &name);
+        return stale_reply(&app, &account, &key, &name, identity);
     }
     if is_agent_backend(&settings.standin_backend) && !asked {
         if let Err(err) = crate::agents::ready(
@@ -2537,14 +3020,20 @@ pub async fn autoreply_turn(
             clear_active(&app, &account, &key);
             let reason = agent_error_text(err);
             let about = quote_incoming(&incoming);
-            log_skip(&app, &account, &key, &reason)?;
+            log_skip(&app, &account, &key, &reason, identity)?;
             notify_skip(&app, &account, &name, false, &about);
             return Ok(Step::Skip {
                 reason,
                 chat_name: name,
             });
         }
-        record_agent_run(&app, &account, &key)?;
+        if let Err(error) = record_agent_run(&app, &account, &key, identity) {
+            clear_active(&app, &account, &key);
+            if state.cancel.load(Ordering::Relaxed) || error == "identity_changed" {
+                return Ok(Step::Idle);
+            }
+            return Err(error);
+        }
     }
     let raw = if asked && is_agent_backend(&settings.standin_backend) {
         String::new()
@@ -2560,7 +3049,7 @@ pub async fn autoreply_turn(
                 }
                 let reason = err;
                 let about = quote_incoming(&incoming);
-                log_skip(&app, &account, &key, &reason)?;
+                log_skip(&app, &account, &key, &reason, identity)?;
                 notify_skip(&app, &account, &name, false, &about);
                 return Ok(Step::Skip {
                     reason,
@@ -2574,7 +3063,7 @@ pub async fn autoreply_turn(
         return Ok(Step::Idle);
     }
     if is_agent_backend(&settings.standin_backend) && incoming_is_stale(&incoming, now_ms()) {
-        return stale_reply(&app, &account, &key, &name);
+        return stale_reply(&app, &account, &key, &name, identity);
     }
     let lines: Vec<&str> = incoming
         .iter()
@@ -2585,7 +3074,8 @@ pub async fn autoreply_turn(
     // An agent backend is not asked again: a second run could repeat a tool action.
     if repairs_a_bad_decision(&settings.standin_backend)
         && matches!(decision, Verdict::Skip(Why::BadDecision))
-        && chat_armed(&app, &account, &key).unwrap_or(false)
+        && chat_armed(&app, &account, &key, armed_at, identity).unwrap_or(false)
+        && same_turn_settings(&settings, &settings::load(&app))
     {
         crate::dlog::log("stand-in: the answer was not a decision, asking once more");
         let repair = with_repair_nudge(&user);
@@ -2607,7 +3097,9 @@ pub async fn autoreply_turn(
     if state.cancel.load(Ordering::Relaxed) {
         return Ok(Step::Idle);
     }
-    if !chat_armed(&app, &account, &key)? {
+    if !chat_armed(&app, &account, &key, armed_at, identity)?
+        || !same_turn_settings(&settings, &settings::load(&app))
+    {
         return Ok(Step::Idle);
     }
     match decision {
@@ -2635,7 +3127,7 @@ pub async fn autoreply_turn(
                 Why::BadDecision => decision_reason(&about),
                 other => other.text(),
             };
-            log_skip(&app, &account, &key, &reason)?;
+            log_skip(&app, &account, &key, &reason, identity)?;
             if why == Why::BadDecision {
                 crate::notify::show_for_account(
                     &app,
@@ -2660,14 +3152,22 @@ pub async fn autoreply_turn(
     }
 }
 
-fn chat_armed(app: &AppHandle, account: &str, key: &str) -> Result<bool, String> {
+fn chat_armed(
+    app: &AppHandle,
+    account: &str,
+    key: &str,
+    armed_at: u64,
+    identity: [u8; 32],
+) -> Result<bool, String> {
     let state = app.state::<AutoreplyState>();
     let _gate = state.gate.lock().unwrap_or_else(|err| err.into_inner());
-    let store = load_store(&state_path(&data_root(app)?, account)?);
-    Ok(store
-        .chats
-        .get(key)
-        .is_some_and(|row| row.status == "armed"))
+    require_account(app, account)?;
+    let store = load_store(&state_path(&data_root(app)?, account)?)?;
+    Ok(store.identity == Some(identity)
+        && store
+            .chats
+            .get(key)
+            .is_some_and(|row| row.status == "armed" && row.armed_at_ms == armed_at))
 }
 
 fn clear_active(app: &AppHandle, account: &str, chat: &str) {
@@ -2675,15 +3175,22 @@ fn clear_active(app: &AppHandle, account: &str, chat: &str) {
     let mut active = state.active.lock().unwrap_or_else(|err| err.into_inner());
     if active
         .as_ref()
-        .is_some_and(|(owner, key)| owner == account && key == chat)
+        .is_some_and(|turn| turn.account == account && turn.chat == chat)
     {
         *active = None;
     }
 }
 
-fn log_skip(app: &AppHandle, account: &str, chat: &str, reason: &str) -> Result<(), String> {
+fn log_skip(
+    app: &AppHandle,
+    account: &str,
+    chat: &str,
+    reason: &str,
+    identity: [u8; 32],
+) -> Result<(), String> {
     let now = now_ms();
     with_store(app, account, |store| {
+        require_store_identity(store, identity)?;
         if let Some(row) = store.chats.get_mut(chat) {
             push_log(row, "skipped", reason, now);
         }
@@ -2691,10 +3198,16 @@ fn log_skip(app: &AppHandle, account: &str, chat: &str, reason: &str) -> Result<
     })
 }
 
-fn stale_reply(app: &AppHandle, account: &str, key: &str, name: &str) -> Result<Step, String> {
+fn stale_reply(
+    app: &AppHandle,
+    account: &str,
+    key: &str,
+    name: &str,
+    identity: [u8; 32],
+) -> Result<Step, String> {
     clear_active(app, account, key);
     let reason = tr("The reply arrived too late.").into_owned();
-    log_skip(app, account, key, &reason)?;
+    log_skip(app, account, key, &reason, identity)?;
     crate::notify::show_for_account(
         app,
         &crate::accounts::window_label(account),
@@ -2707,9 +3220,21 @@ fn stale_reply(app: &AppHandle, account: &str, key: &str, name: &str) -> Result<
     })
 }
 
-fn record_agent_run(app: &AppHandle, account: &str, chat: &str) -> Result<(), String> {
+fn record_agent_run(
+    app: &AppHandle,
+    account: &str,
+    chat: &str,
+    identity: [u8; 32],
+) -> Result<(), String> {
     let now = now_ms();
+    let state = app.state::<AutoreplyState>();
     with_store(app, account, |store| {
+        if state.cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        if store.identity != Some(identity) {
+            return Err("identity_changed".into());
+        }
         if let Some(row) = store.chats.get_mut(chat) {
             row.agent_runs.push(now);
             let cutoff = now.saturating_sub(HOUR_MS);
@@ -2727,15 +3252,20 @@ fn record_agent_run(app: &AppHandle, account: &str, chat: &str) -> Result<(), St
 pub fn autoreply_record_outside_hours(
     window: tauri::Webview,
     app: AppHandle,
+    identity: String,
     chat_id: String,
     armed_at_ms: u64,
     incoming_tokens: Vec<String>,
 ) -> Result<(), String> {
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&identity)?;
     let Some(chat) = direct_chat(&chat_id) else {
         return Ok(());
     };
     with_store(&app, &account, |store| {
+        if store.identity != Some(identity) {
+            return Err("identity_changed".into());
+        }
         if let Some((_, row)) = find_row(store, &chat) {
             if row.status == "armed"
                 && row.armed_at_ms == armed_at_ms
@@ -2750,9 +3280,57 @@ pub fn autoreply_record_outside_hours(
 }
 
 #[tauri::command(rename_all = "snake_case")]
+pub fn autoreply_send_state(
+    window: tauri::Webview,
+    app: AppHandle,
+    identity: String,
+    chat_id: String,
+    turn_id: String,
+    armed_at_ms: u64,
+    action: String,
+) -> Result<bool, String> {
+    let account = account_of(&window)?;
+    let identity = identity_fingerprint(&identity)?;
+    let chat = direct_chat(&chat_id).ok_or("invalid_chat")?;
+    if action == "reserve" {
+        let settings = settings::load(&app);
+        if !settings.standin_enabled {
+            return Ok(false);
+        }
+        let state = app.state::<AutoreplyState>();
+        let _gate = state.gate.lock().unwrap_or_else(|err| err.into_inner());
+        require_account(&app, &account)?;
+        let path = state_path(&data_root(&app)?, &account)?;
+        let mut store = load_store(&path)?;
+        require_store_identity(&store, identity)?;
+        let acknowledged = ack_covers(&store, &settings.standin_backend);
+        let Some((_, row)) = find_row(&mut store, &chat) else {
+            return Ok(false);
+        };
+        if (row.reply_mode != "canned" && !acknowledged)
+            || !reserve_send(row, armed_at_ms, &turn_id)
+        {
+            return Ok(false);
+        }
+        save_send_reservation(&path, &store)?;
+        Ok(true)
+    } else if action == "not_started" || action == "uncertain" {
+        with_store(&app, &account, |store| {
+            require_store_identity(store, identity)?;
+            Ok(find_row(store, &chat)
+                .is_some_and(|(_, row)| finish_send(row, &turn_id, action == "not_started")))
+        })
+    } else {
+        Err("invalid_action".into())
+    }
+}
+
+#[tauri::command(rename_all = "snake_case")]
+#[allow(clippy::too_many_arguments)] // Tauri exposes the existing invoke fields separately.
 pub fn autoreply_record_sent(
     window: tauri::Webview,
     app: AppHandle,
+    identity: String,
     chat_id: String,
     turn_id: String,
     msg_token: String,
@@ -2760,14 +3338,19 @@ pub fn autoreply_record_sent(
     text: String,
 ) -> Result<(), String> {
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&identity)?;
     let Some(chat) = direct_chat(&chat_id) else {
         return Ok(());
     };
     let now = now_ms();
     with_store(&app, &account, |store| {
+        if store.identity != Some(identity) {
+            return Err("identity_changed".into());
+        }
         let Some((_, row)) = find_row(store, &chat) else {
             return Ok(());
         };
+        finish_send(row, &turn_id, true);
         remember_token(row, &msg_token);
         remember_answered(row, incoming_tokens.into_iter().flatten());
         if turn_id.starts_with("canned-") {
@@ -2783,39 +3366,64 @@ pub fn autoreply_record_sent(
     })
 }
 
+fn pause_self_for_generation(row: &mut ChatRow, armed_at_ms: Option<u64>, now: u64) -> bool {
+    if armed_at_ms.is_some_and(|armed_at| armed_at != row.armed_at_ms)
+        || (row.status != "armed"
+            && !(row.status == "paused"
+                && row.pause_reason == "delivery"
+                && row.pending_send.is_some()))
+    {
+        return false;
+    }
+    row.status = "paused".into();
+    row.pause_reason = "self".into();
+    push_log(row, "paused", "self", now);
+    true
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub fn autoreply_pause_self(
     window: tauri::Webview,
     app: AppHandle,
+    expected_identity: String,
     chat_id: String,
+    armed_at_ms: Option<u64>,
 ) -> Result<Snapshot, String> {
     let account = account_of(&window)?;
+    let identity = identity_fingerprint(&expected_identity)?;
     let Some(chat) = direct_chat(&chat_id) else {
-        return snapshot_of(&app, &account);
+        return snapshot_for_identity(&app, &account, identity);
     };
     let now = now_ms();
-    let (name, key, changed) = with_store(&app, &account, |store| {
+    let (name, _key, changed) = with_store(&app, &account, |store| {
+        require_store_identity(store, identity)?;
         let Some((key, row)) = find_row(store, &chat) else {
             return Ok((String::new(), String::new(), false));
         };
-        if row.status != "armed" {
+        if !pause_self_for_generation(row, armed_at_ms, now) {
             return Ok((row.name.clone(), key, false));
         }
-        row.status = "paused".into();
-        row.pause_reason = "self".into();
-        push_log(row, "paused", "self", now);
+        cancel_if(&app, &account, &key);
         Ok((row.name.clone(), key, true))
     })?;
     if changed {
-        if !key.is_empty() {
-            cancel_if(&app, &account, &key);
-        }
         notify_skip(&app, &account, &name, true, "");
     }
-    snapshot_of(&app, &account)
+    snapshot_for_identity(&app, &account, identity)
 }
 
 pub fn push_prefs(app: &AppHandle, settings: &Settings) {
+    {
+        let state = app.state::<AutoreplyState>();
+        let _gate = state.gate.lock().unwrap_or_else(|err| err.into_inner());
+        let active = state.active.lock().unwrap_or_else(|err| err.into_inner());
+        if active
+            .as_ref()
+            .is_some_and(|turn| !same_turn_settings(&turn.settings, settings))
+        {
+            state.cancel.store(true, Ordering::Relaxed);
+        }
+    }
     let grok_host = crate::agents::status(app).grok_host;
     let agent = crate::agents::is_agent(&settings.standin_backend);
     for (label, view) in app.webviews() {
@@ -2826,7 +3434,10 @@ pub fn push_prefs(app: &AppHandle, settings: &Settings) {
             .and_then(|account| {
                 let root = data_root(app).ok()?;
                 let path = state_path(&root, account).ok()?;
-                Some(ack_covers(&load_store(&path), &settings.standin_backend))
+                Some(ack_covers(
+                    &load_store(&path).ok()?,
+                    &settings.standin_backend,
+                ))
             })
             .unwrap_or(false);
         let payload = serde_json::json!({
@@ -2850,6 +3461,412 @@ pub fn push_prefs(app: &AppHandle, settings: &Settings) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delivery_reservation_survives_restart_and_respects_other_pauses() {
+        let mut row = ChatRow {
+            status: "armed".into(),
+            armed_at_ms: 42,
+            ..Default::default()
+        };
+        assert!(reserve_send(&mut row, 42, "turn-123"));
+        let mut restored: ChatRow =
+            serde_json::from_slice(&serde_json::to_vec(&row).unwrap()).unwrap();
+        assert_eq!(restored.pause_reason, "delivery");
+        assert!(!reserve_send(&mut restored, 42, "turn-124"));
+        assert!(finish_send(&mut restored, "turn-123", false));
+        assert_eq!(restored.status, "paused");
+        assert!(finish_send(&mut row, "turn-123", true));
+        assert_eq!(row.status, "armed");
+        assert!(reserve_send(&mut row, 42, "turn-125"));
+        row.pause_reason = "self".into();
+        assert!(finish_send(&mut row, "turn-125", true));
+        assert_eq!(row.status, "paused");
+        assert_eq!(row.pause_reason, "self");
+    }
+
+    #[test]
+    fn an_old_human_pause_cannot_override_a_new_resume() {
+        let mut row = ChatRow {
+            status: "armed".into(),
+            armed_at_ms: 43,
+            ..Default::default()
+        };
+        assert!(!pause_self_for_generation(&mut row, Some(42), 44));
+        assert_eq!(row.status, "armed");
+        assert!(pause_self_for_generation(&mut row, Some(43), 45));
+        assert_eq!(row.pause_reason, "self");
+    }
+
+    #[test]
+    fn recovery_copy_keeps_a_pending_delivery_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let mut store = Store::default();
+        let mut row = ChatRow {
+            status: "armed".into(),
+            armed_at_ms: 42,
+            ..Default::default()
+        };
+        store.chats.insert("1@c.us".into(), row.clone());
+        save_store(&path, &store).unwrap();
+        assert!(reserve_send(&mut row, 42, "turn-123"));
+        store.chats.insert("1@c.us".into(), row);
+        save_send_reservation(&path, &store).unwrap();
+        std::fs::write(&path, b"broken").unwrap();
+        let recovered = load_store(&path).unwrap();
+        assert_eq!(recovered.chats["1@c.us"].pause_reason, "delivery");
+        assert!(recovered.chats["1@c.us"].pending_send.is_some());
+    }
+
+    #[test]
+    fn corrupt_standin_state_and_backup_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let backup = crate::jsonfile::backup_path(&path);
+        std::fs::write(&path, b"broken state").unwrap();
+        std::fs::write(&backup, b"broken backup").unwrap();
+        let result = load_store(&path).map(|_| ());
+        assert_eq!(result, Err("standin_storage_corrupt".into()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"broken state");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"broken backup");
+        assert_eq!(
+            std::fs::read(dir.path().join("state.json.corrupt")).unwrap(),
+            b"broken state"
+        );
+    }
+
+    #[test]
+    fn cancelling_api_attempt_prevents_fallback_requests() {
+        let cancelled = AtomicBool::new(false);
+        let mut calls = 0;
+        let result =
+            tauri::async_runtime::block_on(complete_api_with_fallback(&cancelled, |_, _| {
+                calls += 1;
+                cancelled.store(true, Ordering::Relaxed);
+                std::future::ready(Err("llm_rejected"))
+            }));
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+
+        let mut calls = 0;
+        let result =
+            tauri::async_runtime::block_on(complete_api_with_fallback(&cancelled, |_, _| {
+                calls += 1;
+                std::future::ready(Ok("reply".into()))
+            }));
+        assert!(result.is_err());
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn api_fallback_still_retries_rejected_requests_when_active() {
+        let cancelled = AtomicBool::new(false);
+        let mut calls = Vec::new();
+        let result = tauri::async_runtime::block_on(complete_api_with_fallback(
+            &cancelled,
+            |tokens, schema| {
+                calls.push((tokens, schema));
+                std::future::ready(if calls.len() == 1 {
+                    Err("llm_rejected")
+                } else {
+                    Ok("reply".into())
+                })
+            },
+        ));
+        assert_eq!(result.unwrap(), "reply");
+        assert_eq!(calls, vec![(8192, true), (8192, false)]);
+    }
+
+    #[test]
+    fn identity_binding_pauses_legacy_and_relinked_rules_without_deleting_them() {
+        let mut store = Store {
+            privacy_ack: true,
+            privacy_backend: "hermes".into(),
+            ..Default::default()
+        };
+        store.chats.insert(
+            "123@c.us".into(),
+            ChatRow {
+                status: "armed".into(),
+                armed_at_ms: 10,
+                canned_text: "Personal reply".into(),
+                ..Default::default()
+            },
+        );
+        assert!(bind_identity(&mut store, [1; 32], 20));
+        assert_eq!(store.chats["123@c.us"].status, "paused");
+        assert_eq!(store.chats["123@c.us"].pause_reason, "identity");
+        assert_eq!(store.chats["123@c.us"].canned_text, "Personal reply");
+        assert!(!store.privacy_ack);
+        store.chats.get_mut("123@c.us").unwrap().status = "armed".into();
+        assert!(!bind_identity(&mut store, [1; 32], 30));
+        assert_eq!(store.chats["123@c.us"].status, "armed");
+        assert!(bind_identity(&mut store, [2; 32], 40));
+        assert!(store.chats.is_empty());
+        assert!(!store.privacy_ack);
+        assert!(bind_identity(&mut store, [1; 32], 50));
+        assert_eq!(store.chats["123@c.us"].status, "paused");
+        assert_eq!(store.chats["123@c.us"].armed_at_ms, 40);
+        assert_eq!(store.chats["123@c.us"].canned_text, "Personal reply");
+    }
+
+    #[test]
+    fn relinked_rules_survive_reload_without_crossing_logins() {
+        let mut store = Store::default();
+        bind_identity(&mut store, [1; 32], 1);
+        store.chats.insert(
+            "123@c.us".into(),
+            ChatRow {
+                status: "armed".into(),
+                canned_text: "first private reply".into(),
+                ..Default::default()
+            },
+        );
+        bind_identity(&mut store, [2; 32], 10);
+        assert!(store.chats.is_empty());
+        assert_eq!(
+            require_store_identity(&store, [1; 32]),
+            Err("identity_changed".into())
+        );
+        store.chats.insert(
+            "123@c.us".into(),
+            ChatRow {
+                status: "armed".into(),
+                canned_text: "second private reply".into(),
+                ..Default::default()
+            },
+        );
+        let mut store: Store =
+            serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
+        bind_identity(&mut store, [1; 32], 20);
+        assert_eq!(store.chats["123@c.us"].canned_text, "first private reply");
+        assert_eq!(store.chats["123@c.us"].status, "paused");
+        bind_identity(&mut store, [2; 32], 30);
+        assert_eq!(store.chats["123@c.us"].canned_text, "second private reply");
+        assert_eq!(store.chats["123@c.us"].status, "paused");
+    }
+
+    #[test]
+    fn chat_instruction_files_follow_the_original_login_and_are_removed_with_profile() {
+        let root =
+            std::env::temp_dir().join(format!("whatrust-standin-doc-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let owners = root.join("owners");
+        let first =
+            crate::transcript_store::storage_for_identity(&owners, "default", [1; 32]).unwrap();
+        let old = chat_doc_path(&root, &first, "123@c.us").unwrap();
+        write_doc(&old, "private first login").unwrap();
+        let second =
+            crate::transcript_store::storage_for_identity(&owners, "default", [2; 32]).unwrap();
+        let other = chat_doc_path(&root, &second, "123@c.us").unwrap();
+        assert_ne!(old, other);
+        assert_eq!(read_doc(&other, "empty"), "empty");
+        write_doc(&other, "private second login").unwrap();
+        assert_eq!(read_doc(&old, "empty"), "private first login");
+        let untouched = chat_doc_path(&root, "acct-1", "123@c.us").unwrap();
+        write_doc(&untouched, "other profile").unwrap();
+        remove_chat_docs(&root.join("chats"), "default").unwrap();
+        assert!(!old.exists() && !other.exists());
+        assert!(untouched.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn failed_instruction_cleanup_preserves_the_original_owner() {
+        let root = tempfile::tempdir().unwrap();
+        let owners = root.path().join("owners");
+        let first =
+            crate::transcript_store::storage_for_identity(&owners, "default", [1; 32]).unwrap();
+        let chats = root.path().join("chats");
+        std::fs::create_dir_all(&chats).unwrap();
+        // A non-directory at the account path makes directory removal fail on
+        // all supported platforms without depending on filesystem permissions.
+        std::fs::write(chats.join("default"), b"private").unwrap();
+        assert!(remove_docs_and_owner(root.path(), "default").is_err());
+        let second =
+            crate::transcript_store::storage_for_identity(&owners, "default", [2; 32]).unwrap();
+        assert_ne!(first, second);
+        assert!(owners.join("default.owner.json").exists());
+    }
+
+    #[test]
+    fn lid_promotion_preserves_rules_and_instruction_namespace() {
+        let lid = [1; 32];
+        let phone = [2; 32];
+        let mut store = Store {
+            identity: Some(lid),
+            ..Default::default()
+        };
+        store.chats.insert(
+            "123@c.us".into(),
+            ChatRow {
+                status: "armed".into(),
+                canned_text: "keep me".into(),
+                ..Default::default()
+            },
+        );
+        assert!(promote_legacy_lid(&mut store, phone, lid, 100));
+        assert_eq!(store.identity, Some(phone));
+        assert_eq!(store.doc_identity, Some(lid));
+        assert_eq!(store.chats["123@c.us"].canned_text, "keep me");
+        assert_eq!(store.chats["123@c.us"].status, "paused");
+        bind_identity(&mut store, [3; 32], 200);
+        bind_identity(&mut store, phone, 300);
+        assert_eq!(store.doc_identity, Some(lid));
+        assert_eq!(store.chats["123@c.us"].canned_text, "keep me");
+    }
+
+    #[test]
+    fn lid_promotion_never_overwrites_existing_phone_rules() {
+        let lid = [1; 32];
+        let phone = [2; 32];
+        let mut store = Store {
+            identity: Some(lid),
+            ..Default::default()
+        };
+        store.chats.insert(
+            "123@c.us".into(),
+            ChatRow {
+                canned_text: "lid rules".into(),
+                ..Default::default()
+            },
+        );
+        let mut existing = SavedRules::default();
+        existing.chats.insert(
+            "123@c.us".into(),
+            ChatRow {
+                canned_text: "phone rules".into(),
+                ..Default::default()
+            },
+        );
+        store.profiles.insert(profile_key(phone), existing);
+        assert!(!promote_legacy_lid(&mut store, phone, lid, 100));
+        bind_identity(&mut store, phone, 100);
+        assert_eq!(store.chats["123@c.us"].canned_text, "phone rules");
+        assert_eq!(
+            store.profiles[&profile_key(lid)].chats["123@c.us"].canned_text,
+            "lid rules"
+        );
+    }
+
+    #[test]
+    fn first_binding_for_a_new_profile_does_not_pause_future_rules() {
+        let mut store = Store::default();
+        assert!(bind_identity(&mut store, [1; 32], 10));
+        assert!(store.chats.is_empty());
+        assert!(!bind_identity(&mut store, [1; 32], 20));
+    }
+
+    #[test]
+    fn old_agent_confirmation_does_not_cover_the_tool_limit_notice() {
+        let mut store: Store =
+            serde_json::from_str(r#"{"privacy_ack":true,"privacy_backend":"hermes","chats":{}}"#)
+                .unwrap();
+        assert!(!ack_covers(&store, "hermes"));
+        assert!(ack_covers(&store, "api"));
+        store.privacy_agent_notice_version = AGENT_NOTICE_VERSION;
+        assert!(ack_covers(&store, "hermes"));
+        assert!(!ack_covers(&store, "grok_bot"));
+        store.privacy_ack = false;
+        assert!(!ack_covers(&store, "hermes"));
+    }
+
+    #[test]
+    fn changing_agent_access_invalidates_and_cancels_the_old_turn() {
+        let state = AutoreplyState::default();
+        *state.active.lock().unwrap() = Some(ActiveTurn {
+            account: "default".into(),
+            chat: "123@c.us".into(),
+            settings: Settings::default(),
+        });
+        let mut row = ChatRow {
+            status: "armed".into(),
+            access: "full".into(),
+            armed_at_ms: 100,
+            ..Default::default()
+        };
+        assert!(change_access(&mut row, "memory", 100));
+        cancel_active(&state, "default", "123@c.us");
+        assert_eq!(row.armed_at_ms, 101);
+        assert!(state.cancel.load(Ordering::Relaxed));
+        assert!(!change_access(&mut row, "memory", 200));
+        assert_eq!(row.armed_at_ms, 101);
+    }
+
+    #[test]
+    fn queued_turn_requires_the_same_enabled_backend_and_model() {
+        let original = Settings {
+            standin_enabled: true,
+            standin_backend: "hermes".into(),
+            ..Default::default()
+        };
+        let mut current = original.clone();
+        assert!(same_turn_settings(&original, &current));
+        current.theme = "dark".into();
+        assert!(same_turn_settings(&original, &current));
+        current.standin_enabled = false;
+        assert!(!same_turn_settings(&original, &current));
+        current.standin_enabled = true;
+        current.standin_backend = "grok_bot".into();
+        assert!(!same_turn_settings(&original, &current));
+        current = original.clone();
+        current.standin_hermes_url = "http://127.0.0.1:8642".into();
+        assert!(!same_turn_settings(&original, &current));
+        current = original.clone();
+        current.ai_provider = "anthropic".into();
+        assert!(!same_turn_settings(&original, &current));
+    }
+
+    #[test]
+    fn rotating_an_agent_secret_cancels_only_that_backend() {
+        let state = AutoreplyState::default();
+        *state.active.lock().unwrap() = Some(ActiveTurn {
+            account: "default".into(),
+            chat: "123@c.us".into(),
+            settings: Settings {
+                standin_backend: "hermes".into(),
+                ..Default::default()
+            },
+        });
+        cancel_backend(&state, "grok_bot");
+        assert!(!state.cancel.load(Ordering::Relaxed));
+        cancel_backend(&state, "hermes");
+        assert!(state.cancel.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn removed_account_cannot_recreate_a_queued_chat_document() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let doc = dir.path().join("chats/acct-1/123@c.us.md");
+        let gate = Arc::new(std::sync::Mutex::new(()));
+        let exists = Arc::new(AtomicBool::new(true));
+        let removal = gate.lock().unwrap();
+        let worker_gate = gate.clone();
+        let worker_exists = exists.clone();
+        let worker_doc = doc.clone();
+        let worker = std::thread::spawn(move || {
+            with_live_account(
+                &worker_gate,
+                || {
+                    if worker_exists.load(Ordering::SeqCst) {
+                        Ok(())
+                    } else {
+                        Err("forbidden".into())
+                    }
+                },
+                || write_doc(&worker_doc, "private notes"),
+            )
+        });
+        exists.store(false, Ordering::SeqCst);
+        drop(removal);
+        assert_eq!(worker.join().unwrap(), Err("forbidden".into()));
+        assert!(!doc.exists());
+    }
 
     #[test]
     fn disclosure_overrides_a_draft_and_a_leak_does_not_send() {
@@ -3132,7 +4149,7 @@ mod tests {
             kind: "ptt".into(),
             text: "[Voice note transcript]: the gate code is 4412".into(),
         };
-        let missing = notes_missing_from(&[already.clone()], &notes);
+        let missing = notes_missing_from(std::slice::from_ref(&already), &notes);
         assert!(!missing.iter().any(|note| note.id.ends_with("_AAA")));
         assert!(missing.iter().any(|note| note.id.ends_with("_BBB")));
 
@@ -3200,7 +4217,7 @@ mod tests {
             from_me: false,
             text: "the spare key is under the mat".into(),
         };
-        assert!(!passage_shown(&[opening.clone()], &later));
+        assert!(!passage_shown(std::slice::from_ref(&opening), &later));
         let shown = VoiceNote {
             text: "the gate is at the front".into(),
             ..later.clone()
@@ -3367,12 +4384,14 @@ mod tests {
             .with_timezone(&chrono::Local);
         let minute = local.hour() * 60 + local.minute();
         let format_time = |m: u32| format!("{:02}:{:02}", (m % 1440) / 60, m % 60);
-        let mut row = ChatRow::default();
-        row.armed_at_ms = now.saturating_sub(1000);
-        row.canned_hours = Some(CannedHours {
-            start: format_time(minute + 1),
-            end: format_time(minute + 2),
-        });
+        let mut row = ChatRow {
+            armed_at_ms: now.saturating_sub(1000),
+            canned_hours: Some(CannedHours {
+                start: format_time(minute + 1),
+                end: format_time(minute + 2),
+            }),
+            ..Default::default()
+        };
         let message: ChatMessage = serde_json::from_value(
             serde_json::json!({"id":"incoming", "msg_token":"ABC", "timestamp_ms": now}),
         )
@@ -3434,9 +4453,11 @@ mod tests {
 
     #[test]
     fn canned_interval_uses_the_incoming_time_and_survives_serialization() {
-        let mut row = ChatRow::default();
-        row.reply_mode = "canned".into();
-        row.canned_sent_at = 10_000;
+        let row = ChatRow {
+            reply_mode: "canned".into(),
+            canned_sent_at: 10_000,
+            ..Default::default()
+        };
         let row: ChatRow = serde_json::from_str(&serde_json::to_string(&row).unwrap()).unwrap();
         assert!(canned_suppressed(
             row.canned_sent_at,
@@ -3475,14 +4496,18 @@ mod tests {
     #[test]
     fn the_run_cap_pauses_the_chat() {
         let now = 5_000_000_u64;
-        let mut row = ChatRow::default();
-        row.status = "armed".into();
-        row.agent_runs = (0..20).map(|i| now - (i as u64) * 1_000).collect();
+        let mut row = ChatRow {
+            status: "armed".into(),
+            agent_runs: (0..20).map(|i| now - (i as u64) * 1_000).collect(),
+            ..Default::default()
+        };
         assert!(pause_for_agent_cap(&mut row, now, 20));
         assert_eq!(row.status, "paused");
         assert_eq!(row.pause_reason, "agent");
-        let mut under = ChatRow::default();
-        under.agent_runs = (0..19).map(|i| now - (i as u64) * 1_000).collect();
+        let mut under = ChatRow {
+            agent_runs: (0..19).map(|i| now - (i as u64) * 1_000).collect(),
+            ..Default::default()
+        };
         assert!(!pause_for_agent_cap(&mut under, now, 20));
         assert!(under.status.is_empty());
     }

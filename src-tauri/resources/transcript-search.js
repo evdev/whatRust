@@ -45,7 +45,16 @@
 
   let launcher, launchButton, nativeField;
   let dialog, title, closeButton, input, status, hits;
-  let timer, generation = 0;
+  let timer, generation = 0, searchContext;
+
+  function identity() {
+    if (typeof root.__wrMediaAccountIdentity !== "function") return null;
+    try { return root.__wrMediaAccountIdentity() || ""; } catch (_) { return ""; }
+  }
+
+  function currentContext() {
+    return !!searchContext && !root.__whatrustLocked && root.WPP === searchContext.wpp && identity() === searchContext.identity;
+  }
 
   function L(pt, en) {
     return root.__WR_LANG === "en" ? en : pt;
@@ -160,10 +169,12 @@
     if (root.__whatrustLocked || !doc.querySelector("#side, #pane-side, #main")) return false;
     if (!dialog) buildDialog();
     if (dialog.open) {
+      if (!currentContext()) { closeSearch(); return false; }
       input.focus();
       return true;
     }
     const query = nativeField?.isConnected ? (nativeField.value ?? nativeField.textContent) : "";
+    searchContext = { wpp: root.WPP, identity: identity() };
     input.value = Array.from((query || "").trim()).slice(0, 160).join("");
     dialog.showModal();
     input.focus();
@@ -174,6 +185,7 @@
   function closeSearch() {
     clearTimeout(timer);
     generation++;
+    searchContext = null;
     if (!dialog) return;
     input.value = "";
     hits.replaceChildren();
@@ -182,6 +194,7 @@
   }
 
   function updateSearch() {
+    if (!currentContext()) { closeSearch(); return; }
     clearTimeout(timer);
     const request = ++generation;
     const query = input.value.trim();
@@ -193,10 +206,15 @@
     status.textContent = L("Buscando…", "Searching…");
     timer = setTimeout(async () => {
       try {
-        const results = await root.__TAURI__.core.invoke("search_transcripts", { query });
-        if (request === generation && dialog.open) renderResults(results);
+        const results = typeof root.__wrVoiceInvoke === "function"
+          ? await root.__wrVoiceInvoke("search_transcripts", { query })
+          : await root.__TAURI__.core.invoke("search_transcripts", { query });
+        if (request !== generation || !dialog.open) return;
+        if (!currentContext()) { closeSearch(); return; }
+        renderResults(results);
       } catch (error) {
         if (request !== generation || !dialog.open) return;
+        if (!currentContext()) { closeSearch(); return; }
         if (error === "locked") closeSearch();
         else status.textContent = L("Não foi possível buscar nas transcrições.", "Could not search transcripts.");
       }
@@ -234,12 +252,14 @@
         chat.className = "chat";
         meta.append(chat);
       }
-      if (hit.at_ms) meta.append(" · " + formatDate.format(hit.at_ms));
+      const at = Number(hit.at_ms);
+      if (Number.isFinite(at) && at > 0 && at <= 8.64e15) meta.append(" · " + formatDate.format(at));
       const preview = element("span");
       preview.className = "preview";
       preview.append(hit.before, element("mark", hit.matched), hit.after);
       button.append(meta, preview);
       button.addEventListener("click", () => {
+        if (!currentContext()) { closeSearch(); return; }
         closeSearch();
         root.__whatrustJumpToMessage(hit.id, hit.chat);
       });
@@ -249,6 +269,7 @@
   }
 
   root.__whatrustCloseTranscriptSearch = closeSearch;
+  root.setInterval(() => { if (dialog?.open && !currentContext()) closeSearch(); }, 1000);
   const previousRelang = root.__wrRelang;
   root.__wrRelang = () => {
     previousRelang?.();

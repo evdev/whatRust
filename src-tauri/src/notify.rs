@@ -25,6 +25,13 @@ pub enum Source {
     Test,
 }
 
+pub struct RecoveryScope<'a> {
+    pub label: &'a str,
+    pub login: &'a str,
+    pub lock_generation: u64,
+    pub gap: u64,
+}
+
 #[derive(Clone, Serialize)]
 pub struct Notice {
     pub id: String,
@@ -55,12 +62,31 @@ pub struct Recent {
 struct Inner {
     delivered: HashMap<String, (String, Instant)>,
     coverage: HashMap<String, VecDeque<(String, Instant)>>,
-    seen: HashMap<(String, String), Instant>,
+    seen: HashMap<(String, String), Seen>,
     native: HashSet<String>,
     privacy: HashMap<String, bool>,
     records: VecDeque<Notice>,
     #[cfg(windows)]
     toasts: HashMap<String, windows::UI::Notifications::ToastNotification>,
+}
+
+struct Seen {
+    at: Instant,
+    pending: bool,
+    event_id: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Reservation {
+    New,
+    Pending,
+    Submitted,
+}
+
+pub enum Submission {
+    Complete(bool),
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Pending(std::sync::mpsc::Receiver<bool>),
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
 pub fn event_id() -> String {
@@ -75,6 +101,11 @@ impl Recent {
             .insert(label.to_owned(), masked);
     }
 
+    /// A newly navigated account page must establish its own privacy state.
+    pub fn reset_privacy(&self, label: &str) {
+        crate::lock::guard(&self.inner).privacy.remove(label);
+    }
+
     pub fn privacy_masked(&self, label: &str) -> bool {
         crate::lock::guard(&self.inner)
             .privacy
@@ -86,6 +117,11 @@ impl Recent {
     pub fn epoch(&self) -> u64 {
         self.generation.load(Ordering::SeqCst)
     }
+    fn invalidate_recovery_reservations(&self) {
+        crate::lock::guard(&self.inner)
+            .seen
+            .retain(|(_, identity), _| !identity.starts_with("recovered:"));
+    }
     #[cfg(any(windows, test))]
     fn cancel_pending(&self, label: &str, id: &str, identity: &str) {
         self.finish(label, id, identity, false);
@@ -95,18 +131,56 @@ impl Recent {
             n.reason = Some("locked".into());
         }
     }
-    fn reserve(&self, label: &str, identity: &str, now: Instant) -> bool {
+    fn reserve_outcome(
+        &self,
+        label: &str,
+        identity: &str,
+        now: Instant,
+        event_id: Option<&str>,
+    ) -> Reservation {
         let mut i = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        i.seen.retain(|_, t| now.duration_since(*t) <= DEDUP);
-        // Bound both memory and burst bookkeeping. IDs are not message content.
+        i.seen.retain(|(_, identity), entry| {
+            (entry.pending && identity.starts_with("recovered:"))
+                || now.saturating_duration_since(entry.at) <= DEDUP
+        });
+        if let Some(entry) = i.seen.get(&(label.into(), identity.into())) {
+            return if entry.pending {
+                Reservation::Pending
+            } else {
+                Reservation::Submitted
+            };
+        }
+        // Do not evict in-flight sends or recently submitted recovery reports:
+        // a retry must not launch a duplicate while its outcome is uncertain.
         if i.seen.len() >= 2048 {
-            i.seen.clear();
+            if let Some(oldest) = i
+                .seen
+                .iter()
+                .filter(|((_, identity), entry)| {
+                    !entry.pending && !identity.starts_with("recovered:")
+                })
+                .min_by_key(|(_, entry)| entry.at)
+                .map(|(key, _)| key.clone())
+            {
+                i.seen.remove(&oldest);
+            }
         }
-        if i.seen.contains_key(&(label.into(), identity.into())) {
-            return false;
+        if i.seen.len() >= 2048 {
+            return Reservation::Pending;
         }
-        i.seen.insert((label.into(), identity.into()), now);
-        true
+        i.seen.insert(
+            (label.into(), identity.into()),
+            Seen {
+                at: now,
+                pending: true,
+                event_id: event_id.map(str::to_owned),
+            },
+        );
+        Reservation::New
+    }
+    #[cfg(test)]
+    fn reserve(&self, label: &str, identity: &str, now: Instant) -> bool {
+        self.reserve_outcome(label, identity, now, None) == Reservation::New
     }
     pub fn notified_since(&self, label: &str, since: Instant) -> bool {
         self.inner
@@ -178,7 +252,7 @@ impl Recent {
             i.records.pop_front();
         }
     }
-    fn finish(&self, label: &str, id: &str, identity: &str, success: bool) {
+    fn finish(&self, label: &str, id: &str, identity: &str, success: bool) -> bool {
         let mut i = crate::lock::guard(&self.inner);
         let success = success && !i.records.iter().any(|r| r.id == id && r.status == "failed");
         let real_source = i
@@ -186,6 +260,16 @@ impl Recent {
             .iter()
             .find(|r| r.id == id)
             .is_none_or(|r| matches!(r.source, Source::Page | Source::WebView2));
+        let current_reservation = i
+            .seen
+            .get(&(label.into(), identity.into()))
+            .is_some_and(|seen| seen.event_id.as_deref().is_none_or(|event| event == id));
+        if success && current_reservation {
+            if let Some(seen) = i.seen.get_mut(&(label.into(), identity.into())) {
+                seen.pending = false;
+                seen.at = Instant::now();
+            }
+        }
         if success && real_source {
             let receipts = i.coverage.entry(label.into()).or_default();
             receipts.push_back((id.into(), Instant::now()));
@@ -198,7 +282,9 @@ impl Recent {
             if let Some(receipts) = i.coverage.get_mut(label) {
                 receipts.retain(|(key, _)| key != id);
             }
-            i.seen.remove(&(label.into(), identity.into()));
+            if current_reservation {
+                i.seen.remove(&(label.into(), identity.into()));
+            }
             if i.delivered.get(label).is_some_and(|(last, _)| last == id) {
                 i.delivered.remove(label);
             }
@@ -211,6 +297,7 @@ impl Recent {
                 Some("windows_rejected".into())
             };
         }
+        success
     }
     #[cfg_attr(not(windows), allow(dead_code))]
     fn lifecycle(&self, id: &str, status: &str) {
@@ -254,8 +341,20 @@ pub struct RecoveredChat {
 ///
 /// A group with six messages is one line, not six alerts, because the user was
 /// away for the whole span and only needs to know what to read now.
+#[cfg(test)]
 pub fn recovered_text(chats: &[RecoveredChat], shown: usize) -> Option<(String, String)> {
-    let total: u32 = chats.iter().map(|c| c.count).sum();
+    recovered_text_with_overflow(chats, shown, 0, 0)
+}
+
+fn recovered_text_with_overflow(
+    chats: &[RecoveredChat],
+    shown: usize,
+    extra_chats: usize,
+    extra_messages: u64,
+) -> Option<(String, String)> {
+    let total = chats.iter().fold(extra_messages, |total, chat| {
+        total.saturating_add(u64::from(chat.count))
+    });
     if total == 0 || chats.is_empty() {
         return None;
     }
@@ -287,7 +386,10 @@ pub fn recovered_text(chats: &[RecoveredChat], shown: usize) -> Option<(String, 
         })
         .collect();
     let mut body = named.join(" · ");
-    let hidden = chats.len().saturating_sub(shown);
+    let hidden = chats
+        .len()
+        .saturating_sub(shown)
+        .saturating_add(extra_chats);
     if hidden > 0 {
         body.push_str(&trf(" e mais {0} conversas", &[&hidden]));
     }
@@ -394,6 +496,29 @@ pub fn from_event(
     active: bool,
     muted: Option<bool>,
 ) {
+    let _ = from_event_scoped(
+        app, label, title, body, icon, source, identity, active, muted, None, None, false,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn from_event_scoped(
+    app: &AppHandle,
+    label: &str,
+    title: &str,
+    body: &str,
+    icon: Option<&str>,
+    source: Source,
+    identity: &str,
+    active: bool,
+    muted: Option<bool>,
+    login: Option<&str>,
+    lock_generation: Option<u64>,
+    confirm: bool,
+) -> Submission {
+    if !delivery_context_current(app, label, login, lock_generation) {
+        return Submission::Complete(false);
+    }
     #[cfg(windows)]
     let focused = crate::sessions::account_focused(app, label);
     #[cfg(not(windows))]
@@ -408,9 +533,10 @@ pub fn from_event(
     let s = crate::settings::load(app);
     let id = event_id();
     let r = app.state::<Recent>();
+    let epoch = r.epoch();
     // Per-account switch (issues #118, #103). Tests from Settings still show.
     let account_off = (source != Source::Test
-        && !crate::accounts::notifications_on(&crate::accounts::load(app), label))
+        && !account_notifications_allowed(crate::accounts::load_checked(app), label))
     .then_some("account_notifications_disabled");
     if let Some(reason) = account_off.or_else(|| {
         suppression(
@@ -428,10 +554,12 @@ pub fn from_event(
         if source == Source::WebView2 {
             crate::window::native_report(app, identity, "discard");
         }
-        return;
+        return Submission::Complete(reason != "locked");
     }
-    if !r.reserve(label, identity, Instant::now()) {
-        return;
+    match r.reserve_outcome(label, identity, Instant::now(), Some(&id)) {
+        Reservation::New => {}
+        Reservation::Pending => return Submission::Complete(false),
+        Reservation::Submitted => return Submission::Complete(true),
     }
     r.record(label, &id, source, "pending", None);
     let masked = source != Source::Test && r.privacy_masked(label);
@@ -441,29 +569,58 @@ pub fn from_event(
     let title = attributed_title(app, label, &title);
     let icon = icon.and_then(|b64| crate::notif_icon::store(app, b64));
     #[cfg(windows)]
-    windows_toast(
-        app,
-        &title,
-        &body,
-        icon,
-        Some(label.into()),
-        Some(Delivery {
-            label: label.into(),
-            id,
-            identity: identity.into(),
-            native: source == Source::WebView2,
-        }),
-        false,
-    );
+    {
+        let (sender, receiver) = if confirm {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            (Some(sender), Some(receiver))
+        } else {
+            (None, None)
+        };
+        windows_toast(
+            app,
+            &title,
+            &body,
+            icon,
+            Some(label.into()),
+            Some(Delivery {
+                label: label.into(),
+                id,
+                identity: identity.into(),
+                native: source == Source::WebView2,
+                login: login.map(str::to_owned),
+                lock_generation,
+                epoch,
+            }),
+            false,
+            sender,
+        );
+        receiver
+            .map(Submission::Pending)
+            .unwrap_or(Submission::Complete(true))
+    }
     #[cfg(not(windows))]
     {
-        r.finish(
-            label,
-            &id,
-            identity,
-            os_notify(app, &title, &body, icon.as_deref()),
-        );
+        let _ = confirm;
+        let submitted = crate::lock::is_unlocked(app)
+            && r.epoch() == epoch
+            && delivery_context_current(app, label, login, lock_generation)
+            && os_notify(app, &title, &body, icon.as_deref());
+        let submitted = r.finish(label, &id, identity, submitted);
+        Submission::Complete(submitted)
     }
+}
+
+fn delivery_context_current(
+    app: &AppHandle,
+    label: &str,
+    login: Option<&str>,
+    lock_generation: Option<u64>,
+) -> bool {
+    lock_generation
+        .is_none_or(|generation| crate::lock::require_generation(app, generation).is_ok())
+        && login.is_none_or(|identity| {
+            crate::scheduled_messages::view_matches_identity(app, label, identity)
+        })
 }
 fn redact_notice<'a>(
     masked: bool,
@@ -504,6 +661,13 @@ fn attributed_title(app: &AppHandle, label: &str, title: &str) -> String {
     title.into()
 }
 
+fn account_notifications_allowed(
+    accounts: Result<crate::accounts::AccountsFile, String>,
+    label: &str,
+) -> bool {
+    accounts.is_ok_and(|accounts| crate::accounts::notifications_on(&accounts, label))
+}
+
 pub fn unread_increased(app: &AppHandle, label: &str, n: u32) {
     let app = app.clone();
     let label = label.to_string();
@@ -540,59 +704,80 @@ pub fn unread_increased(app: &AppHandle, label: &str, n: u32) {
 /// window" suppressions do not apply the way they do to a live arrival: the
 /// point is to tell the user what they missed while they were away. Quiet
 /// hours, a locked app and notifications off still win.
-pub fn recovered(app: &AppHandle, label: &str, chats: &[RecoveredChat], scope: u64) -> bool {
-    let Some((title, body)) = recovered_text(chats, 6) else {
-        return false;
+pub fn recovered(
+    app: &AppHandle,
+    scope: RecoveryScope<'_>,
+    chats: &[RecoveredChat],
+    extra_chats: usize,
+    extra_messages: u64,
+) -> Submission {
+    let RecoveryScope {
+        label,
+        login,
+        lock_generation,
+        gap,
+    } = scope;
+    let Some((title, body)) = recovered_text_with_overflow(chats, 6, extra_chats, extra_messages)
+    else {
+        return Submission::Complete(true);
     };
     let s = crate::settings::load(app);
     if !crate::lock::is_unlocked(app) {
         crate::dlog::log("notification: recovered summary suppressed (locked)");
-        return false;
+        return Submission::Complete(false);
     }
     if !s.notifications {
         crate::dlog::log("notification: recovered summary suppressed (notifications_disabled)");
-        return false;
+        return Submission::Complete(true);
     }
     if crate::settings::quiet_now(&s) {
         crate::dlog::log("notification: recovered summary suppressed (quiet_hours)");
-        return false;
+        return Submission::Complete(true);
     }
-    if !crate::accounts::notifications_on(&crate::accounts::load(app), label) {
+    let accounts = match crate::accounts::load_checked(app) {
+        Ok(accounts) => accounts,
+        Err(_) => return Submission::Complete(false),
+    };
+    if !account_notifications_allowed(Ok(accounts), label) {
         crate::dlog::log(
             "notification: recovered summary suppressed (account_notifications_disabled)",
         );
-        return false;
+        return Submission::Complete(true);
     }
     if app.state::<Recent>().privacy_masked(label) {
         // Same identity as the named summary, so a retried report does not
         // raise a second generic notice. The text carries no chat names.
-        from_event(
+        return from_event_scoped(
             app,
             label,
             tr("Novas mensagens").as_ref(),
             tr("Chegaram mensagens enquanto você estava offline.").as_ref(),
             None,
             Source::Recovered,
-            &format!("recovered:{scope}"),
+            &format!("recovered:{gap}"),
             false,
             None,
+            Some(login),
+            Some(lock_generation),
+            true,
         );
-        return true;
     }
     // One identity per gap. A retried report of the same outage is de-duplicated
     // by the usual 60 s window; the next outage has its own scope.
-    from_event(
+    from_event_scoped(
         app,
         label,
         &title,
         &body,
         None,
         Source::Recovered,
-        &format!("recovered:{scope}"),
+        &format!("recovered:{gap}"),
         false,
         None,
-    );
-    true
+        Some(login),
+        Some(lock_generation),
+        true,
+    )
 }
 
 pub fn visual_signal(
@@ -646,7 +831,7 @@ pub fn show_update(app: &AppHandle, title: &str, body: &str) {
         return;
     }
     #[cfg(windows)]
-    windows_toast(app, title, body, None, None, None, true);
+    windows_toast(app, title, body, None, None, None, true, None);
     #[cfg(not(windows))]
     show(app, title, body);
 }
@@ -655,11 +840,49 @@ pub fn show_for_account(app: &AppHandle, label: &str, title: &str, body: &str) {
         return;
     }
     #[cfg(windows)]
-    windows_toast(app, title, body, None, Some(label.into()), None, false);
+    windows_toast(
+        app,
+        title,
+        body,
+        None,
+        Some(label.into()),
+        None,
+        false,
+        None,
+    );
     #[cfg(not(windows))]
     {
         let _ = label;
         show(app, title, body);
+    }
+}
+
+/// Wait until the notification was submitted, so a durable reminder is not
+/// acknowledged while a Windows toast is still queued behind a lock change.
+pub fn show_for_account_confirmed(app: &AppHandle, label: &str, title: &str, body: &str) -> bool {
+    if !crate::lock::is_unlocked(app) {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        windows_toast(
+            app,
+            title,
+            body,
+            None,
+            Some(label.into()),
+            None,
+            false,
+            Some(tx),
+        );
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = label;
+        os_notify(app, title, body, None)
     }
 }
 pub fn show_with_icon(app: &AppHandle, title: &str, body: &str, icon: Option<&Path>) {
@@ -675,6 +898,7 @@ pub fn show_with_icon(app: &AppHandle, title: &str, body: &str, icon: Option<&Pa
         None,
         None,
         false,
+        None,
     );
     #[cfg(not(windows))]
     {
@@ -744,6 +968,21 @@ struct Delivery {
     id: String,
     identity: String,
     native: bool,
+    login: Option<String>,
+    lock_generation: Option<u64>,
+    epoch: u64,
+}
+
+#[cfg(windows)]
+fn delivery_scope_current(app: &AppHandle, delivery: Option<&Delivery>) -> bool {
+    delivery.is_none_or(|delivery| {
+        delivery_context_current(
+            app,
+            &delivery.label,
+            delivery.login.as_deref(),
+            delivery.lock_generation,
+        )
+    })
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -787,6 +1026,7 @@ fn clear_history_before_delivery(app: &AppHandle, generation: u64) {
 pub fn on_lock(app: &AppHandle) {
     let recent = app.state::<Recent>();
     recent.generation.fetch_add(1, Ordering::SeqCst);
+    recent.invalidate_recovery_reservations();
     #[cfg(windows)]
     {
         let generation = recent.epoch();
@@ -892,6 +1132,7 @@ fn native_report_if_needed(app: &AppHandle, id: &str, status: &str) {
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 fn windows_toast(
     app: &AppHandle,
     title: &str,
@@ -900,6 +1141,7 @@ fn windows_toast(
     account: Option<String>,
     delivery: Option<Delivery>,
     open_updates: bool,
+    completion: Option<std::sync::mpsc::Sender<bool>>,
 ) {
     use windows::{
         core::{IInspectable, HSTRING},
@@ -917,7 +1159,10 @@ fn windows_toast(
     let app = app.clone();
     let title = title.to_string();
     let body = body.to_string();
-    let epoch = app.state::<Recent>().epoch();
+    let epoch = delivery
+        .as_ref()
+        .map(|delivery| delivery.epoch)
+        .unwrap_or_else(|| app.state::<Recent>().epoch());
     let toast_key = delivery
         .as_ref()
         .map(|d| d.id.clone())
@@ -926,13 +1171,19 @@ fn windows_toast(
         let recent = app.state::<Recent>();
         let _gate = crate::lock::guard(&recent.delivery_gate);
         clear_history_before_delivery(&app, epoch);
-        if !crate::lock::is_unlocked(&app) || app.state::<Recent>().epoch() != epoch {
+        if !crate::lock::is_unlocked(&app)
+            || app.state::<Recent>().epoch() != epoch
+            || !delivery_scope_current(&app, delivery.as_ref())
+        {
             if let Some(d) = &delivery {
                 app.state::<Recent>()
                     .cancel_pending(&d.label, &d.id, &d.identity);
                 if d.native {
                     crate::window::native_report(&app, &d.identity, "discard");
                 }
+            }
+            if let Some(completion) = completion {
+                let _ = completion.send(false);
             }
             return;
         }
@@ -1024,7 +1275,10 @@ fn windows_toast(
                     Ok(())
                 }),
             )?;
-            if !crate::lock::is_unlocked(&app) || app.state::<Recent>().epoch() != epoch {
+            if !crate::lock::is_unlocked(&app)
+                || app.state::<Recent>().epoch() != epoch
+                || !delivery_scope_current(&app, delivery.as_ref())
+            {
                 return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
                     0x800704C7u32 as i32,
                 )));
@@ -1033,7 +1287,10 @@ fn windows_toast(
                 &app.config().identifier,
             ))?;
             notifier.Show(&toast)?;
-            if !crate::lock::is_unlocked(&app) || app.state::<Recent>().epoch() != epoch {
+            if !crate::lock::is_unlocked(&app)
+                || app.state::<Recent>().epoch() != epoch
+                || !delivery_scope_current(&app, delivery.as_ref())
+            {
                 let _ = notifier.Hide(&toast);
                 return Err(windows::core::Error::from_hresult(windows::core::HRESULT(
                     0x800704C7u32 as i32,
@@ -1044,8 +1301,10 @@ fn windows_toast(
             }
             Ok(toast)
         })();
+        let mut retained = false;
         if let Ok(toast) = &send {
-            let retired = {
+            let same_login = delivery_scope_current(&app, delivery.as_ref());
+            let (retired, kept) = {
                 let mut inner = crate::lock::guard(&recent.inner);
                 let retired = if inner.toasts.len() >= 100 {
                     inner
@@ -1057,19 +1316,37 @@ fn windows_toast(
                 } else {
                     None
                 };
-                if crate::lock::is_unlocked(&app) && recent.epoch() == epoch {
+                let kept = crate::lock::is_unlocked(&app) && recent.epoch() == epoch && same_login;
+                if kept {
                     inner.toasts.insert(toast_key, toast.clone());
                 }
-                retired
+                (retired, kept)
             };
             drop(retired); // Never release an external COM object while holding our state lock.
+            retained = kept;
+            if !kept {
+                if let Ok(notifier) = ToastNotificationManager::CreateToastNotifierWithId(
+                    &HSTRING::from(&app.config().identifier),
+                ) {
+                    let _ = notifier.Hide(toast);
+                }
+            }
         }
+        let mut submitted = send.is_ok()
+            && retained
+            && crate::lock::is_unlocked(&app)
+            && recent.epoch() == epoch
+            && delivery_scope_current(&app, delivery.as_ref());
         if let Some(d) = &delivery {
             let recent = app.state::<Recent>();
-            if !crate::lock::is_unlocked(&app) || recent.epoch() != epoch {
+            if !crate::lock::is_unlocked(&app)
+                || recent.epoch() != epoch
+                || !delivery_scope_current(&app, delivery.as_ref())
+            {
                 recent.cancel_pending(&d.label, &d.id, &d.identity);
+                submitted = false;
             } else {
-                recent.finish(&d.label, &d.id, &d.identity, send.is_ok());
+                submitted = recent.finish(&d.label, &d.id, &d.identity, submitted);
             }
             if d.native {
                 crate::window::native_report(
@@ -1091,12 +1368,121 @@ fn windows_toast(
         } else {
             "notification: Windows rejected delivery"
         });
+        if let Some(completion) = completion {
+            let _ = completion.send(submitted);
+        }
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recovery_retry_waits_for_pending_submission_and_ignores_old_callbacks() {
+        let recent = Recent::default();
+        let now = Instant::now();
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", now, Some("first")),
+            Reservation::New
+        );
+        assert_eq!(
+            recent.reserve_outcome(
+                "wa-a",
+                "recovered:1",
+                now + DEDUP + Duration::from_secs(1),
+                Some("retry")
+            ),
+            Reservation::Pending
+        );
+        assert!(recent.finish("wa-a", "first", "recovered:1", true));
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", Instant::now(), Some("retry")),
+            Reservation::Submitted
+        );
+        let later = Instant::now() + DEDUP + Duration::from_secs(1);
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", later, Some("second")),
+            Reservation::New
+        );
+        recent.finish("wa-a", "first", "recovered:1", false);
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", later, Some("third")),
+            Reservation::Pending
+        );
+        recent.finish("wa-a", "second", "recovered:1", false);
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", later, Some("third")),
+            Reservation::New
+        );
+    }
+
+    #[test]
+    fn lock_allows_recovery_to_retry_without_accepting_an_old_completion() {
+        let recent = Recent::default();
+        let now = Instant::now();
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", now, Some("old")),
+            Reservation::New
+        );
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "message:1", now, Some("other")),
+            Reservation::New
+        );
+        recent.invalidate_recovery_reservations();
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", now, Some("new")),
+            Reservation::New
+        );
+        recent.finish("wa-a", "old", "recovered:1", true);
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", now, Some("retry")),
+            Reservation::Pending
+        );
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "message:1", now, Some("retry")),
+            Reservation::Pending
+        );
+    }
+
+    #[test]
+    fn notification_bursts_do_not_evict_recent_recovery_receipts() {
+        let recent = Recent::default();
+        let now = Instant::now();
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", now, Some("recovery")),
+            Reservation::New
+        );
+        assert!(recent.finish("wa-a", "recovery", "recovered:1", true));
+        for index in 0..2050 {
+            let id = format!("message:{index}");
+            assert_eq!(
+                recent.reserve_outcome("wa-a", &id, now, Some(&id)),
+                Reservation::New
+            );
+            recent.finish("wa-a", &id, &id, true);
+        }
+        assert_eq!(
+            recent.reserve_outcome("wa-a", "recovered:1", Instant::now(), Some("retry")),
+            Reservation::Submitted
+        );
+    }
+
+    #[test]
+    fn unreadable_account_settings_cannot_enable_notifications() {
+        assert!(!account_notifications_allowed(
+            Err("unreadable".into()),
+            "wa-default"
+        ));
+        let mut accounts = crate::accounts::AccountsFile::default();
+        assert!(account_notifications_allowed(
+            Ok(accounts.clone()),
+            "wa-default"
+        ));
+        accounts.accounts[0].notifications = false;
+        assert!(!account_notifications_allowed(Ok(accounts), "wa-default"));
+    }
+
     #[test]
     fn privacy_redacts_native_notification_content() {
         let (title, body, icon) = redact_notice(true, "Alice", "Private text", Some("picture"));
@@ -1119,6 +1505,18 @@ mod tests {
         assert!(recent.privacy_masked("wa-b"));
         recent.set_privacy("wa-a", true);
         assert!(recent.privacy_masked("wa-a"));
+    }
+
+    #[test]
+    fn navigation_requires_privacy_to_be_reported_again() {
+        let recent = Recent::default();
+        recent.set_privacy("wa-a", false);
+        recent.set_privacy("wa-b", false);
+        recent.reset_privacy("wa-a");
+        assert!(recent.privacy_masked("wa-a"));
+        assert!(!recent.privacy_masked("wa-b"));
+        recent.set_privacy("wa-a", false);
+        assert!(!recent.privacy_masked("wa-a"));
     }
 
     #[test]
@@ -1310,6 +1708,15 @@ mod tests {
     }
 
     #[test]
+    fn recovery_totals_include_chats_beyond_the_detail_cap() {
+        let _lang = crate::i18n::set_lang_for_tests(crate::i18n::Lang::En);
+        let chats = [recovered("Ana", 2, 50), recovered("Bo", 1, 40)];
+        let (title, body) = recovered_text_with_overflow(&chats, 1, 10, 12).unwrap();
+        assert_eq!(title, "15 messages arrived while you were offline.");
+        assert_eq!(body, "Ana (2) and 11 more chats");
+    }
+
+    #[test]
     fn nothing_recovered_raises_nothing() {
         assert!(recovered_text(&[], 6).is_none());
         assert!(recovered_text(&[recovered("Ana", 0, 10)], 6).is_none());
@@ -1319,17 +1726,19 @@ mod tests {
     fn a_recovery_does_not_borrow_the_live_arrival_suppressions() {
         // A recovered message is old by definition. The "you are looking at the
         // window" rules must not drop it; quiet hours and a locked app still do.
-        let mut s = crate::settings::Settings::default();
-        s.notifications = true;
-        s.notify_when_focused = false;
-        s.notify_active_chat = false;
+        let mut s = crate::settings::Settings {
+            notifications: true,
+            notify_when_focused: false,
+            notify_active_chat: false,
+            quiet_hours: false,
+            ..Default::default()
+        };
         // Anchor the quiet window around the current minute so this assertion
         // does not depend on the clock.
-        s.quiet_hours = false;
         {
             use chrono::Timelike;
             let now = chrono::Local::now();
-            let minute = (now.hour() * 60 + now.minute()) as u32;
+            let minute = now.hour() * 60 + now.minute();
             let next = (minute + 1) % 1440;
             s.quiet_start = format!("{:02}:{:02}", minute / 60, minute % 60);
             s.quiet_end = format!("{:02}:{:02}", next / 60, next % 60);

@@ -2,6 +2,7 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { File } from "node:buffer";
 import vm from "node:vm";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -676,11 +677,15 @@ assert(bundle.includes('emit("chat.active_chat"'), "chat switches use the bundle
 const chatCalls = [];
 const acknowledgements = [];
 const sentResults = [];
+const sentErrors = [];
+let mentionMonitor;
 let failRead = false;
 const bridge = vm.createContext({
   setTimeout,
   clearTimeout,
+  setInterval(fn, ms) { if (ms === 5000) mentionMonitor = fn; return 1; },
   location: { origin: "https://web.whatsapp.com" },
+  __wrScheduleIdentity: () => "1555@c.us",
   WPP: {
     isReady: true,
     chat: {
@@ -694,12 +699,23 @@ const bridge = vm.createContext({
     },
   },
   __TAURI__: { core: { invoke(cmd, args) {
-    if (cmd === "mention_sent") sentResults.push([args.label, args.request, args.ok, args.confirmed]);
+    if (cmd === "mention_pending") return Promise.resolve(true);
+    if (cmd === "mention_sent") { sentResults.push([args.label, args.request, args.ok, args.confirmed]); sentErrors.push(args.error); }
     acknowledgements.push([cmd, args.request, args.ok]);
     return Promise.resolve();
   } } },
 });
 vm.runInContext(source, bridge, { filename: "mention.js" });
+const directMentionSend = bridge.__whatrustMentionSend;
+const directMentionChatAction = bridge.__whatrustMentionChatAction;
+const directMentionListen = bridge.__whatrustMentionListen;
+const directMentionVideo = bridge.__whatrustMentionVideo;
+const directMentionNextVoice = bridge.__whatrustMentionNextVoice;
+bridge.__whatrustMentionSend = (...args) => directMentionSend(...args, "1555@c.us");
+bridge.__whatrustMentionChatAction = (...args) => directMentionChatAction(...args, "1555@c.us");
+bridge.__whatrustMentionListen = (...args) => directMentionListen(...args, "1555@c.us");
+bridge.__whatrustMentionVideo = (...args) => directMentionVideo(...args, "1555@c.us");
+bridge.__whatrustMentionNextVoice = (...args) => directMentionNextVoice(...args, "1555@c.us");
 await bridge.__whatrustMentionChatAction("999@g.us", "read-1", "markIsRead");
 assert(JSON.stringify(chatCalls) === JSON.stringify([["read", "999@g.us"]]),
   "marking the alert's chat as read does not open the chat");
@@ -754,6 +770,130 @@ await new Promise((resolve) => setImmediate(resolve));
 assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-7", true, false]),
   "an unavailable lookup leaves the reaction submitted without showing a failure");
 
+bridge.WPP.whatsapp = { enums: { SendMsgResult: { OK: 1, ERROR_NETWORK: 2 } } };
+bridge.WPP.chat.generateMessageID = async () => "true_999@g.us_POPUPTEXT";
+bridge.WPP.chat.sendTextMessage = () => ({ sendMsgResult: { messageSendResult: 2 } });
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "hello", "mention-3", "text", "text-failed");
+await new Promise(resolve => setImmediate(resolve));
+assert(sentResults.at(-1)[1] === "text-failed" && sentResults.at(-1)[2] === false,
+  "a resolved WhatsApp text error keeps the reply open");
+bridge.WPP.chat.sendTextMessage = () => { throw new Error("unavailable"); };
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "hello", "mention-3", "text", "text-threw");
+await new Promise(resolve => setImmediate(resolve));
+assert(sentResults.at(-1)[1] === "text-threw" && sentResults.at(-1)[2] === false,
+  "a synchronous text error is reported to the popup");
+bridge.WPP.chat.sendTextMessage = async () => ({ id: "true_999@g.us_POPUPTEXT", ack: 1, sendMsgResult: { messageSendResult: 1 } });
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "hello", "mention-3", "text", "text-ok");
+await new Promise(resolve => setImmediate(resolve));
+assert(sentResults.at(-1)[1] === "text-ok" && sentResults.at(-1)[2] === true,
+  "a successful text result is confirmed");
+for (const result of [
+  undefined,
+  { id: "true_999@g.us_POPUPTEXT", ack: 0 },
+  { id: "true_999@g.us_POPUPTEXT" },
+  { id: "true_999@g.us_OTHER", ack: 1 },
+  { id: "true_999@g.us_POPUPTEXT", ack: 1, sendMsgResult: { messageSendResult: 2 } },
+]) {
+  bridge.WPP.chat.sendTextMessage = async () => result;
+  bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "hello", "mention-3", "text", "text-uncertain");
+  await new Promise(resolve => setImmediate(resolve));
+  assert(sentResults.at(-1)[1] === "text-uncertain" && sentResults.at(-1)[2] === false,
+    "missing or mismatched acknowledgement leaves the reply open");
+  assert(/Confira a conversa/.test(sentErrors.at(-1)), "uncertain delivery asks the user to check the chat");
+}
+bridge.Blob = Blob; bridge.File = File;
+bridge.atob = value => Buffer.from(value, "base64").toString("binary");
+bridge.__TAURI__.core.invoke = async (cmd, args) => {
+  if (cmd === "mention_pending") return true;
+  if (cmd === "mention_media") return { data: "YQ==", filename: "a.txt", mime: "text/plain" };
+  if (cmd === "mention_sent") sentResults.push([args.label, args.request, args.ok, args.confirmed]);
+};
+bridge.WPP.chat.sendFileMessage = async () => ({ sendMsgResult: { messageSendResult: 2 } });
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "", "mention-3", "file", "file-failed");
+await new Promise(resolve => setImmediate(resolve));
+assert(sentResults.at(-1)[1] === "file-failed" && sentResults.at(-1)[2] === false,
+  "a resolved WhatsApp file error keeps the attachment open");
+bridge.WPP.chat.sendFileMessage = async (chat, file, options) => ({ id: options.messageId, ack: 1, sendMsgResult: { messageSendResult: 1 } });
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "", "mention-3", "file", "file-ok");
+await new Promise(resolve => setImmediate(resolve));
+assert(sentResults.at(-1)[1] === "file-ok" && sentResults.at(-1)[2] === true,
+  "an attachment is confirmed only with its reserved key and acknowledged result");
+
+{
+  let finishKey, sends = 0;
+  const originalInvoke = bridge.__TAURI__.core.invoke;
+  bridge.WPP.chat.generateMessageID = () => new Promise(resolve => { finishKey = resolve; });
+  bridge.WPP.chat.sendTextMessage = () => { sends++; };
+  bridge.__TAURI__.core.invoke = async (cmd, args) => cmd === "mention_pending" ? false : originalInvoke(cmd, args);
+  bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "hello", "mention-3", "text", "expired");
+  await new Promise(resolve => setImmediate(resolve));
+  finishKey("true_999@g.us_LATE");
+  await new Promise(resolve => setImmediate(resolve));
+  assert(sends === 0 && sentResults.at(-1)[1] === "expired" && !sentResults.at(-1)[2],
+    "a message key arriving after the popup request expires cannot start a send");
+  bridge.__TAURI__.core.invoke = originalInvoke;
+}
+
+const events = [], live = fakeWpp(true);
+let nextKey = "POPUPRACE1", finishSend;
+live.chat = {
+  generateMessageID: async chat => `true_${chat}_${nextKey}`,
+  sendTextMessage: (chat, text, options) => {
+    assert(options.messageId === `true_${chat}_${nextKey}`, "the popup uses its prepared message key");
+    live.emit("chat.new_message", outgoing({ id: options.messageId, to: chat, t: Date.now() }));
+    return new Promise(resolve => { finishSend = resolve; });
+  },
+};
+live.whatsapp = { enums: { SendMsgResult: { OK: 1, ERROR_NETWORK: 2 } } };
+bridge.WPP = live;
+bridge.__TAURI__.core.invoke = async (cmd, args) => { if (cmd === "mention_pending") return true; events.push([cmd, args]); };
+bridge.__whatrustMentionPrefs({ direct: true, popup: true });
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "hello", "mention-3", "text", "race-1");
+await new Promise(resolve => setImmediate(resolve));
+assert(!events.some(([cmd]) => cmd === "mention_settled"), "the popup's pending outgoing event does not dismiss its draft");
+live.emit("chat.new_message", outgoing({ id: "true_999@g.us_OTHER", to: "999@g.us", t: Date.now() }));
+assert(events.some(([cmd]) => cmd === "mention_settled"), "a different outgoing message still settles the chat");
+events.length = 0;
+finishSend({ sendMsgResult: { messageSendResult: 2 } });
+await new Promise(resolve => setImmediate(resolve));
+assert(events.some(([cmd, args]) => cmd === "mention_sent" && args.request === "race-1" && !args.ok),
+  "the pending popup receives the failed result");
+events.length = 0; nextKey = "POPUPRACE2";
+live.chat.sendTextMessage = async () => ({ sendMsgResult: { messageSendResult: 2 } });
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "hello", "mention-3", "text", "race-2");
+await new Promise(resolve => setImmediate(resolve));
+live.emit("chat.new_message", outgoing({ id: "true_999@g.us_POPUPRACE2_111@c.us", to: "999@g.us", t: Date.now() }));
+assert(!events.some(([cmd]) => cmd === "mention_settled"), "a delayed alias of the failed send does not dismiss the draft");
+live.emit("chat.active_chat", { id: "999@g.us" });
+assert(events.some(([cmd]) => cmd === "mention_settled"), "opening the chat still settles its popup");
+events.length = 0; nextKey = "POPUPFILE";
+bridge.__TAURI__.core.invoke = async (cmd, args) => {
+  if (cmd === "mention_pending") return true;
+  if (cmd === "mention_media") return { data: "YQ==", filename: "a.txt", mime: "text/plain" };
+  events.push([cmd, args]);
+};
+const fileOptions = [];
+live.chat.sendFileMessage = async (chat, file, options) => {
+  fileOptions.push(options);
+  if (fileOptions.length === 1) throw Object.assign(new Error("quote unavailable"), { code: "invalid_quoted_msg" });
+  live.emit("chat.new_message", outgoing({ id: options.messageId, to: chat, t: Date.now() }));
+  return { sendMsgResult: { messageSendResult: 2 } };
+};
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "", "mention-3", "file", "race-file");
+await new Promise(resolve => setImmediate(resolve));
+assert(fileOptions.length === 2 && fileOptions.every(options => options.messageId === "true_999@g.us_POPUPFILE"),
+  "a file retry uses the same prepared key");
+assert(!events.some(([cmd]) => cmd === "mention_settled") && events.some(([cmd, args]) => cmd === "mention_sent" && !args.ok),
+  "a failed file send keeps the popup despite its local outgoing event");
+events.length = 0;
+live.chat.generateMessageID = async () => "true_888@g.us_WRONGCHAT";
+let incorrectlySent = false;
+live.chat.sendTextMessage = () => { incorrectlySent = true; };
+bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "hello", "mention-3", "text", "wrong-key");
+await new Promise(resolve => setImmediate(resolve));
+assert(!incorrectlySent && events.some(([cmd, args]) => cmd === "mention_sent" && !args.ok),
+  "a generated key for a different chat is rejected before sending");
+
 const videoFeeds = [];
 bridge.btoa = (text) => Buffer.from(text, "binary").toString("base64");
 bridge.__TAURI__.core.invoke = async (cmd, args) => { if (cmd === "mention_video_feed") videoFeeds.push(args); };
@@ -806,6 +946,70 @@ bridge.__whatrustMentionListen("voice-id", "mention-3", "audio-failed");
 await new Promise((resolve) => setImmediate(resolve));
 assert(audioReplies.at(-1)?.request === "audio-failed" && audioReplies.at(-1)?.data === "",
   "a synchronous download failure completes the matching audio request");
+
+// A parked popup may outlive the login that produced it.
+const isolated = [];
+bridge.__TAURI__.core.invoke = async (cmd, args) => { isolated.push([cmd, args]); };
+let wrongLoginCalls = 0;
+bridge.WPP.isReady = true;
+bridge.WPP.chat.sendReactionToMessage = async () => { wrongLoginCalls++; return { sendMsgResult: "OK" }; };
+bridge.WPP.chat.markIsRead = async () => { wrongLoginCalls++; return true; };
+bridge.WPP.chat.downloadMedia = async () => { wrongLoginCalls++; return new Blob(["private"]); };
+directMentionSend("1@c.us", "false_1@c.us_OLD", "👍", "mention-3", "reaction", "wrong-login-send", "9999@c.us");
+await directMentionChatAction("1@c.us", "wrong-login-read", "markIsRead", "9999@c.us");
+directMentionListen("old-voice", "mention-3", "wrong-login-audio", "9999@c.us");
+await directMentionVideo("old-video", "mention-3", "wrong-login-video", "9999@c.us");
+await new Promise(resolve => setImmediate(resolve));
+assert(wrongLoginCalls === 0, "a popup cannot send, mark read, or fetch media using a different login");
+assert(isolated.some(([cmd, args]) => cmd === "mention_sent" && !args.ok)
+  && isolated.some(([cmd, args]) => cmd === "mention_chat_action_done" && !args.ok)
+  && isolated.some(([cmd, args]) => cmd === "mention_heard" && !args.data)
+  && isolated.some(([cmd, args]) => cmd === "mention_video_feed" && args.error),
+  "wrong-login actions fail their original requests without closing the popup");
+bridge.__whatrustMentionFilter("wrong-login-filter", [{ chatId: "1@c.us", msgId: "old" }], "9999@c.us");
+await new Promise(resolve => setImmediate(resolve));
+assert(isolated.some(([cmd, args]) => cmd === "mention_filter" && args.token === "wrong-login-filter" && args.dropIds.length === 0),
+  "a different login cannot filter parked alerts as read");
+let finishDownload;
+bridge.WPP.chat.downloadMedia = () => new Promise(resolve => { finishDownload = resolve; });
+const pendingVideo = directMentionVideo("old-video", "mention-3", "switched-during-video", "1555@c.us");
+bridge.__wrScheduleIdentity = () => "9999@c.us";
+finishDownload(new Blob(["private"]));
+await pendingVideo;
+assert(isolated.some(([cmd, args]) => cmd === "mention_video_feed" && args.request === "switched-during-video" && args.error)
+  && !isolated.some(([cmd, args]) => cmd === "mention_video_feed" && args.request === "switched-during-video" && args.data),
+  "a login switch during a video download does not deliver the bytes");
+bridge.__wrScheduleIdentity = () => "1555@c.us";
+let finishAuthorization;
+bridge.__TAURI__.core.invoke = (cmd, args) => {
+  if (cmd === "mention_pending") return new Promise(resolve => { finishAuthorization = resolve; });
+  isolated.push([cmd, args]);
+  return Promise.resolve();
+};
+directMentionSend("1@c.us", "false_1@c.us_OLD", "👍", "mention-3", "reaction", "switched-before-send", "1555@c.us");
+bridge.__wrScheduleIdentity = () => "9999@c.us";
+finishAuthorization(true);
+await new Promise(resolve => setImmediate(resolve));
+assert(wrongLoginCalls === 0 && isolated.some(([cmd, args]) => cmd === "mention_sent" && args.request === "switched-before-send" && !args.ok),
+  "a login switch before a queued reaction prevents the send");
+bridge.__wrScheduleIdentity = () => "1555@c.us";
+
+const replacement = fakeWpp(true), reconnectEvents = [];
+bridge.__TAURI__.core.invoke = async (cmd, args) => { reconnectEvents.push([cmd, args]); };
+bridge.WPP = replacement;
+mentionMonitor(); mentionMonitor();
+reconnectEvents.length = 0;
+live.emit("chat.new_message", outgoing({ id: "true_999@g.us_OLD", to: "999@g.us", t: Date.now() }));
+live.emit("chat.msg_revoke", { id: "false_999@g.us_OLD" });
+assert(!reconnectEvents.some(([cmd]) => cmd === "mention_settled"), "old connection events cannot settle alerts");
+replacement.emit("chat.new_message", outgoing({ id: "true_999@g.us_NEW", to: "999@g.us", t: Date.now() }));
+assert(reconnectEvents.filter(([cmd]) => cmd === "mention_settled").length === 1, "the replacement listener settles once");
+reconnectEvents.length = 0;
+replacement.emit("chat.msg_revoke", { id: "false_999@g.us_REVOKED" });
+assert(reconnectEvents.filter(([cmd]) => cmd === "mention_settled").length === 1, "the replacement also tracks revocations once");
+reconnectEvents.length = 0;
+replacement.emit("chat.new_message", incoming({ id: "false_15551212@c.us_NEWCONNECTION", t: Date.now() }));
+assert(reconnectEvents.filter(([cmd]) => cmd === "mention_event").length === 1, "the replacement receives new alerts once");
 
 const settingsPage = readFileSync(join(here, "../../settings-ui/index.html"), "utf8");
 const settingsI18n = readFileSync(join(here, "../../settings-ui/i18n.js"), "utf8");

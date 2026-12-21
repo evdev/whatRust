@@ -365,13 +365,15 @@
       return false;
     }
     var listening = false;
+    function current() { return typeof hooks.isCurrent !== "function" || hooks.isCurrent(); }
     function start() {
       if (listening) return;
       listening = true;
-      if (typeof hooks.ready === "function") hooks.ready();
+      if (current() && typeof hooks.ready === "function") hooks.ready();
       var readyAt = Number(hooks.now()) || 0;
       var activeChat = "";
       wpp.on("chat.active_chat", function (chat) {
+        if (!current()) return;
         var id = parseId(widText(chat && field(chat, "id")));
         var next = id ? id.serialized : "";
         if (next && next !== activeChat && typeof hooks.settle === "function") {
@@ -419,11 +421,12 @@
         return !!((a.thumb && a.thumb === b.thumb) || (a.hash && a.hash === b.hash));
       }
       wpp.on("chat.new_message", function (msg) {
+        if (!current()) return;
         var moment = hooks.now();
         var own = ownChat(msg, { readyAt: readyAt, now: moment });
         if (own) {
           if (!remember(messageId(msg))) return;
-          if (typeof hooks.settle === "function") hooks.settle(own, atMs(msg));
+          if (typeof hooks.settle === "function") hooks.settle(own, atMs(msg), messageId(msg));
           return;
         }
         var ids = [];
@@ -743,7 +746,37 @@
 
   var prefs = { mentions: false, replies: false, direct: false, everyone: false, popup: false, sound: false };
   var suppressed = [];
-  var watching = false;
+  var watched = new WeakSet();
+  var watchedRevocations = new WeakSet();
+  var popupSendTokens = new Map();
+
+  function popupSendToken(id) {
+    return messageToken(id).replace(/_out$/, "");
+  }
+  function prunePopupSendTokens() {
+    var now = Date.now();
+    popupSendTokens.forEach(function (expires, token) {
+      if (expires <= now) popupSendTokens.delete(token);
+    });
+    while (popupSendTokens.size > 500) popupSendTokens.delete(popupSendTokens.keys().next().value);
+  }
+  async function popupMessageId(wpp, chatId) {
+    if (typeof wpp.chat.generateMessageID !== "function") throw new Error("message_id_unavailable");
+    var id = await wpp.chat.generateMessageID(chatId);
+    var serialized = widText(id);
+    var match = /^true_([^_]+@[^_]+)_(.+)$/.exec(serialized);
+    var actual = match && parseId(match[1]), expected = parseId(chatId);
+    if (!match || !samePerson(actual, expected)) throw new Error("invalid_message_id");
+    // Remember the exact message, including after a failed result: WA-JS can
+    // emit its local add event before or after the send promise resolves.
+    popupSendTokens.set(popupSendToken(serialized), Date.now() + REPLAY_MS);
+    prunePopupSendTokens();
+    return id;
+  }
+  function isPopupSend(id) {
+    prunePopupSendTokens();
+    return !!id && popupSendTokens.has(popupSendToken(id));
+  }
 
   function invoke(cmd, args) {
     var tauri = root.__TAURI__;
@@ -782,22 +815,34 @@
     } catch (e) {}
   };
 
-  root.__whatrustMentionSend = function (chatId, msgId, text, popupLabel, kind, request) {
+  function mentionSessionMatches(identity, wpp) {
+    if (!identity || root.__whatrustLocked || root.WPP !== wpp || typeof root.__wrScheduleIdentity !== "function") return false;
+    try { return root.__wrScheduleIdentity() === identity; } catch (_) { return false; }
+  }
+
+  root.__whatrustMentionSend = function (chatId, msgId, text, popupLabel, kind, request, identity) {
     function finish(ok, error, confirmed) {
       invoke("mention_sent", { label: popupLabel, request: request, ok: ok, error: error || "", confirmed: confirmed !== false }).catch(function () {});
     }
     var wpp = root.WPP;
-    if (!wpp || !wpp.chat) {
+    if (!wpp || !wpp.chat || !mentionSessionMatches(identity, wpp)) {
       finish(false, "O WhatsApp ainda está abrindo. Tente de novo.");
       return;
     }
-    var send;
+    function requirePending() {
+      if (!mentionSessionMatches(identity, wpp)) return Promise.reject(new Error("identity_changed"));
+      return invoke("mention_pending", { label: popupLabel, request: request }).then(function (pending) {
+        if (!pending || !mentionSessionMatches(identity, wpp)) throw new Error("request_expired");
+      });
+    }
+    var send, submitted = false, expectedId = "";
     if (kind === "reaction") {
       if (typeof wpp.chat.sendReactionToMessage !== "function") {
         finish(false, "O WhatsApp ainda está abrindo. Tente de novo.");
         return;
       }
-      send = Promise.resolve().then(function () {
+      send = requirePending().then(function () {
+        if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
         return wpp.chat.sendReactionToMessage(msgId, text);
       }).then(function (result) {
         // wa-js resolves even when WhatsApp returns a failure code.
@@ -813,7 +858,10 @@
         if (typeof wpp.chat.getReactions !== "function") return false;
         return new Promise(function (resolve) {
           var timer = setTimeout(function () { resolve(false); }, 1500);
-          Promise.resolve().then(function () { return wpp.chat.getReactions(msgId); }).then(function (state) {
+          Promise.resolve().then(function () {
+            if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
+            return wpp.chat.getReactions(msgId);
+          }).then(function (state) {
             var stripVariation = function (value) { return String(value || "").replace(/\uFE0F/g, ""); };
             var expected = stripVariation(text);
             var own = state && state.reactionByMe;
@@ -831,7 +879,8 @@
         finish(false, "O WhatsApp ainda está abrindo. Tente de novo.");
         return;
       }
-      send = invoke("mention_media", { label: popupLabel, request: request }).then(function (media) {
+      send = invoke("mention_media", { label: popupLabel, request: request }).then(async function (media) {
+        if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
         var binary = atob(media.data || "");
         var bytes = new Uint8Array(binary.length);
         for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
@@ -847,9 +896,11 @@
           quotedMsg: msgId,
           markIsRead: true,
           createChat: false,
+          messageId: await popupMessageId(wpp, chatId),
           filename: file.name,
           mimetype: type,
         };
+        expectedId = widText(options.messageId);
         if (kind === "voice") {
           options.type = "audio";
           options.isPtt = true;
@@ -859,7 +910,10 @@
         } else if (text) {
           options.caption = text;
         }
-        function sendMedia(opts) {
+        async function sendMedia(opts) {
+          await requirePending();
+          if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
+          submitted = true;
           return wpp.chat.sendFileMessage(chatId, file, opts);
         }
         return Promise.resolve(sendMedia(options)).catch(function (err) {
@@ -871,6 +925,7 @@
             filename: options.filename,
             mimetype: options.mimetype,
             type: options.type,
+            messageId: options.messageId,
           };
           if (kind === "voice") retry.isPtt = true;
           else if (options.caption) retry.caption = options.caption;
@@ -882,16 +937,42 @@
         finish(false, "O WhatsApp ainda está abrindo. Tente de novo.");
         return;
       }
-      send = Promise.resolve(wpp.chat.sendTextMessage(chatId, text, {
-        quotedMsg: msgId,
-        markIsRead: true,
-        createChat: false,
-      }));
+      send = Promise.resolve().then(async function () {
+        var messageId = await popupMessageId(wpp, chatId);
+        await requirePending();
+        if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
+        expectedId = widText(messageId);
+        submitted = true;
+        return wpp.chat.sendTextMessage(chatId, text, {
+          quotedMsg: msgId,
+          markIsRead: true,
+          createChat: false,
+          messageId: messageId,
+        });
+      });
     }
-    Promise.resolve(send).then(function (result) { finish(true, "", kind !== "reaction" || result === true); }, function (err) {
+    Promise.resolve(send).then(function (result) {
+      if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
+      if (kind !== "reaction") {
+        var enums = wpp.whatsapp && wpp.whatsapp.enums;
+        var ackCodes = enums && enums.ACK;
+        var code = result && result.sendMsgResult;
+        var actual = code && typeof code === "object" ? code.messageSendResult : code;
+        if (!result || !expectedId || widText(result.id) !== expectedId ||
+            !Number.isInteger(result.ack) || result.ack < 1 || result.ack > 4 ||
+            (ackCodes && ["SENT", "RECEIVED", "READ", "PLAYED"].some(function (name, index) {
+              return ackCodes[name] != null && ackCodes[name] !== index + 1;
+            })) || (code != null && (!enums || !enums.SendMsgResult || enums.SendMsgResult.OK == null || actual !== enums.SendMsgResult.OK))) {
+          throw new Error("delivery_uncertain");
+        }
+      }
+      finish(true, "", kind !== "reaction" || result === true);
+    }).catch(function (err) {
       var code = (err && (err.code || err.name)) || "send_failed";
       try { invoke("dlog", { msg: ("mention: send failed " + String(code)).slice(0, 180) }); } catch (e) {}
-      finish(false, "Não foi possível enviar.");
+      finish(false, submitted && kind !== "reaction"
+        ? "Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente."
+        : "Não foi possível enviar.");
     });
   };
 
@@ -906,22 +987,26 @@
 
   // The popup asks for the note. WhatsApp already has the file; this only
   // downloads it and hands the bytes back. Eight megabytes is the cap.
-  root.__whatrustMentionListen = function (msgId, label, request) {
+  root.__whatrustMentionListen = function (msgId, label, request, identity) {
     function fail() {
       invoke("mention_heard", { label: label, request: request, mime: "", data: "" }).catch(function () {});
     }
     var wpp = root.WPP;
-    if (!wpp || !wpp.chat || typeof wpp.chat.downloadMedia !== "function") {
+    if (!wpp || !wpp.chat || typeof wpp.chat.downloadMedia !== "function" || !mentionSessionMatches(identity, wpp)) {
       fail();
       return;
     }
-    Promise.resolve().then(function () { return wpp.chat.downloadMedia(msgId); }).then(function (blob) {
+    Promise.resolve().then(function () {
+      if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
+      return wpp.chat.downloadMedia(msgId);
+    }).then(function (blob) {
       if (!blob || typeof blob.arrayBuffer !== "function") throw new Error("bad_audio");
       var mime = blob.type || "";
       return blob.arrayBuffer().then(function (buffer) {
         return { mime: mime, buffer: buffer };
       });
     }).then(function (got) {
+      if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
       var bytes = new Uint8Array(got.buffer);
       if (!bytes.length || bytes.length > 8 * 1024 * 1024) throw new Error("bad_audio");
       return invoke("mention_heard", { label: label, request: request, mime: got.mime, data: bytesToBase64(bytes) });
@@ -930,15 +1015,17 @@
 
   // Ask WhatsApp for the next actual chat message, including messages that
   // did not themselves trigger a notification.
-  root.__whatrustMentionNextVoice = async function (chatId, msgId, request) {
+  root.__whatrustMentionNextVoice = async function (chatId, msgId, request, identity) {
     var next = null;
     var failed = false;
     try {
       var wpp = root.WPP;
-      if (!wpp || !wpp.chat || typeof wpp.chat.getMessages !== "function") throw new Error("unavailable");
+      if (!wpp || !wpp.chat || typeof wpp.chat.getMessages !== "function" || !mentionSessionMatches(identity, wpp)) throw new Error("unavailable");
       var candidates = [];
       for (var attempt = 0; attempt < 3; attempt++) {
+        if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
         var messages = await wpp.chat.getMessages(chatId, { count: 1, direction: "after", id: msgId });
+        if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
         if (!Array.isArray(messages)) throw new Error("unavailable");
         candidates = messages.filter(function (item) {
           var id = messageId(item);
@@ -963,33 +1050,36 @@
 
   // Transfer the selected video in bounded chunks so large videos do not
   // exceed the native bridge's per-message limit.
-  root.__whatrustMentionVideo = async function (msgId, label, request) {
+  root.__whatrustMentionVideo = async function (msgId, label, request, identity) {
     var index = 0;
     try {
       var wpp = root.WPP;
-      if (!wpp || !wpp.chat || typeof wpp.chat.downloadMedia !== "function") throw new Error("unavailable");
+      if (!wpp || !wpp.chat || typeof wpp.chat.downloadMedia !== "function" || !mentionSessionMatches(identity, wpp)) throw new Error("unavailable");
       var blob = await wpp.chat.downloadMedia(msgId);
+      if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
       if (!blob || typeof blob.slice !== "function" || !blob.size) throw new Error("unavailable");
       if (blob.size > 64 * 1024 * 1024) throw new Error("too_large");
       var chunk = 384 * 1024;
       for (var offset = 0; offset < blob.size; offset += chunk) {
         var bytes = new Uint8Array(await blob.slice(offset, offset + chunk).arrayBuffer());
+        if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
         await invoke("mention_video_feed", { label: label, request: request, index: index++, data: bytesToBase64(bytes), done: false });
       }
+      if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
       await invoke("mention_video_feed", { label: label, request: request, index: index, data: "", done: true });
     } catch (error) {
       await invoke("mention_video_feed", { label: label, request: request, index: index, data: "", done: false, error: error && error.message === "too_large" ? "too_large" : "unavailable" }).catch(function () {});
     }
   };
 
-  root.__whatrustMentionChatAction = async function (chatId, request, method) {
+  root.__whatrustMentionChatAction = async function (chatId, request, method, identity) {
     if (method !== "openChatBottom" && method !== "markIsRead") return;
     var ok = false;
     var deadline = Date.now() + 10000;
     while (Date.now() < deadline) {
       var wpp = root.WPP;
       if (wpp && wpp.isReady && wpp.chat && typeof wpp.chat[method] === "function") {
-        try { ok = (await wpp.chat[method](chatId)) !== false; } catch (e) {}
+        try { if (mentionSessionMatches(identity, wpp)) ok = (await wpp.chat[method](chatId)) !== false && mentionSessionMatches(identity, wpp); } catch (e) {}
         break;
       }
       await new Promise(function (resolve) { setTimeout(resolve, 250); });
@@ -998,21 +1088,20 @@
   };
 
   function ensureWatch() {
-    if (watching) return;
+    if (!armed(prefs)) return;
     var wpp = root.WPP;
-    if (!wpp || typeof wpp.on !== "function") {
-      setTimeout(ensureWatch, 500);
-      return;
-    }
-    watching = attach(wpp, {
+    if (!wpp || typeof wpp.on !== "function") return;
+    if (!watched.has(wpp)) try {
+      if (attach(wpp, {
+      isCurrent: function () { return root.WPP === wpp; },
       now: function () { return Date.now(); },
       selfIds: function () { return selfIdsFrom(wpp); },
       ready: function () {
         invoke("dlog", { msg: "mention: listener ready " + String(root.__whatrustMentionAccount || "unknown") }).catch(function () {});
       },
-      settle: function (chatId, at) {
-        if (!chatId) return;
-        invoke("mention_settled", { chatId: chatId, msgId: "", atMs: at || 0 }).catch(function () {});
+      settle: function (chatId, at, msgId) {
+        if (!chatId || isPopupSend(msgId)) return;
+        invoke("mention_settled", { chatId: chatId, msgId: "", atMs: at || 0, identity: typeof root.__wrScheduleIdentity === "function" ? root.__wrScheduleIdentity() : null }).catch(function () {});
       },
       emit: function (hit, msg) {
         if (!wantsAlert(hit, prefs)) return;
@@ -1036,30 +1125,34 @@
           replies: !!hit.replies,
           direct: !!hit.direct,
           everyone: !!hit.everyone,
+          identity: typeof root.__wrScheduleIdentity === "function" ? root.__wrScheduleIdentity() : null,
         }).catch(function () {
           invoke("dlog", { msg: "mention: event rejected " + String(root.__whatrustMentionAccount || "unknown") }).catch(function () {});
         });
       },
-    });
+      })) watched.add(wpp);
+    } catch (e) { return; }
     // Read-on-the-phone is checked only for alerts parked by the lock.
-    if (watching && !ensureWatch.settled) {
-      ensureWatch.settled = true;
+    if (watched.has(wpp) && !watchedRevocations.has(wpp)) {
       try {
         wpp.on("chat.msg_revoke", function (payload) {
+          if (root.WPP !== wpp) return;
           var id = payload && (payload.refId || payload.id);
           var text = typeof id === "string" ? id : widText(id);
           if (!text) return;
-          invoke("mention_settled", { chatId: "", msgId: text, atMs: 0 }).catch(function () {});
+          invoke("mention_settled", { chatId: "", msgId: text, atMs: 0, identity: typeof root.__wrScheduleIdentity === "function" ? root.__wrScheduleIdentity() : null }).catch(function () {});
         });
-      } catch (e) {
-        ensureWatch.settled = false;
-      }
+        watchedRevocations.add(wpp);
+      } catch (e) {}
     }
-    if (!watching) setTimeout(ensureWatch, 500);
   }
 
-  root.__whatrustMentionFilter = function (token, rows) {
+  root.__whatrustMentionFilter = function (token, rows, identity) {
     var dropIds = [];
+    if (!identity || typeof root.__wrScheduleIdentity !== "function" || root.__wrScheduleIdentity() !== identity) {
+      invoke("mention_filter", { token: token, dropIds: [] }).catch(function () {});
+      return;
+    }
     for (var i = 0; i < (rows || []).length; i++) {
       var row = rows[i] || {};
       if (!lookupUnread(row.chatId, row.msgId)) dropIds.push(String(row.msgId || ""));
@@ -1091,5 +1184,6 @@
     prefs.sound = !!next.sound;
     if (armed(prefs)) ensureWatch();
   };
+  root.setInterval(ensureWatch, 5000);
   if (root.__WHATRUST_MENTION) root.__whatrustMentionPrefs(root.__WHATRUST_MENTION);
 })();

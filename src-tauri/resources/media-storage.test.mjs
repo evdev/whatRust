@@ -5,7 +5,7 @@ import { runInNewContext } from "node:vm";
 
 const context = { location: { origin: "https://web.whatsapp.com" }, setTimeout, clearTimeout, Blob, atob };
 runInNewContext(readFileSync(new URL("./media-storage-core.js", import.meta.url), "utf8"), context);
-const { filters, scan, cacheSizes, inventory, matches, loadPreview, loadThumbnail, remove, watchNewReferences } = context.__wrMediaStorageCore;
+const { filters, scan, cacheSizes, inventory, matches, loadPreview, loadThumbnail, remove, watchNewReferences, refreshEntries } = context.__wrMediaStorageCore;
 const date = "2026-11-02";
 const cutoff = new Date(`${date}T00:00:00`).getTime() / 1000;
 const options = (kinds = ["photo", "voice", "video"], min = "", max = "") =>
@@ -182,6 +182,53 @@ test("automatic thumbnails skip large and unknown sizes and never read voice mes
   assert.equal(await loadThumbnail({}, { kind: "voice", bytes: 15 }, signal), null);
 });
 
+test("cancelling a stalled image decode releases the queue and closes its late bitmap", async () => {
+  const controller = new AbortController();
+  let finish, started;
+  const decoding = new Promise(resolve => { started = resolve; });
+  const previous = context.createImageBitmap;
+  context.createImageBitmap = () => { started(); return new Promise(resolve => { finish = resolve; }); };
+  try {
+    const cache = { get: async () => new Uint8Array([0xff, 0xd8, 0xff, 0]) };
+    const result = loadThumbnail(cache, { hash: "photo", kind: "photo", bytes: 4 }, controller.signal);
+    await decoding;
+    controller.abort();
+    await assert.rejects(result, { name: "AbortError" });
+    let closed = 0;
+    finish({ close() { closed++; } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(closed, 1, "a late decoded bitmap must be released");
+  } finally {
+    context.createImageBitmap = previous;
+  }
+});
+
+test("a cancelled image decode still occupies its slot until the browser settles it", async () => {
+  const first = new AbortController(), second = new AbortController();
+  const finish = [];
+  const previous = context.createImageBitmap;
+  context.createImageBitmap = () => new Promise(resolve => finish.push(resolve));
+  const cache = { get: async () => new Uint8Array([0xff, 0xd8, 0xff, 0]) };
+  const entry = { hash: "photo", kind: "photo", bytes: 4 };
+  try {
+    const one = loadThumbnail(cache, entry, first.signal);
+    while (!finish.length) await new Promise(resolve => setImmediate(resolve));
+    first.abort();
+    await assert.rejects(one, { name: "AbortError" });
+    const two = loadThumbnail(cache, entry, second.signal);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(finish.length, 1, "cancelled browser work cannot accumulate");
+    finish[0]({ close() {} });
+    while (finish.length < 2) await new Promise(resolve => setImmediate(resolve));
+    second.abort();
+    await assert.rejects(two, { name: "AbortError" });
+    finish[1]({ close() {} });
+    await new Promise(resolve => setImmediate(resolve));
+  } finally {
+    context.createImageBitmap = previous;
+  }
+});
+
 test("preview reads only the local cache, rejects unknown or mismatched media and handles missing data", async () => {
   const values = new Map([
     ["photo", new Uint8Array([0xff, 0xd8, 0xff, 0, 1])],
@@ -257,16 +304,73 @@ test("batch removal protects references that arrived after the confirmation scan
   assert.equal(messages.length, 4);
 });
 
+test("batch removal protects an existing message row that gains a newer media reference", async () => {
+  const messages = [
+    msg(1, "first", "image", cutoff - 1),
+    { rowId: 2, type: "chat", t: cutoff + 1 },
+    msg(3, "shared", "image", cutoff - 2),
+  ];
+  const cache = storage({ first: 10, shared: 20 });
+  const signal = new AbortController().signal;
+  let cursor;
+  const confirmed = await inventory(read(messages), cache, signal, { onCursor: id => { cursor = id; } });
+  const selected = new Map(confirmed.map(entry => [entry.hash, { entry, filter: options() }]));
+  const del = cache.del;
+  cache.del = async hash => {
+    if (hash === "first") Object.assign(messages[1], { filehash: "shared", type: "image" });
+    await del(hash);
+  };
+  const result = await remove(cache, confirmed, () => true, null, watchNewReferences(read(messages), cursor, selected, signal));
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(cache.deleted, ["first"]);
+  assert.ok(await cache.has("shared"));
+});
+
+test("a deletion without an authorized selection fails closed", async () => {
+  const cache = storage({ unexpected: 10 });
+  const signal = new AbortController().signal;
+  const recheck = watchNewReferences(read([]), 0, new Map(), signal);
+  const result = await remove(cache, [{ hash: "unexpected", bytes: 10 }], () => true, null, recheck);
+  assert.equal(result.skipped, 1);
+  assert.deepEqual(cache.deleted, []);
+});
+
 test("a failed live reference check stops the remaining removal batch", async () => {
   const cache = storage({ first: 10, second: 20 });
   const signal = new AbortController().signal;
   const reported = [];
-  const recheck = watchNewReferences(async () => { throw new Error("Cache is unavailable"); }, 2, new Map(), signal);
+  const selected = new Map([["first", { filter: options() }], ["second", { filter: options() }]]);
+  const recheck = watchNewReferences(async () => { throw new Error("Cache is unavailable"); }, 2, selected, signal);
   const result = await remove(cache, [{ hash: "first", bytes: 10 }, { hash: "second", bytes: 20 }],
     () => true, (_, item) => reported.push([item.hash, item.status]), recheck);
   assert.equal(result.failed, 1);
   assert.deepEqual(reported, [["first", "failed"]]);
   assert.deepEqual(cache.deleted, []);
+});
+
+test("a skipped shared file returns to the gallery with its new references", async () => {
+  const rows = [msg(1, "shared", "image")];
+  const cache = storage({ shared: 10 });
+  const signal = new AbortController().signal;
+  let cursor;
+  const original = await inventory(read(rows), cache, signal, { onCursor: id => { cursor = id; } });
+  const entries = new Map(original.map(entry => [entry.hash, entry]));
+  const selected = new Map([["shared", { filter: options() }]]);
+  rows.push(msg(2, "shared", "image", cutoff + 1));
+  const skipped = new Set();
+  const result = await remove(cache, original, () => true, (_, outcome) => {
+    if (outcome.status === "skipped") skipped.add(outcome.hash);
+  }, watchNewReferences(read(rows), cursor, selected, signal));
+  assert.equal(result.skipped, 1);
+  await refreshEntries(read(rows), cache, signal, entries, skipped, { deferSizes: true });
+  assert.equal(entries.get("shared").references, 2);
+  assert.equal(matches(entries.get("shared"), options()), false);
+  assert.equal(matches(entries.get("shared"), filters("", new Set(["photo"]), "", "")), true);
+  assert.ok(await cache.has("shared"));
+
+  rows.push(msg(3, "shared", "image", cutoff + 2, { isViewOnce: true }));
+  await refreshEntries(read(rows), cache, signal, entries, skipped, { deferSizes: true });
+  assert.equal(entries.has("shared"), false);
 });
 
 test("gallery thumbnails come from embedded raster data and ignore malformed or remote sources", async () => {
@@ -344,6 +448,25 @@ test("weekly cleanup uses age, checked media types, and local cache keys only", 
   assert.equal(messages.length, 6);
 });
 
+test("weekly cleanup keeps a file when an existing newer message gains its reference", async () => {
+  const age = Math.floor(Date.now() / 1000) - 60 * 86_400;
+  const rows = [msg(1, "first", "image", age - 1), { rowId: 2, type: "chat", t: age + 1 }, msg(3, "shared", "image", age - 2)];
+  const cache = storage({ first: 10, shared: 20 });
+  const del = cache.del;
+  cache.del = async hash => {
+    if (hash === "first") Object.assign(rows[1], { filehash: "shared", type: "image" });
+    await del(hash);
+  };
+  const page = scheduledFixture(rows, cache);
+  const job = { id: "updated-reference", identity: "test-account", kinds: ["photo"], cutoff: age * 1000 };
+  assert.equal(page.__wrStartMediaCleanup(job), true);
+  const result = await cleanupResult(page, job.id);
+  assert.equal(result.status, "done");
+  assert.equal(result.removed, 1);
+  assert.deepEqual(cache.deleted, ["first"]);
+  assert.ok(await cache.has("shared"));
+});
+
 test("locking WhatRust pauses automatic cleanup before it deletes any more copies", async () => {
   const age = Math.floor(Date.now() / 1000) - 30 * 86_400;
   const rows = [msg(1, "photo", "image", age - 1)];
@@ -380,8 +503,9 @@ test("cancelling a running cleanup while it checks references protects the next 
   const checking = new Promise(resolve => { checkStarted = resolve; });
   const pending = new Promise(resolve => { finish = resolve; });
   const readRows = page.WPP.indexdb.getMessagesFromRowId;
+  let reads = 0;
   page.WPP.indexdb.getMessagesFromRowId = async options => {
-    if (options.minRowId === 0) return readRows(options);
+    if (++reads === 1) return readRows(options);
     checkStarted();
     return pending;
   };

@@ -54,6 +54,8 @@ globalThis.__WR_LANG = "en";
 globalThis.document = { getElementById: () => null, body: null };
 eval(source);
 const api = globalThis.__whatrustTodoApi;
+const repeatUndo = api.draftFrom({ title: "Call", repeat: "daily", remind_at: 123, repeat_clock_ms: 0 });
+assert(repeatUndo.repeat_clock_ms === 0, "undo preserves a recurring reminder's midnight clock time");
 
 // Exercise the real rail mount with a small DOM, including late schedule-ui
 // initialization. Only startup is skipped; placement and click handlers run.

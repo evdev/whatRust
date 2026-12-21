@@ -46,13 +46,60 @@ impl Media {
         if self.kind == "tab" || other.kind == "tab" {
             return self.kind == "tab" && other.kind == "tab" && self.tab_id == other.tab_id;
         }
-        self.window_id == other.window_id
-            && self.tab_id == other.tab_id
+        self.tab_id == other.tab_id
+            && (!self.tab_id.is_empty() || self.window_id == other.window_id)
             && self.url == other.url
             && self.kind == other.kind
-            && self.index == other.index
             && self.token == other.token
             && self.src == other.src
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Media;
+
+    fn media() -> Media {
+        Media {
+            window_id: "window".into(),
+            tab_id: "tab".into(),
+            url: "https://example.test".into(),
+            kind: String::new(),
+            index: 0,
+            token: "element".into(),
+            src: "blob:original".into(),
+            playing: true,
+            paused: false,
+            ended: false,
+        }
+    }
+
+    #[test]
+    fn element_identity_survives_list_reordering_but_not_replacement() {
+        let original = media();
+        let mut updated = original.clone();
+        updated.index = 3;
+        assert!(original.same_element(&updated));
+        updated.token = "different-element".into();
+        assert!(!original.same_element(&updated));
+        updated.token = original.token.clone();
+        updated.src = "blob:replacement".into();
+        assert!(!original.same_element(&updated));
+    }
+
+    #[test]
+    fn chromium_tab_identity_survives_a_window_move_but_safari_fails_closed() {
+        let original = media();
+        let mut moved = original.clone();
+        moved.window_id = "other-window".into();
+        assert!(original.same_element(&moved));
+        moved.tab_id = "other-tab".into();
+        assert!(!original.same_element(&moved));
+
+        let mut safari = original;
+        safari.tab_id.clear();
+        moved.tab_id.clear();
+        assert!(!safari.same_element(&moved));
     }
 }
 

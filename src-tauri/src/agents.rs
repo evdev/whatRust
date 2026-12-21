@@ -1,7 +1,7 @@
 //! Stand-in backends that already know the user and can use tools.
 //!
-//! whatRust still decides when a chat may be answered, and it is still the
-//! only process that sends a WhatsApp message. Hermes is an HTTP client to a
+//! whatRust decides when to request and send its own reply, but cannot prevent
+//! an external agent from using its own tools. Hermes is an HTTP client to a
 //! gateway the user runs on this network. Grok Bot is the webhook the desktop
 //! app documents: a POST starts a cloud run, and the decision comes back only
 //! if that run uses the computer on this Mac to POST to 127.0.0.1. A cloud
@@ -178,6 +178,9 @@ pub fn judge_callback(
     }
     if declared_len > BODY_CAP || body.len() > BODY_CAP {
         return 413;
+    }
+    if body.len() != declared_len {
+        return 400;
     }
     if already.is_some() {
         return 409;
@@ -421,18 +424,11 @@ pub fn run_hermes(
         .ok_or(AgentError::NoDecision)?;
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = post_raw(
-                &format!("{base}/v1/runs/{run_id}/stop"),
-                &[
-                    ("Authorization", &format!("Bearer {bearer}")),
-                    ("Content-Type", "application/json"),
-                ],
-                "{}",
-                Duration::from_secs(3),
-            );
+            stop_hermes_run(&base, bearer, &run_id);
             return Err(AgentError::Cancelled);
         }
         if Instant::now() >= deadline {
+            stop_hermes_run(&base, bearer, &run_id);
             return Err(AgentError::TimedOut);
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
@@ -447,7 +443,10 @@ pub fn run_hermes(
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                stop_hermes_run(&base, bearer, &run_id);
+                return Err(err);
+            }
         };
         let polled = match take_body(polled.0, &polled.1) {
             Ok(body) => body,
@@ -455,8 +454,19 @@ pub fn run_hermes(
                 std::thread::sleep(Duration::from_millis(200));
                 continue;
             }
-            Err(err) => return Err(err),
+            Err(err) => {
+                stop_hermes_run(&base, bearer, &run_id);
+                return Err(err);
+            }
         };
+        if cancel.load(Ordering::Relaxed) {
+            stop_hermes_run(&base, bearer, &run_id);
+            return Err(AgentError::Cancelled);
+        }
+        if Instant::now() >= deadline {
+            stop_hermes_run(&base, bearer, &run_id);
+            return Err(AgentError::TimedOut);
+        }
         match read_run(&polled) {
             Some((RunView::Completed, text)) => return Ok(text),
             Some((RunView::Terminal, _)) => return Err(AgentError::NoDecision),
@@ -465,6 +475,18 @@ pub fn run_hermes(
             }
         }
     }
+}
+
+fn stop_hermes_run(base: &str, bearer: &str, run_id: &str) {
+    let _ = post_raw(
+        &format!("{base}/v1/runs/{run_id}/stop"),
+        &[
+            ("Authorization", &format!("Bearer {bearer}")),
+            ("Content-Type", "application/json"),
+        ],
+        "{}",
+        Duration::from_secs(3),
+    );
 }
 
 fn listen_local() -> Result<(TcpListener, u16, String), AgentError> {
@@ -495,7 +517,13 @@ fn wait_callback(
         }
         match listener.accept() {
             Ok((stream, addr)) if addr.ip().is_loopback() => {
-                let _ = serve_callback(stream, token, &mut accepted);
+                let _ = serve_callback(stream, token, &mut accepted, deadline, cancel);
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(AgentError::Cancelled);
+                }
+                if Instant::now() >= deadline {
+                    return Err(AgentError::TimedOut);
+                }
                 if let Some(body) = accepted.clone() {
                     return Ok(body);
                 }
@@ -513,24 +541,28 @@ fn serve_callback(
     mut stream: TcpStream,
     token: &str,
     accepted: &mut Option<String>,
+    deadline: Instant,
+    cancel: &AtomicBool,
 ) -> std::io::Result<()> {
     // The listening socket is nonblocking. An accepted socket must block so a
     // request that arrives in more than one packet is read whole.
     stream.set_nonblocking(false)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_write_timeout(Some(Duration::from_millis(200)))?;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 1024];
     let header_end = loop {
         if buf.len() > 8 * 1024 {
             return respond(&mut stream, 431);
         }
-        let read = stream.read(&mut tmp)?;
+        let read = callback_read(&mut stream, &mut tmp, deadline, cancel)?;
         if read == 0 {
             return Ok(());
         }
         buf.extend_from_slice(&tmp[..read]);
         if let Some(end) = find_sep(&buf) {
+            if end > 8 * 1024 {
+                return respond(&mut stream, 431);
+            }
             break end;
         }
     };
@@ -544,7 +576,7 @@ fn serve_callback(
     }
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < len {
-        let read = stream.read(&mut tmp)?;
+        let read = callback_read(&mut stream, &mut tmp, deadline, cancel)?;
         if read == 0 {
             break;
         }
@@ -553,10 +585,56 @@ fn serve_callback(
             return respond(&mut stream, 413);
         }
     }
+    if body.len() < len {
+        return respond(&mut stream, 400);
+    }
     body.truncate(len);
-    let text = String::from_utf8_lossy(&body).into_owned();
+    let Ok(text) = String::from_utf8(body) else {
+        return respond(&mut stream, 400);
+    };
+    callback_active(deadline, cancel)?;
     let status = judge_callback(token, method, path, len, &text, accepted);
     respond(&mut stream, status)
+}
+
+fn callback_active(deadline: Instant, cancel: &AtomicBool) -> std::io::Result<Duration> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Interrupted,
+            "cancelled",
+        ));
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "deadline elapsed",
+        ));
+    }
+    Ok(remaining)
+}
+
+fn callback_read(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> std::io::Result<usize> {
+    loop {
+        let remaining = callback_active(deadline, cancel)?;
+        stream.set_read_timeout(Some(remaining.min(Duration::from_millis(200))))?;
+        match stream.read(buf) {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                continue
+            }
+            other => return other,
+        }
+    }
 }
 
 fn respond(stream: &mut TcpStream, status: u16) -> std::io::Result<()> {
@@ -566,6 +644,7 @@ fn respond(stream: &mut TcpStream, status: u16) -> std::io::Result<()> {
         409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
         _ => "Bad Request",
     };
     write!(
@@ -1004,6 +1083,74 @@ mod tests {
             judge_callback("abc", "POST", "/abc", BODY_CAP + 1, "", &mut None),
             413
         );
+        assert_eq!(
+            judge_callback("abc", "POST", "/abc", 5, "ok", &mut None),
+            400
+        );
+    }
+
+    #[test]
+    fn incomplete_callback_is_rejected_and_a_complete_one_can_follow() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let task = thread::spawn(move || {
+            wait_callback(
+                listener,
+                "abc",
+                Instant::now() + Duration::from_secs(3),
+                &AtomicBool::new(false),
+            )
+        });
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(b"POST /abc HTTP/1.1\r\nContent-Length: 10\r\n\r\nok")
+            .unwrap();
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        post_decision(&format!("http://127.0.0.1:{port}/abc"), "complete").unwrap();
+        assert_eq!(task.join().unwrap().unwrap(), "complete");
+    }
+
+    #[test]
+    fn stalled_callback_obeys_the_overall_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(b"POST /abc HTTP/1.1\r\nContent-Length:")
+            .unwrap();
+        let started = Instant::now();
+        let result = wait_callback(
+            listener,
+            "abc",
+            started + Duration::from_millis(150),
+            &AtomicBool::new(false),
+        );
+        assert_eq!(result, Err(AgentError::TimedOut));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn stalled_callback_can_be_cancelled() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream
+            .write_all(b"POST /abc HTTP/1.1\r\nContent-Length:")
+            .unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let task = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(80));
+            trigger.store(true, Ordering::Relaxed);
+        });
+        let started = Instant::now();
+        let result = wait_callback(listener, "abc", started + Duration::from_secs(5), &cancel);
+        task.join().unwrap();
+        assert_eq!(result, Err(AgentError::Cancelled));
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
@@ -1067,6 +1214,61 @@ mod tests {
                 "the bearer must stay out of the request line: {line}"
             );
         }
+    }
+
+    #[test]
+    fn hermes_timeout_requests_that_the_remote_run_stop() {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let seen = stopped.clone();
+        let base = mock_server(move |head, _| {
+            if head.starts_with("POST /v1/runs ") {
+                http_json(202, r#"{"run_id":"run_test"}"#)
+            } else if head.starts_with("POST /v1/runs/run_test/stop ") {
+                seen.store(true, Ordering::SeqCst);
+                http_json(200, "{}")
+            } else {
+                http_json(200, r#"{"status":"running"}"#)
+            }
+        });
+        let result = run_hermes(
+            &base,
+            "hermes-key-value-1234",
+            "rules",
+            "turn",
+            &AtomicBool::new(false),
+            Instant::now() + Duration::from_millis(120),
+        );
+        assert!(matches!(result, Err(AgentError::TimedOut)));
+        assert!(stopped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn cancellation_during_hermes_poll_discards_the_completed_result() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let trigger = cancel.clone();
+        let stopped = Arc::new(AtomicBool::new(false));
+        let seen = stopped.clone();
+        let base = mock_server(move |head, _| {
+            if head.starts_with("POST /v1/runs ") {
+                http_json(202, r#"{"run_id":"run_test"}"#)
+            } else if head.starts_with("GET /v1/runs/run_test ") {
+                trigger.store(true, Ordering::Relaxed);
+                http_json(200, r#"{"status":"completed","output":"reply"}"#)
+            } else {
+                seen.store(true, Ordering::Relaxed);
+                http_json(200, "{}")
+            }
+        });
+        let result = run_hermes(
+            &base,
+            "hermes-key-value-1234",
+            "rules",
+            "turn",
+            &cancel,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert_eq!(result, Err(AgentError::Cancelled));
+        assert!(stopped.load(Ordering::Relaxed));
     }
 
     fn http_json(status: u16, body: &str) -> String {

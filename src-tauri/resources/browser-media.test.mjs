@@ -69,6 +69,43 @@ test('changed pages or media cannot be resumed accidentally', () => {
   assert.equal(first.paused, true);
 });
 
+test('media list changes do not strand the same paused element', () => {
+  const h = harness(), first = media('blob:first', true), other = media('blob:other', false);
+  const tab = h.addTab('tab-1', 'https://example.test/a', [first]);
+  const record = h.call({ op: 'list' }).media[0];
+  assert.equal(h.call({ op: 'command', pause: true, record }).ok, true);
+  tab.elements.unshift(other);
+  const rescanned = h.call({ op: 'list' }).media.find(item => item.token === record.token);
+  assert.equal(rescanned.index, 1);
+  assert.equal(h.call({ op: 'command', pause: false, record }).ok, true);
+  assert.equal(first.paused, false);
+  assert.equal(other.paused, true);
+});
+
+test('moving a Chromium tab to another window preserves the paused player', () => {
+  const h = harness(), first = media('blob:first', true);
+  const tab = h.addTab('tab-1', 'https://example.test/a', [first]);
+  const record = h.call({ op: 'list' }).media[0];
+  assert.equal(h.call({ op: 'command', pause: true, record }).ok, true);
+  h.tabs.splice(0, 1);
+  h.windows.push({ id: () => 33, tabs: () => [tab] });
+  const moved = h.call({ op: 'list' }).media[0];
+  assert.equal(moved.windowId, '33');
+  assert.equal(h.call({ op: 'command', pause: false, record }).ok, true);
+  assert.equal(first.paused, false);
+});
+
+test('a moved Safari tab is not mistaken for its original window', () => {
+  const h = harness('safari'), first = media('blob:first', true);
+  const tab = h.addTab('tab-1', 'https://example.test/a', [first]);
+  const record = h.call({ op: 'list' }).media[0];
+  assert.equal(h.call({ op: 'command', pause: true, record }).ok, true);
+  h.tabs.splice(0, 1);
+  h.windows.push({ id: () => 33, tabs: () => [tab] });
+  assert.equal(h.call({ op: 'command', pause: false, record }).ok, false);
+  assert.equal(first.paused, true);
+});
+
 test('Safari refuses indistinguishable duplicate tabs', () => {
   const h = harness('safari');
   h.addTab('one', 'https://example.test/a', [media('blob:first', true)]);

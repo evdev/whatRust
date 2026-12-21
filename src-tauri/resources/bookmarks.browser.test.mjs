@@ -49,6 +49,12 @@ const menu=()=>{ const host=document.getElementById('menu'); host.replaceChildre
   const sentTime=new Date(2020,0,15,12).getTime();
   add('ABCDEFGHIJKLMNOP1234','ABCDEFGHIJKLMNOP1234',sentTime); submit('First'); await wait();
   check(document.querySelector('[data-wr-bookmark-card]')?.textContent.includes('First'),'card missing');
+  add('ABCDEFGHIJKLMNOP1234','ABCDEFGHIJKLMNOP1234');
+  check(document.getElementById('__whatrust_bookmark_dialog'),'bookmark dialog missing before lock');
+  window.__whatrustLocked=true; window.__wrBookmarksLockChanged();
+  check(!document.querySelector('[data-wr-bookmark-card]') && !document.getElementById('__whatrust_bookmark_dialog'),'locking did not clear bookmark content');
+  window.__whatrustLocked=false; window.__wrBookmarksLockChanged(); await wait();
+  check(document.querySelector('[data-wr-bookmark-card]')?.textContent.includes('First'),'bookmark did not reload after unlock');
   check(document.querySelector('[data-wr-bookmark-card] svg path') && getComputedStyle(document.querySelector('[data-wr-bookmark-card] span')).fontWeight >= 700,'bookmark icon or bold name missing');
   check(document.querySelector('[data-wr-bookmark-card] button').parentElement.style.flexDirection==='column','card actions are not stacked');
   add('ABCDEFGHIJKLMNOP1234','ABCDEFGHIJKLMNOP1234'); submit('Duplicate'); await wait();

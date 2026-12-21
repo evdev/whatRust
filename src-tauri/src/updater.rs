@@ -21,10 +21,6 @@
 //! at another release JSON (a URL or a local file whose asset URLs may be local
 //! paths); the tests and the local end-to-end run use it.
 //!
-//! This fork publishes its Windows and macOS installers in `installers/` on the
-//! default branch and may have no GitHub Release. A 404 from `releases/latest`
-//! falls back to `installers/SHA256SUMS` on `master`, then `main`. Those files
-//! may only be downloaded from `raw.githubusercontent.com` for this repository.
 //! A macOS app uses the `.app.tar.gz` when the release has one; otherwise it
 //! downloads the disk image and opens it, and that step is never automatic.
 
@@ -456,39 +452,10 @@ fn local_path(url: &str) -> Option<PathBuf> {
     }
 }
 
-/// Branches whose `installers/` directory may supply an update when GitHub has
-/// no published release.
-const INSTALLER_BRANCHES: &[&str] = &["master", "main"];
-
-fn installer_name_ok(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains("..")
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
-}
-
-fn installer_asset_base(branch: &str) -> String {
-    format!("https://raw.githubusercontent.com/{REPO}/{branch}/installers/")
-}
-
-/// A file published in this repository's `installers/` directory.
-fn published_installer_url(url: &str) -> bool {
-    let prefix = format!("https://raw.githubusercontent.com/{REPO}/");
-    let Some(rest) = url.strip_prefix(&prefix) else {
-        return false;
-    };
-    let Some((branch, name)) = rest.split_once("/installers/") else {
-        return false;
-    };
-    INSTALLER_BRANCHES.contains(&branch) && installer_name_ok(name)
-}
-
-/// Real downloads only come from this repository's releases, or from the
-/// installers it commits on `master` or `main`. A feed override (explicitly set
-/// by whoever runs the app) may point anywhere.
+/// Real downloads only come from this repository's releases. A feed override
+/// (explicitly set by whoever runs the app) may point anywhere.
 pub fn asset_url_ok(url: &str, overridden: bool) -> bool {
-    overridden || url.starts_with(&asset_prefix()) || published_installer_url(url)
+    overridden || url.starts_with(&asset_prefix())
 }
 
 /// How HTTP requests leave this machine.
@@ -574,95 +541,24 @@ fn parse_feed_json(text: &str) -> Res<Release> {
     parse_release(&v).ok_or_else(|| err(Kind::NoAsset, tr("Nenhuma versão publicada encontrada.")))
 }
 
-/// `whatRust_0.7.1_aarch64.dmg` → `0.7.1`. Names without that version, and
-/// prerelease tags, are not installers this listing can publish.
-fn version_in_installer_name(name: &str) -> Option<Version> {
-    let rest = name.strip_prefix("whatRust_")?;
-    let (ver, _) = rest.split_once('_')?;
-    let version = Version::parse(ver).ok()?;
-    (version.pre.is_empty() && version.build.is_empty()).then_some(version)
-}
-
-/// The newest version described by a `sha256sum` listing of `installers/`.
-fn release_from_installer_listing(sums: &str, asset_base: &str) -> Option<Release> {
-    let rows: Vec<String> = sums
-        .lines()
-        .filter_map(|line| {
-            let (hash, file) = line.trim().split_once(char::is_whitespace)?;
-            let name = file.trim().trim_start_matches('*').trim();
-            let hash_ok = hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit());
-            (hash_ok && installer_name_ok(name) && name != "SHA256SUMS").then(|| name.to_string())
-        })
-        .collect();
-    let version = rows
-        .iter()
-        .filter_map(|name| version_in_installer_name(name))
-        .max()?;
-    let mut assets: Vec<Asset> = rows
-        .into_iter()
-        .filter(|name| version_in_installer_name(name).as_ref() == Some(&version))
-        .map(|name| Asset {
-            url: format!("{asset_base}{name}"),
-            name,
-            size: 0,
-        })
-        .collect();
-    if assets.is_empty() {
-        return None;
+fn latest_release_response(response: Result<String, FetchFail>) -> Res<Release> {
+    match response {
+        Ok(text) => parse_feed_json(&text),
+        Err(FetchFail::Http(ureq3::Error::StatusCode(404))) => Err(err(
+            Kind::NoAsset,
+            tr("Nenhuma versão publicada encontrada."),
+        )),
+        Err(other) => Err(fail_as_uerr(other)),
     }
-    assets.push(Asset {
-        name: "SHA256SUMS".into(),
-        url: format!("{asset_base}SHA256SUMS"),
-        size: 0,
-    });
-    Some(Release {
-        name: format!("whatRust {version}"),
-        version,
-        notes: String::new(),
-        url: String::new(),
-        published: String::new(),
-        assets,
-    })
 }
 
-fn fetch_branch_installers(net: &Net) -> Res<Release> {
-    for branch in INSTALLER_BRANCHES {
-        let sums_url = format!("{}/SHA256SUMS", installer_asset_base(branch));
-        match fetch_raw(net, &sums_url) {
-            Ok(text) => {
-                let Some(mut rel) =
-                    release_from_installer_listing(&text, &installer_asset_base(branch))
-                else {
-                    return Err(err(
-                        Kind::NoAsset,
-                        tr("Nenhuma versão publicada encontrada."),
-                    ));
-                };
-                rel.url = format!("https://github.com/{REPO}/tree/{branch}/installers");
-                return Ok(rel);
-            }
-            Err(FetchFail::Http(ureq3::Error::StatusCode(404))) => {}
-            Err(other) => return Err(fail_as_uerr(other)),
-        }
-    }
-    Err(err(
-        Kind::NoAsset,
-        tr("Nenhuma versão publicada encontrada."),
-    ))
-}
-
-/// The newest published release. A missing GitHub Release falls back to the
-/// installers committed on the default branch.
+/// The newest published release.
 pub fn fetch_latest(net: &Net) -> Res<Release> {
     let (url, overridden) = feed();
     if overridden {
         return parse_feed_json(&fetch_text(net, &url)?);
     }
-    match fetch_raw(net, &url) {
-        Ok(text) => parse_feed_json(&text),
-        Err(FetchFail::Http(ureq3::Error::StatusCode(404))) => fetch_branch_installers(net),
-        Err(other) => Err(fail_as_uerr(other)),
-    }
+    latest_release_response(fetch_raw(net, &url))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -675,16 +571,11 @@ fn download(
     net: &Net,
     url: &str,
     dest: &Path,
+    out: &mut std::fs::File,
     total_hint: u64,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Res<String> {
     let io = |e: std::io::Error| err(Kind::Io, format!("{}: {e}", dest.display()));
-    let _ = std::fs::remove_file(dest);
-    let mut out = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dest)
-        .map_err(io)?;
     let (mut reader, total): (Box<dyn Read>, u64) = match local_path(url) {
         Some(p) => {
             let f = std::fs::File::open(&p)
@@ -737,13 +628,19 @@ fn download(
 
 /// The expected checksum of `name` from the release's `SHA256SUMS`. A release
 /// without that file, or without an entry for `name`, cannot be installed.
-fn expected_checksum(net: &Net, release: &Release, name: &str) -> Res<String> {
+fn expected_checksum(net: &Net, release: &Release, name: &str, overridden: bool) -> Res<String> {
     let sums = release.asset("SHA256SUMS").ok_or_else(|| {
         err(
             Kind::Checksum,
             tr("Esta versão não tem o arquivo SHA256SUMS; nada foi alterado."),
         )
     })?;
+    if !asset_url_ok(&sums.url, overridden) {
+        return Err(err(
+            Kind::Unsupported,
+            tr("O endereço do arquivo não pertence às versões oficiais do whatRust."),
+        ));
+    }
     let text = fetch_text(net, &sums.url)?;
     checksum_for(&text, name).ok_or_else(|| {
         err(
@@ -781,10 +678,10 @@ impl Plan {
 
 /// Is `dir` somewhere we can create files?
 pub fn dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".whatrust-write-test-{}", std::process::id()));
-    let ok = std::fs::File::create(&probe).is_ok();
-    let _ = std::fs::remove_file(&probe);
-    ok
+    tempfile::Builder::new()
+        .prefix(".whatrust-write-test-")
+        .tempfile_in(dir)
+        .is_ok()
 }
 
 /// Choose the asset and where it is downloaded for this install type.
@@ -848,38 +745,50 @@ impl Staged {
     pub fn discard(&self) {
         let _ = std::fs::remove_file(&self.path);
         if let Some(d) = &self.cleanup {
+            release_private(d);
             let _ = std::fs::remove_dir_all(d);
         }
     }
 }
 
-#[cfg(unix)]
-fn private_dir() -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("whatrust-update-{}-{nanos}", std::process::id()));
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    Ok(dir)
+const PRIVATE_LOCK: &str = ".whatrust-owner-lock";
+
+fn private_locks() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, std::fs::File>> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, std::fs::File>>,
+    > = std::sync::OnceLock::new();
+    LOCKS.get_or_init(Default::default)
 }
 
-#[cfg(not(unix))]
 fn private_dir() -> std::io::Result<PathBuf> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("whatrust-update-{}-{nanos}", std::process::id()));
-    std::fs::create_dir(&dir)?;
-    Ok(dir)
+    private_dir_in(&std::env::temp_dir())
+}
+
+fn private_dir_in(root: &Path) -> std::io::Result<PathBuf> {
+    let dir = tempfile::Builder::new()
+        .prefix("whatrust-update-")
+        .tempdir_in(root)?;
+    let lock = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.path().join(PRIVATE_LOCK))?;
+    lock.try_lock().map_err(std::io::Error::other)?;
+    let path = dir.keep();
+    crate::lock::guard(private_locks()).insert(path.clone(), lock);
+    Ok(path)
+}
+
+fn release_private(dir: &Path) {
+    crate::lock::guard(private_locks()).remove(dir);
 }
 
 /// Remove private update folders a crashed or finished run left behind (older than a day).
-#[allow(dead_code)]
 pub fn clean_stale() {
-    let Ok(rd) = std::fs::read_dir(std::env::temp_dir()) else {
+    clean_stale_in(&std::env::temp_dir(), Duration::from_secs(86_400));
+}
+
+fn clean_stale_in(root: &Path, max_age: Duration) {
+    let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
     for e in rd.flatten() {
@@ -887,15 +796,68 @@ pub fn clean_stale() {
             .file_name()
             .to_string_lossy()
             .starts_with("whatrust-update-")
+            && e.file_type().is_ok_and(|t| t.is_dir())
             && e.metadata()
                 .and_then(|m| m.modified())
                 .ok()
                 .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > Duration::from_secs(86_400));
-        if stale {
-            let _ = std::fs::remove_dir_all(e.path());
+                .is_some_and(|age| age >= max_age);
+        if !stale {
+            continue;
+        }
+        // Only our marked folders are eligible; a held lock means another process
+        // still owns the staged update. Close the handle before removal on Windows.
+        let Ok(lock) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(e.path().join(PRIVATE_LOCK))
+        else {
+            continue;
+        };
+        if lock.try_lock().is_err() {
+            continue;
+        }
+        drop(lock);
+        let _ = std::fs::remove_dir_all(e.path());
+    }
+}
+
+fn safe_asset_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name
+            .chars()
+            .any(|c| c.is_control() || "/\\<>:\"|?*".contains(c))
+}
+
+/// Move a completed file into Downloads without replacing an existing file.
+fn persist_unique(
+    mut temp: tempfile::NamedTempFile,
+    dir: &Path,
+    name: &str,
+) -> std::io::Result<PathBuf> {
+    let path = Path::new(name);
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = path.extension().and_then(|s| s.to_str());
+    for n in 0..10_000 {
+        let filename = if n == 0 {
+            name.to_owned()
+        } else if let Some(ext) = ext {
+            format!("{stem} ({n}).{ext}")
+        } else {
+            format!("{stem} ({n})")
+        };
+        let target = dir.join(filename);
+        match temp.persist_noclobber(&target) {
+            Ok(_) => return Ok(target),
+            Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => temp = e.file,
+            Err(e) => return Err(e.error),
         }
     }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many existing update files",
+    ))
 }
 
 /// Download the planned asset and verify it against `SHA256SUMS`. On any failure
@@ -914,15 +876,12 @@ pub fn fetch(
         ));
     }
     // Ask for the checksum first: a release that cannot be verified is not downloaded at all.
-    let want = expected_checksum(net, release, &plan.asset.name)?;
-    let (dir, part, final_path, cleanup) = match &plan.dest {
-        Dest::Beside(d) => (d.clone(), d.join(".whatrust-update.part"), None, None),
-        Dest::Downloads(d) => (
-            d.clone(),
-            d.join(format!(".{}.part", plan.asset.name)),
-            Some(d.join(&plan.asset.name)),
-            None,
-        ),
+    let want = expected_checksum(net, release, &plan.asset.name, overridden)?;
+    if !safe_asset_name(&plan.asset.name) {
+        return Err(err(Kind::Unsupported, "Invalid update asset filename"));
+    }
+    let (dir, cleanup) = match &plan.dest {
+        Dest::Beside(d) | Dest::Downloads(d) => (d.clone(), None),
         Dest::Private => {
             let d = private_dir().map_err(|e| {
                 err(
@@ -930,51 +889,59 @@ pub fn fetch(
                     trf("Não foi possível criar uma pasta temporária: {0}", &[&e]),
                 )
             })?;
-            (d.clone(), d.join(&plan.asset.name), None, Some(d))
+            (d.clone(), Some(d))
         }
     };
-    if matches!(plan.dest, Dest::Downloads(_)) {
-        let _ = std::fs::create_dir_all(&dir);
+    let result = (|| {
+        if matches!(plan.dest, Dest::Downloads(_)) {
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| err(Kind::Io, format!("{}: {e}", dir.display())))?;
+        }
+        let mut temp = tempfile::Builder::new()
+            .prefix(".whatrust-update-")
+            .tempfile_in(&dir)
+            .map_err(|e| err(Kind::Io, format!("{}: {e}", dir.display())))?;
+        let part = temp.path().to_path_buf();
+        let got = download(
+            net,
+            &plan.asset.url,
+            &part,
+            temp.as_file_mut(),
+            plan.asset.size,
+            progress,
+        )?;
+        if got != want {
+            return Err(err(
+                Kind::Checksum,
+                trf(
+                    "{0} está danificado (a soma de verificação não confere); nada foi alterado.",
+                    &[&plan.asset.name],
+                ),
+            ));
+        }
+        let path = match &plan.dest {
+            Dest::Downloads(_) => persist_unique(temp, &dir, &plan.asset.name),
+            Dest::Private => temp
+                .persist_noclobber(dir.join(&plan.asset.name))
+                .map(|_| dir.join(&plan.asset.name))
+                .map_err(|e| e.error),
+            Dest::Beside(_) => temp.keep().map(|(_, path)| path).map_err(|e| e.error),
+        }
+        .map_err(|e| err(Kind::Io, format!("{}: {e}", dir.display())))?;
+        Ok(Staged {
+            path,
+            name: plan.asset.name.clone(),
+            kind: plan.kind,
+            cleanup: cleanup.clone(),
+        })
+    })();
+    if result.is_err() {
+        if let Some(d) = cleanup {
+            release_private(&d);
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
-    let cleanup_all = |part: &Path| {
-        let _ = std::fs::remove_file(part);
-        if let Some(c) = &cleanup {
-            let _ = std::fs::remove_dir_all(c);
-        }
-    };
-    let got = match download(net, &plan.asset.url, &part, plan.asset.size, progress) {
-        Ok(h) => h,
-        Err(e) => {
-            cleanup_all(&part);
-            return Err(e);
-        }
-    };
-    if got != want {
-        cleanup_all(&part);
-        return Err(err(
-            Kind::Checksum,
-            trf(
-                "{0} está danificado (a soma de verificação não confere); nada foi alterado.",
-                &[&plan.asset.name],
-            ),
-        ));
-    }
-    let path = match final_path {
-        Some(f) => {
-            if let Err(e) = std::fs::rename(&part, &f) {
-                cleanup_all(&part);
-                return Err(err(Kind::Io, format!("{}: {e}", f.display())));
-            }
-            f
-        }
-        None => part,
-    };
-    Ok(Staged {
-        path,
-        name: plan.asset.name.clone(),
-        kind: plan.kind,
-        cleanup,
-    })
+    result
 }
 
 // ---- applying -------------------------------------------------------------------------------
@@ -1056,12 +1023,23 @@ fn replace_file(new: &Path, target: &Path) -> Res<()> {
 
 /// Swap `new_app` in for `bundle`, keeping the old bundle until the new one is in place.
 fn swap_bundle(new_app: &Path, bundle: &Path) -> Res<()> {
+    swap_bundle_with(new_app, bundle, |from, to| std::fs::rename(from, to))
+}
+
+fn swap_bundle_with(
+    new_app: &Path,
+    bundle: &Path,
+    mut rename: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+) -> Res<()> {
     let parent = bundle
         .parent()
         .ok_or_else(|| err(Kind::Io, tr("Caminho do aplicativo inválido.")))?;
-    let old = parent.join(format!(".whatrust-old-{}.app", std::process::id()));
-    let _ = std::fs::remove_dir_all(&old);
-    std::fs::rename(bundle, &old).map_err(|e| {
+    let backup = tempfile::Builder::new()
+        .prefix(".whatrust-old-")
+        .tempdir_in(parent)
+        .map_err(|e| err(Kind::Io, format!("{}: {e}", parent.display())))?;
+    let old = backup.path().join("previous.app");
+    rename(bundle, &old).map_err(|e| {
         err(
             Kind::Install,
             trf(
@@ -1070,9 +1048,13 @@ fn swap_bundle(new_app: &Path, bundle: &Path) -> Res<()> {
             ),
         )
     })?;
-    if let Err(e) = std::fs::rename(new_app, bundle) {
+    if let Err(e) = rename(new_app, bundle) {
         // Put the old one back: the user must never be left without an app.
-        let back = std::fs::rename(&old, bundle);
+        let back = rename(&old, bundle);
+        if back.is_err() {
+            // Keep the only copy of the original bundle for manual recovery.
+            let _ = backup.keep();
+        }
         return Err(err(
             Kind::Install,
             trf(
@@ -1088,7 +1070,6 @@ fn swap_bundle(new_app: &Path, bundle: &Path) -> Res<()> {
             ),
         ));
     }
-    let _ = std::fs::remove_dir_all(&old);
     Ok(())
 }
 
@@ -1096,16 +1077,16 @@ fn apply_mac_tar(staged: &Staged, bundle: &Path) -> Res<Outcome> {
     let parent = bundle
         .parent()
         .ok_or_else(|| err(Kind::Io, tr("Caminho do aplicativo inválido.")))?;
-    let work = parent.join(format!(".whatrust-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work)
-        .map_err(|e| err(Kind::Io, format!("{}: {e}", work.display())))?;
+    let work = tempfile::Builder::new()
+        .prefix(".whatrust-update-")
+        .tempdir_in(parent)
+        .map_err(|e| err(Kind::Io, format!("{}: {e}", parent.display())))?;
     let result = (|| {
         let st = std::process::Command::new("tar")
             .arg("-xzf")
             .arg(&staged.path)
             .arg("-C")
-            .arg(&work)
+            .arg(work.path())
             .stdin(std::process::Stdio::null())
             .status()
             .map_err(|e| err(Kind::Install, format!("tar: {e}")))?;
@@ -1115,7 +1096,7 @@ fn apply_mac_tar(staged: &Staged, bundle: &Path) -> Res<Outcome> {
                 tr("Não foi possível descompactar a atualização."),
             ));
         }
-        let new_app = std::fs::read_dir(&work)
+        let new_app = std::fs::read_dir(work.path())
             .map_err(|e| err(Kind::Io, e.to_string()))?
             .flatten()
             .map(|e| e.path())
@@ -1131,7 +1112,6 @@ fn apply_mac_tar(staged: &Staged, bundle: &Path) -> Res<Outcome> {
         }
         swap_bundle(&new_app, bundle)
     })();
-    let _ = std::fs::remove_dir_all(&work);
     result?;
     // The downloaded copy must open without the "downloaded from the internet" gate.
     let _ = std::process::Command::new("xattr")
@@ -1225,11 +1205,24 @@ fn apply_deb(staged: &Staged, ctx: &ApplyCtx) -> Res<Outcome> {
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // No pkexec: keep the verified package where the user can find it.
-            let keep = ctx.downloads.join(&staged.name);
-            let _ = std::fs::create_dir_all(&ctx.downloads);
-            let path = if std::fs::copy(&staged.path, &keep).is_ok() {
+            let copy = || -> std::io::Result<PathBuf> {
+                if !safe_asset_name(&staged.name) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "invalid asset filename",
+                    ));
+                }
+                std::fs::create_dir_all(&ctx.downloads)?;
+                let mut temp = tempfile::Builder::new()
+                    .prefix(".whatrust-update-")
+                    .tempfile_in(&ctx.downloads)?;
+                std::io::copy(&mut std::fs::File::open(&staged.path)?, temp.as_file_mut())?;
+                temp.as_file().sync_all()?;
+                persist_unique(temp, &ctx.downloads, &staged.name)
+            };
+            let path = if let Ok(path) = copy() {
                 staged.discard();
-                keep
+                path
             } else {
                 staged.path.clone()
             };
@@ -1567,17 +1560,19 @@ mod tests {
             "https://github.com/someone/else/releases/download/v1/x",
             false
         ));
+        assert!(!asset_url_ok(
+            &format!("https://raw.githubusercontent.com/{REPO}/master/installers/whatRust_0.7.1_aarch64.dmg"),
+            false
+        ));
         assert!(asset_url_ok("/tmp/local", true));
     }
 
     #[test]
     fn a_writable_mac_app_uses_the_disk_image_when_the_release_has_no_tarball() {
+        let url = format!("{}v0.7.1/whatRust_0.7.1_aarch64.dmg", asset_prefix());
         let r = parse_release(&release_json(
             "v0.7.1",
-            &[(
-                "whatRust_0.7.1_aarch64.dmg",
-                "https://raw.githubusercontent.com/evdev/whatRust/master/installers/whatRust_0.7.1_aarch64.dmg",
-            )],
+            &[("whatRust_0.7.1_aarch64.dmg", &url)],
         ))
         .unwrap();
         let bundle = tempdir("macdmg").join("whatRust.app");
@@ -1589,58 +1584,29 @@ mod tests {
     }
 
     #[test]
-    fn the_installer_listing_is_the_release_when_github_has_none() {
-        let sums = "\
-5dda8d176dcc0bd004d722f42e73011fa401aedd594a3571d74e90f70b61d61b  whatRust_0.7.1_arm64-setup.exe
-eea77e5bd8c9136fadaa5dcc94ae0536029a75cd37444b0060ac8c1fddbb5367  whatRust_0.7.1_x64-setup.exe
-2507ca5d0629543f34b292ffb89dc30062b683624e2a332dd601127b50876a74  whatRust_0.7.1_aarch64.dmg
-deadbeef  ../not-a-file
-";
-        let base = installer_asset_base("master");
-        let rel = release_from_installer_listing(sums, &base).unwrap();
-        assert_eq!(rel.version, Version::new(0, 7, 1));
-        assert_eq!(
-            rel.asset("whatRust_0.7.1_aarch64.dmg").unwrap().url,
-            format!("{base}whatRust_0.7.1_aarch64.dmg")
-        );
-        assert!(rel.asset("SHA256SUMS").is_some());
-        assert!(asset_url_ok(
-            &rel.asset("whatRust_0.7.1_x64-setup.exe").unwrap().url,
-            false
-        ));
-        assert!(!asset_url_ok(
-            "https://raw.githubusercontent.com/evdev/whatRust/master/installers/../SHA256SUMS",
-            false
-        ));
-        assert!(!asset_url_ok(
-            "https://raw.githubusercontent.com/someone/whatRust/master/installers/whatRust_0.7.1_aarch64.dmg",
-            false
-        ));
-        assert!(!asset_url_ok(
-            "https://raw.githubusercontent.com/evdev/whatRust/feature/installers/whatRust_0.7.1_aarch64.dmg",
-            false
-        ));
-        let mixed = format!(
-            "{sums}{}  whatRust_0.8.0_aarch64.dmg\n{}  whatRust_0.8.0-rc.1_aarch64.dmg\n",
-            "b".repeat(64),
-            "c".repeat(64)
-        );
-        let rel = release_from_installer_listing(&mixed, &base).unwrap();
-        assert_eq!(rel.version, Version::new(0, 8, 0));
-        assert!(rel.asset("whatRust_0.7.1_aarch64.dmg").is_none());
-        assert!(rel.asset("whatRust_0.8.0-rc.1_aarch64.dmg").is_none());
-        assert!(rel.asset("whatRust_0.8.0_aarch64.dmg").is_some());
-        assert!(release_from_installer_listing("nope\n", &base).is_none());
+    fn missing_latest_release_does_not_use_branch_installers() {
+        let missing = latest_release_response(Err(FetchFail::Http(ureq3::Error::StatusCode(404))))
+            .unwrap_err();
+        assert_eq!(missing.kind, Kind::NoAsset);
+        let unavailable =
+            latest_release_response(Err(FetchFail::Http(ureq3::Error::StatusCode(500))))
+                .unwrap_err();
+        assert_eq!(unavailable.kind, Kind::Network);
+    }
+
+    #[test]
+    fn official_release_requires_official_checksum_asset() {
+        let url = format!("https://raw.githubusercontent.com/{REPO}/master/installers/SHA256SUMS");
+        let release = parse_release(&release_json("v0.7.1", &[("SHA256SUMS", &url)])).unwrap();
+        let error = expected_checksum(&Net::default(), &release, "installer", false).unwrap_err();
+        assert_eq!(error.kind, Kind::Unsupported);
     }
 
     #[test]
     fn the_published_macos_archive_is_installed_in_place() {
         let name = "whatRust_0.7.1_aarch64.app.tar.gz";
-        let rel = release_from_installer_listing(
-            &format!("{}  {name}\n", "ab".repeat(32)),
-            &installer_asset_base("master"),
-        )
-        .unwrap();
+        let url = format!("{}v0.7.1/{name}", asset_prefix());
+        let rel = parse_release(&release_json("v0.7.1", &[(name, &url)])).unwrap();
         assert_eq!(
             find_asset(&rel, AssetKind::MacTar, Arch::Arm64)
                 .unwrap()
@@ -1655,10 +1621,10 @@ deadbeef  ../not-a-file
     }
 
     /// Hits GitHub. Run with:
-    /// `cargo test --lib updater::tests::live_check_reads_the_published_installers -- --ignored --nocapture`
+    /// `cargo test --lib updater::tests::live_check_reads_the_published_release -- --ignored --nocapture`
     #[test]
     #[ignore]
-    fn live_check_reads_the_published_installers() {
+    fn live_check_reads_the_published_release() {
         let rel = fetch_latest(&Net::default()).unwrap();
         assert!(rel.version >= Version::new(0, 7, 1), "{}", rel.version);
         assert!(rel.asset("SHA256SUMS").is_some());
@@ -1990,6 +1956,65 @@ deadbeef  ../not-a-file
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .filter(|n| n.starts_with(".whatrust"))
             .collect()
+    }
+
+    #[test]
+    fn downloads_preserve_existing_files_and_staging_names() {
+        let _g = env_lock();
+        std::env::set_var(FEED_ENV, "/x");
+        let f = appimage_fixture("download-collision", b"new build");
+        std::fs::write(&f.sums, format!("{}  {}\n", sha(b"new build"), f.name)).unwrap();
+        let downloads = f.dir.join("Downloads");
+        std::fs::create_dir_all(&downloads).unwrap();
+        let existing = downloads.join(&f.name);
+        let old_part = downloads.join(format!(".{}.part", f.name));
+        std::fs::write(&existing, b"existing").unwrap();
+        std::fs::write(&old_part, b"unrelated").unwrap();
+        let plan = Plan {
+            kind: AssetKind::AppImage,
+            asset: f.release.asset(&f.name).unwrap().clone(),
+            dest: Dest::Downloads(downloads.clone()),
+        };
+        let result = fetch(&plan, &f.release, &Net::default(), &mut no_progress());
+        std::env::remove_var(FEED_ENV);
+        let staged = result.unwrap();
+        assert_eq!(
+            staged.path,
+            downloads.join("whatRust_9.0.0_amd64 (1).AppImage")
+        );
+        assert_eq!(std::fs::read(&staged.path).unwrap(), b"new build");
+        assert_eq!(std::fs::read(existing).unwrap(), b"existing");
+        assert_eq!(std::fs::read(old_part).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn writable_probe_preserves_preexisting_file() {
+        let d = tempdir("writable-probe");
+        let path = d.join(format!(".whatrust-write-test-{}", std::process::id()));
+        std::fs::write(&path, b"existing").unwrap();
+        assert!(dir_writable(&d));
+        assert_eq!(std::fs::read(path).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn stale_cleanup_preserves_active_and_unmarked_directories() {
+        let root = tempfile::tempdir().unwrap();
+        let active = private_dir_in(root.path()).unwrap();
+        let abandoned = private_dir_in(root.path()).unwrap();
+        std::fs::write(active.join("installer.exe"), b"active").unwrap();
+        std::fs::write(abandoned.join("installer.exe"), b"old").unwrap();
+        release_private(&abandoned);
+        let unrelated = root.path().join("whatrust-update-unrelated");
+        std::fs::create_dir(&unrelated).unwrap();
+        std::fs::write(unrelated.join("document"), b"keep").unwrap();
+        clean_stale_in(root.path(), Duration::ZERO);
+        assert_eq!(
+            std::fs::read(active.join("installer.exe")).unwrap(),
+            b"active"
+        );
+        assert!(!abandoned.exists());
+        assert_eq!(std::fs::read(unrelated.join("document")).unwrap(), b"keep");
+        release_private(&active);
     }
 
     #[cfg(unix)]
@@ -2381,6 +2406,28 @@ deadbeef  ../not-a-file
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn deb_fallback_preserves_existing_download() {
+        let (d, staged) = staged_installer(
+            "deb-collision",
+            "whatRust_9.0.0_amd64.deb",
+            AssetKind::Deb,
+            "verified",
+        );
+        let mut c = ctx(&d);
+        c.pkexec = "/nonexistent/pkexec".into();
+        std::fs::create_dir_all(&c.downloads).unwrap();
+        let existing = c.downloads.join(&staged.name);
+        std::fs::write(&existing, b"existing").unwrap();
+        let Outcome::Manual { path, .. } = apply(&Method::Deb, &staged, &c).unwrap() else {
+            panic!("expected manual install")
+        };
+        assert_eq!(path, c.downloads.join("whatRust_9.0.0_amd64 (1).deb"));
+        assert_eq!(std::fs::read(existing).unwrap(), b"existing");
+        assert_eq!(std::fs::read(path).unwrap(), b"#!/bin/sh\nverified\n");
+    }
+
     // ---- macOS ----
 
     #[cfg(unix)]
@@ -2497,6 +2544,67 @@ deadbeef  ../not-a-file
             std::fs::read(bundle.join("Contents/MacOS/whatrust")).unwrap(),
             b"old"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mac_update_preserves_preexisting_work_and_backup_folders() {
+        let d = tempdir("mac-existing-folders");
+        let apps = d.join("Applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let bundle = fake_app(&apps, "old");
+        let work = apps.join(format!(".whatrust-update-{}", std::process::id()));
+        let backup = apps.join(format!(".whatrust-old-{}.app", std::process::id()));
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&backup).unwrap();
+        std::fs::write(work.join("marker"), b"work").unwrap();
+        std::fs::write(backup.join("marker"), b"backup").unwrap();
+        let src = d.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        fake_app(&src, "new");
+        let staged = mac_staged(&d, &src);
+        apply(&Method::MacApp(bundle.clone()), &staged, &ctx(&d)).unwrap();
+        assert_eq!(
+            std::fs::read(bundle.join("Contents/MacOS/whatrust")).unwrap(),
+            b"new"
+        );
+        assert_eq!(std::fs::read(work.join("marker")).unwrap(), b"work");
+        assert_eq!(std::fs::read(backup.join("marker")).unwrap(), b"backup");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_mac_install_and_rollback_preserve_the_original_bundle() {
+        let d = tempdir("mac-rollback-fails");
+        let bundle = fake_app(&d, "old");
+        let mut calls = 0;
+        let e = swap_bundle_with(&d.join("new.app"), &bundle, |from, to| {
+            calls += 1;
+            if calls == 1 {
+                std::fs::rename(from, to)
+            } else {
+                Err(std::io::Error::other("simulated rename failure"))
+            }
+        })
+        .unwrap_err();
+        let backups: Vec<_> = std::fs::read_dir(&d)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with(".whatrust-old-")
+            })
+            .collect();
+        assert_eq!(backups.len(), 1);
+        let old = backups[0].join("previous.app");
+        assert_eq!(
+            std::fs::read(old.join("Contents/MacOS/whatrust")).unwrap(),
+            b"old"
+        );
+        assert!(e.msg.contains(&old.display().to_string()));
     }
 
     #[test]

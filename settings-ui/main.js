@@ -255,30 +255,41 @@ async function resetIcon() {
 
 async function chooseMentionSound() {
   if (!mentionAccountId) return;
+  const accountId = mentionAccountId;
   try {
-    const name = await invoke("choose_mention_sound", { accountId: mentionAccountId });
+    const name = await invoke("choose_mention_sound", { accountId });
     if (!name) return;
-    mentionSoundFile = name;
-    stashMentionForm();
-    showMentionSound();
+    updateMentionSound(accountId, name);
     flash("Changes saved ✓", 1500);
   } catch (e) { flash(String(e), 6000); }
 }
 
 async function resetMentionSound() {
   if (!mentionAccountId) return;
+  const accountId = mentionAccountId;
   try {
-    await invoke("reset_mention_sound", { accountId: mentionAccountId });
-    mentionSoundFile = null;
-    stashMentionForm();
-    showMentionSound();
+    await invoke("reset_mention_sound", { accountId });
+    updateMentionSound(accountId, null);
     flash("Changes saved ✓", 1500);
   } catch (e) { flash(String(e), 6000); }
+}
+
+function updateMentionSound(accountId, name) {
+  // The account selector can change while a native picker or command is open.
+  if (!mentionAccountList.some(account => account.id === accountId)) return;
+  if (accountId === mentionAccountId) {
+    mentionSoundFile = name;
+    stashMentionForm();
+    showMentionSound();
+  } else {
+    mentionAccounts[accountId] = { ...prefsForMention(accountId), sound_file: name };
+  }
 }
 
 let hostPlatform = "";
 let hostGeniex = false;
 let hostCohere = false;
+let settingsRecoveryNeeded = false;
 
 function paintChatSummaryConsent(on) {
   const state = document.getElementById("chat_summary_consent_state");
@@ -304,10 +315,13 @@ async function importBackup() {
     if (added === null || added === undefined) return;
     await loadAccounts();
     await load();
-    if (added > 0 && await Dlg.confirm(t("Backup restored. {0} new account(s) open after a restart and ask for the QR code.", [added]), { title: "Restart now?", okLabel: "Restart" })) {
+    const restartMessage = settingsRecoveryNeeded
+      ? t("Backup restored. Restart the app to reopen your account.")
+      : t("Backup restored. {0} new account(s) open after a restart and ask for the QR code.", [added]);
+    if ((added > 0 || settingsRecoveryNeeded) && await Dlg.confirm(restartMessage, { title: "Restart now?", okLabel: "Restart" })) {
       await invoke("restart_app");
     } else {
-      flash("Backup restored ✓", 2500);
+      flash(settingsRecoveryNeeded ? restartMessage : "Backup restored ✓", settingsRecoveryNeeded ? 12000 : 2500);
     }
   } catch (e) { flash(String(e), 6000); }
 }
@@ -793,7 +807,9 @@ async function loadAccounts() {
     renderMentionAccountSelect(true);
     renderStorageAccounts(mentionAccountList);
   } catch (e) {
-    document.getElementById('accounts-note').textContent = t('Could not load the accounts: {0}', [String(e)]);
+    const message = t('Could not load the accounts: {0}', [String(e)]);
+    document.getElementById('accounts-note').textContent = message;
+    flash(message, 12000);
   }
 }
 
@@ -1000,7 +1016,10 @@ window.addEventListener("DOMContentLoaded", () => {
   }
   document.getElementById("mention_alert_sound").addEventListener("change", syncMentionAlert);
   document.getElementById("mention_alert_popup").addEventListener("change", syncMentionAlert);
-  load().then(offerTranscriptionSetup).catch(e => flash(String(e), 6000));
+  load().then(offerTranscriptionSetup).catch(e => {
+    settingsRecoveryNeeded = true;
+    flash(String(e), 12000);
+  });
   loadAccounts();
   loadLock();
   wireLock();

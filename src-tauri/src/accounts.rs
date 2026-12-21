@@ -195,25 +195,30 @@ pub fn profile_dir(app: &AppHandle, id: &str) -> tauri::Result<PathBuf> {
 /// Delete an account's profile directory. No-op (and no error) when it does not
 /// exist. On macOS the per-identifier WKWebsiteDataStore is left to the system.
 #[cfg(not(target_os = "macos"))]
-pub fn delete_profile(app: &AppHandle, id: &str) {
-    if let Ok(dir) = profile_dir(app, id) {
-        // WebView2 can still hold files for a moment after its window is
-        // destroyed, so retry briefly instead of leaving an orphaned profile.
-        for attempt in 0..5 {
-            if std::fs::remove_dir_all(&dir).is_ok() || !dir.exists() {
-                return;
+pub fn delete_profile(app: &AppHandle, id: &str) -> Result<(), String> {
+    let dir = profile_dir(app, id).map_err(|error| error.to_string())?;
+    // WebView2 can still hold files briefly after its window is destroyed.
+    for attempt in 0..5 {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) if attempt == 4 => {
+                return Err(format!(
+                    "Could not remove account profile {}: {error}",
+                    dir.display()
+                ))
             }
-            if attempt < 4 {
-                std::thread::sleep(std::time::Duration::from_millis(200));
-            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(200)),
         }
     }
+    unreachable!()
 }
 
 #[cfg(target_os = "macos")]
-pub fn delete_profile(app: &AppHandle, id: &str) {
+pub fn delete_profile(app: &AppHandle, id: &str) -> Result<(), String> {
     // macOS uses data_store_identifier; the system owns the store. No-op.
     let _ = (app, id);
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -227,20 +232,49 @@ fn accounts_path(app: &AppHandle) -> tauri::Result<PathBuf> {
 }
 
 pub fn load(app: &AppHandle) -> AccountsFile {
+    load_checked(app).unwrap_or_default()
+}
+
+pub fn load_checked(app: &AppHandle) -> Result<AccountsFile, String> {
+    let path = accounts_path(app).map_err(|error| error.to_string())?;
+    load_at(&path).map_err(|error| error.to_string())
+}
+
+fn load_at(path: &std::path::Path) -> std::io::Result<AccountsFile> {
     use crate::jsonfile::Loaded;
-    let Ok(path) = accounts_path(app) else {
-        return AccountsFile::default();
-    };
-    match crate::jsonfile::read::<AccountsFile>(&path) {
-        Loaded::Ok(f) | Loaded::Recovered(f) => ensure_account(f),
-        Loaded::Missing => AccountsFile::default(),
+    match crate::jsonfile::read::<AccountsFile>(path) {
+        Loaded::Ok(f) | Loaded::Recovered(f) => Ok(ensure_account(f)),
+        Loaded::Missing => Ok(AccountsFile::default()),
         Loaded::Corrupt => {
-            // Defaults will overwrite this on the next save; keep a copy so the
-            // account list (and its profile ids) can be restored by hand.
-            crate::jsonfile::preserve_corrupt(&path);
-            AccountsFile::default()
+            crate::jsonfile::preserve_corrupt(path);
+            Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                tr("Não foi possível ler as contas salvas. Os arquivos foram preservados.")
+                    .into_owned(),
+            ))
         }
     }
+}
+
+/// Return account IDs only when the account file can be read reliably. Settings
+/// saves use this to avoid retaining preferences for removed accounts without
+/// discarding preferences if the account file is temporarily corrupt.
+pub fn known_account_ids(app: &AppHandle) -> Option<std::collections::HashSet<String>> {
+    known_account_ids_at(&accounts_path(app).ok()?)
+}
+
+fn known_account_ids_at(path: &std::path::Path) -> Option<std::collections::HashSet<String>> {
+    use crate::jsonfile::Loaded;
+    let file = match crate::jsonfile::read::<AccountsFile>(path) {
+        Loaded::Ok(file) | Loaded::Recovered(file) => ensure_account(file),
+        Loaded::Missing | Loaded::Corrupt => return None,
+    };
+    Some(
+        file.accounts
+            .into_iter()
+            .map(|account| account.id)
+            .collect(),
+    )
 }
 
 /// An empty configuration still needs one profile to display WhatsApp's login.
@@ -269,12 +303,57 @@ mod empty_account_tests {
         assert_eq!(file.next_seq, 7);
         assert_eq!(file.startup_account, None);
     }
+
+    #[test]
+    fn settings_account_filter_requires_a_readable_account_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        assert!(known_account_ids_at(&path).is_none());
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(known_account_ids_at(&path).is_none());
+        let mut file = AccountsFile::default();
+        add(&mut file, "Work");
+        crate::jsonfile::save(&path, &file).unwrap();
+        let ids = known_account_ids_at(&path).unwrap();
+        assert!(ids.contains("default") && ids.contains("acct-1"));
+    }
+
+    #[test]
+    fn corrupt_account_files_are_not_replaced_by_default_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let backup = crate::jsonfile::backup_path(&path);
+        std::fs::write(&path, b"bad primary").unwrap();
+        std::fs::write(&backup, b"bad backup").unwrap();
+        assert_eq!(
+            save_at(&path, &AccountsFile::default()).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"bad primary");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"bad backup");
+        assert_eq!(
+            std::fs::read(dir.path().join("accounts.json.corrupt")).unwrap(),
+            b"bad primary"
+        );
+
+        let mut recovered = AccountsFile::default();
+        add(&mut recovered, "Work");
+        std::fs::write(&backup, serde_json::to_vec(&recovered).unwrap()).unwrap();
+        assert_eq!(load_at(&path).unwrap(), recovered);
+        save_at(&path, &recovered).unwrap();
+        assert_eq!(load_at(&path).unwrap(), recovered);
+    }
 }
 
 pub fn save(app: &AppHandle, f: &AccountsFile) -> tauri::Result<()> {
     let path = accounts_path(app)?;
-    crate::jsonfile::save(&path, f)?;
+    save_at(&path, f)?;
     Ok(())
+}
+
+fn save_at(path: &std::path::Path, file: &AccountsFile) -> std::io::Result<()> {
+    load_at(path)?;
+    crate::jsonfile::save(path, file)
 }
 
 // ---------------------------------------------------------------------------

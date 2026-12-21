@@ -10,6 +10,27 @@ const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "mention-popup.js"), "utf8");
 const prefix = source.slice(0, source.indexOf('const openButton ='));
 
+test("a popup that survives a mark-as-read request accepts actions again", async () => {
+  let finish;
+  const controls = Object.fromEntries(["open", "mark-read", "send", "react"].map(id => [id, { disabled: false }]));
+  const errors = [];
+  const context = {
+    document: { getElementById: id => controls[id] },
+    updateEmojiAvailability() {},
+    showError: message => errors.push(message),
+    invoke: () => new Promise(resolve => { finish = resolve; }),
+  };
+  vm.createContext(context);
+  const start = source.indexOf('const openButton =');
+  const end = source.indexOf('const FILE_MAX', start);
+  vm.runInContext('const window = {};\n' + source.slice(start, end), context);
+  const waiting = vm.runInContext('chatAction("mention_mark_read")', context);
+  assert.ok(Object.values(controls).every(control => control.disabled));
+  finish(); await waiting;
+  assert.ok(Object.values(controls).every(control => !control.disabled));
+  assert.deepEqual(errors, [""]);
+});
+
 test("resize requests reserve room for reply controls that overflow the card", () => {
   let frame, request;
   const content = { clientHeight: 44, children: [{ offsetHeight: 44, getClientRects: () => [1] }] };

@@ -661,7 +661,7 @@ fn now_ms() -> u64 {
 }
 
 fn account_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
-    if !crate::todo::valid_account_id(id) {
+    if crate::transcript_store::profile_of(id).is_err() {
         return Err("forbidden".into());
     }
     let dir = app
@@ -673,13 +673,13 @@ fn account_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
     Ok(dir.join(format!("{id}.json")))
 }
 
-fn load_file(path: &std::path::Path) -> File {
+fn load_file(path: &std::path::Path) -> Result<File, String> {
     match crate::jsonfile::read(path) {
-        Loaded::Ok(file) | Loaded::Recovered(file) => file,
-        Loaded::Missing => File::default(),
+        Loaded::Ok(file) | Loaded::Recovered(file) => Ok(file),
+        Loaded::Missing => Ok(File::default()),
         Loaded::Corrupt => {
             crate::jsonfile::preserve_corrupt(path);
-            File::default()
+            Err("summary_storage_corrupt".into())
         }
     }
 }
@@ -796,6 +796,7 @@ pub async fn chat_summary_token_count(
 pub async fn summarize_chat(
     window: Webview,
     app: AppHandle,
+    request: tauri::ipc::Request<'_>,
     chat_id: String,
     chat_name: String,
     range: String,
@@ -809,7 +810,7 @@ pub async fn summarize_chat(
     partial_reason: Option<String>,
     message_count: u32,
 ) -> Result<u64, String> {
-    let account = account_of(&window, &app)?;
+    let account = crate::voice::account_of(&window, &app, &request)?;
     if !valid_chat_id(&chat_id) || !valid_range(&range) {
         return Err("bad_request".into());
     }
@@ -819,12 +820,8 @@ pub async fn summarize_chat(
     let draft_id = {
         let mut state = crate::lock::guard(&state.state);
         require_account(&app, &account)?;
-        let mut settings = settings::load(&app);
-        allow_summary(settings.chat_summary_consent, acknowledged).map_err(str::to_string)?;
-        if acknowledged && !settings.chat_summary_consent {
-            settings.chat_summary_consent = true;
-            settings::save(&app, &settings).map_err(|err| err.to_string())?;
-        }
+        load_file(&account_path(&app, &account)?)?;
+        settings::ensure_chat_summary_consent(&app, acknowledged)?;
         state.next_draft += 1;
         let id = state.next_draft;
         state
@@ -892,9 +889,10 @@ pub async fn summarize_chat(
 pub fn chat_summary_save(
     window: Webview,
     app: AppHandle,
+    request: tauri::ipc::Request<'_>,
     draft_id: u64,
 ) -> Result<ChatSummary, String> {
-    let account = account_of(&window, &app)?;
+    let account = crate::voice::account_of(&window, &app, &request)?;
     let state = app.state::<ChatSummaryState>();
     let mut state = crate::lock::guard(&state.state);
     require_account(&app, &account)?;
@@ -908,7 +906,7 @@ pub fn chat_summary_save(
     draft.created_at = now;
     draft.updated_at = now;
     let path = account_path(&app, &account)?;
-    let mut file = load_file(&path);
+    let mut file = load_file(&path)?;
     let stored = upsert(&mut file, draft);
     prune(&mut file);
     crate::jsonfile::save(&path, &file).map_err(|err| err.to_string())?;
@@ -917,10 +915,12 @@ pub fn chat_summary_save(
 }
 
 fn require_account(app: &AppHandle, account: &str) -> Result<(), String> {
-    if crate::accounts::load(app)
+    if crate::accounts::load_checked(app)?
         .accounts
         .iter()
-        .any(|row| row.id == account)
+        .any(|row| {
+            crate::transcript_store::profile_of(account).is_ok_and(|profile| row.id == profile)
+        })
     {
         Ok(())
     } else {
@@ -932,14 +932,18 @@ fn require_account(app: &AppHandle, account: &str) -> Result<(), String> {
 pub fn chat_summaries(
     window: Webview,
     app: AppHandle,
+    request: tauri::ipc::Request<'_>,
     chat_id: String,
 ) -> Result<Vec<ChatSummary>, String> {
-    let account = account_of(&window, &app)?;
+    let account = crate::voice::account_of(&window, &app, &request)?;
     if !valid_chat_id(&chat_id) {
         return Err("bad_request".into());
     }
+    let state = app.state::<ChatSummaryState>();
+    let _gate = crate::lock::guard(&state.state);
+    require_account(&app, &account)?;
     let path = account_path(&app, &account)?;
-    let file = load_file(&path);
+    let file = load_file(&path)?;
     let mut items: Vec<ChatSummary> = file
         .items
         .into_iter()
@@ -957,35 +961,83 @@ pub fn chat_summaries(
 pub fn chat_summary_delete(
     window: Webview,
     app: AppHandle,
+    request: tauri::ipc::Request<'_>,
     id: String,
     updated_at: Option<u64>,
 ) -> Result<(), String> {
-    let account = account_of(&window, &app)?;
+    let account = crate::voice::account_of(&window, &app, &request)?;
     if id.len() > 40 || !id.starts_with("cs-") {
         return Err("bad_request".into());
     }
     let state = app.state::<ChatSummaryState>();
     let _gate = crate::lock::guard(&state.state);
+    require_account(&app, &account)?;
     let path = account_path(&app, &account)?;
-    let mut file = load_file(&path);
+    let mut file = load_file(&path)?;
     if remove_entry(&mut file, &id, updated_at) {
         crate::jsonfile::save(&path, &file).map_err(|err| err.to_string())?;
     }
     Ok(())
 }
 
-pub fn delete_account(app: &AppHandle, account: &str) {
+pub fn delete_account(app: &AppHandle, account: &str) -> Result<(), String> {
     let state = app.state::<ChatSummaryState>();
     let mut state = crate::lock::guard(&state.state);
-    state.drafts.remove(account);
-    if let Ok(path) = account_path(app, account) {
-        for file in crate::jsonfile::sidecar_paths(&path)
-            .into_iter()
-            .chain([path])
+    state
+        .drafts
+        .retain(|key, _| crate::transcript_store::profile_of(key).ok() != Some(account));
+    let path = account_path(app, account)?;
+    let dir = path.parent().ok_or("summary_storage")?;
+    remove_account_files(dir, account)
+}
+
+fn remove_account_files(dir: &std::path::Path, account: &str) -> Result<(), String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => {
+            return Err(format!(
+                "Could not inspect chat summaries {}: {error}",
+                dir.display()
+            ))
+        }
+    };
+    let mut main = Vec::new();
+    let mut sidecars = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("Could not inspect chat summaries: {error}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some((key, suffix)) = name.split_once(".json") else {
+            continue;
+        };
+        if !matches!(suffix, "" | ".bak" | ".corrupt" | ".tmp")
+            || crate::transcript_store::profile_of(key).ok() != Some(account)
         {
-            let _ = std::fs::remove_file(file);
+            continue;
+        }
+        if suffix.is_empty() {
+            main.push(entry.path());
+        } else {
+            sidecars.push(entry.path());
         }
     }
+    for group in [main, sidecars] {
+        let mut failure = None;
+        for path in group {
+            if let Err(error) = std::fs::remove_file(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    failure.get_or_insert_with(|| {
+                        format!("Could not remove chat summary {}: {error}", path.display())
+                    });
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -994,18 +1046,82 @@ pub fn clear_chat_summary_consent(window: Webview, app: AppHandle) -> Result<(),
         return Err("forbidden".into());
     }
     crate::lock::require_unlocked(&app)?;
-    let mut settings = settings::load(&app);
-    settings.chat_summary_consent = false;
-    settings::save(&app, &settings).map_err(|err| err.to_string())?;
-    Ok(())
+    settings::clear_chat_summary_consent(&app)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn corrupt_summary_files_are_preserved_and_valid_backups_recover() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("summary.json");
+        let backup = crate::jsonfile::backup_path(&path);
+        std::fs::write(&path, b"damaged primary").unwrap();
+        std::fs::write(&backup, b"damaged backup").unwrap();
+        assert_eq!(
+            load_file(&path).map(|_| ()),
+            Err("summary_storage_corrupt".into())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"damaged primary");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"damaged backup");
+        assert_eq!(
+            std::fs::read(dir.path().join("summary.json.corrupt")).unwrap(),
+            b"damaged primary"
+        );
+
+        let saved = File {
+            next_seq: 7,
+            items: vec![sample("1@c.us", "1h", "A", 100)],
+        };
+        std::fs::write(&backup, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let recovered = load_file(&path).unwrap();
+        assert_eq!(recovered.next_seq, 7);
+        assert_eq!(recovered.items, saved.items);
+    }
+
     fn hour(n: u64) -> u64 {
         n * 3_600_000
+    }
+
+    #[test]
+    fn removing_profile_removes_all_login_summary_files_only() {
+        let dir = std::env::temp_dir().join(format!(
+            "whatrust-summary-remove-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let scoped = format!("default~{}", "a".repeat(64));
+        for name in [
+            "default.json".to_string(),
+            format!("{scoped}.json"),
+            format!("{scoped}.json.bak"),
+            "other.json".to_string(),
+            "default.json.unrelated".to_string(),
+        ] {
+            std::fs::write(dir.join(name), b"{}").unwrap();
+        }
+        remove_account_files(&dir, "default").unwrap();
+        assert!(!dir.join("default.json").exists());
+        assert!(!dir.join(format!("{scoped}.json")).exists());
+        assert!(!dir.join(format!("{scoped}.json.bak")).exists());
+        assert!(dir.join("other.json").exists());
+        assert!(dir.join("default.json.unrelated").exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn failed_summary_deletion_keeps_recovery_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("default.json");
+        std::fs::create_dir(&path).unwrap();
+        let backup = crate::jsonfile::backup_path(&path);
+        std::fs::write(&backup, b"recovery data").unwrap();
+        let error = remove_account_files(dir.path(), "default").unwrap_err();
+        assert!(error.contains(&path.display().to_string()));
+        assert_eq!(std::fs::read(backup).unwrap(), b"recovery data");
     }
 
     #[test]

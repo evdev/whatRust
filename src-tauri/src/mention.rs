@@ -107,7 +107,7 @@ struct Inner {
     cards: HashMap<String, Card>,
     /// Parked while locked, or waiting for a free slot. Newest first.
     waiting: VecDeque<Held>,
-    seen: HashMap<(String, String), Instant>,
+    seen: HashMap<(String, Option<[u8; 32]>, String), Instant>,
     /// Pictures accepted in the last few seconds, including ones whose window
     /// is not in `cards` yet. The second report of a photo arrives before the
     /// first window exists.
@@ -116,6 +116,7 @@ struct Inner {
 
 struct PhotoStamp {
     account: String,
+    identity: Option<[u8; 32]>,
     chat: String,
     sender: String,
     preview: String,
@@ -126,6 +127,8 @@ struct PhotoStamp {
 struct Card {
     history: Vec<Held>,
     account_label: String,
+    identity: Option<[u8; 32]>,
+    identity_address: Option<String>,
     automatic_geometry: Option<PopupGeometry>,
     manually_resized: bool,
     pending_resize: Option<PendingPopupResize>,
@@ -202,6 +205,8 @@ impl PopupGeometry {
 #[derive(Clone)]
 struct Held {
     account_label: String,
+    identity: Option<[u8; 32]>,
+    identity_address: Option<String>,
     chat_id: String,
     msg_id: String,
     chat_name: String,
@@ -686,6 +691,7 @@ fn duplicate_photo(
 
 struct Arrival<'a> {
     account: &'a str,
+    identity: Option<[u8; 32]>,
     chat: &'a str,
     sender: &'a str,
     preview: &'a str,
@@ -696,6 +702,7 @@ impl<'a> Arrival<'a> {
     fn from_card(card: &'a Card) -> Self {
         Self {
             account: &card.account_label,
+            identity: card.identity,
             chat: &card.chat_id,
             sender: &card.sender_name,
             preview: &card.preview,
@@ -706,6 +713,7 @@ impl<'a> Arrival<'a> {
     fn from_held(held: &'a Held) -> Self {
         Self {
             account: &held.account_label,
+            identity: held.identity,
             chat: &held.chat_id,
             sender: &held.sender_name,
             preview: &held.preview,
@@ -716,6 +724,7 @@ impl<'a> Arrival<'a> {
     fn from_stamp(stamp: &'a PhotoStamp) -> Self {
         Self {
             account: &stamp.account,
+            identity: stamp.identity,
             chat: &stamp.chat,
             sender: &stamp.sender,
             preview: &stamp.preview,
@@ -724,7 +733,10 @@ impl<'a> Arrival<'a> {
     }
 
     fn same_photo(&self, other: &Arrival<'_>) -> bool {
-        if self.account != other.account || self.at_ms.abs_diff(other.at_ms) > 8_000 {
+        if self.account != other.account
+            || self.identity != other.identity
+            || self.at_ms.abs_diff(other.at_ms) > 8_000
+        {
             return false;
         }
         self.chat == other.chat
@@ -834,7 +846,11 @@ fn hold_prune(queue: &mut VecDeque<Held>, now: Instant) {
 fn hold_push(queue: &mut VecDeque<Held>, mut item: Held, now: Instant) {
     item.queued = now;
     hold_prune(queue, now);
-    queue.retain(|held| !(held.account_label == item.account_label && held.msg_id == item.msg_id));
+    queue.retain(|held| {
+        !(held.account_label == item.account_label
+            && held.identity == item.identity
+            && held.msg_id == item.msg_id)
+    });
     queue.push_front(item);
     while queue.len() > HOLD_MAX {
         queue.pop_back();
@@ -872,9 +888,18 @@ fn hold_drop_account(queue: &mut VecDeque<Held>, account: &str) {
 
 /// `sent_at` of 0 drops every parked alert in the chat. A real send time
 /// keeps an alert that arrived after that send.
-fn hold_drop_chat(queue: &mut VecDeque<Held>, account: &str, chat: &str, sent_at: u64) {
+fn hold_drop_chat(
+    queue: &mut VecDeque<Held>,
+    account: &str,
+    identity: Option<[u8; 32]>,
+    chat: &str,
+    sent_at: u64,
+) {
     queue.retain(|held| {
-        !(held.account_label == account && held.chat_id == chat && answered_by(held.at_ms, sent_at))
+        !(held.account_label == account
+            && held.identity == identity
+            && held.chat_id == chat
+            && answered_by(held.at_ms, sent_at))
     });
 }
 
@@ -884,8 +909,10 @@ fn answered_by(alert_at: u64, sent_at: u64) -> bool {
     sent_at == 0 || alert_at <= sent_at
 }
 
-fn hold_drop_msg(queue: &mut VecDeque<Held>, account: &str, msg: &str) {
-    queue.retain(|held| !(held.account_label == account && held.msg_id == msg));
+fn hold_drop_msg(queue: &mut VecDeque<Held>, account: &str, identity: Option<[u8; 32]>, msg: &str) {
+    queue.retain(|held| {
+        !(held.account_label == account && held.identity == identity && held.msg_id == msg)
+    });
 }
 
 fn send_script(
@@ -895,7 +922,9 @@ fn send_script(
     popup: &str,
     kind: &str,
     request: &str,
+    identity: Option<&str>,
 ) -> String {
+    let identity = serde_json::to_string(&identity).unwrap();
     let chat = serde_json::to_string(chat_id).unwrap_or_else(|_| "\"\"".into());
     let msg = serde_json::to_string(msg_id).unwrap_or_else(|_| "\"\"".into());
     let body = serde_json::to_string(text).unwrap_or_else(|_| "\"\"".into());
@@ -903,7 +932,7 @@ fn send_script(
     let kind = serde_json::to_string(kind).unwrap_or_else(|_| "\"text\"".into());
     let request = serde_json::to_string(request).unwrap_or_else(|_| "\"\"".into());
     format!(
-        "window.__whatrustMentionSend&&window.__whatrustMentionSend({chat},{msg},{body},{label},{kind},{request})"
+        "window.__whatrustMentionSend&&window.__whatrustMentionSend({chat},{msg},{body},{label},{kind},{request},{identity})"
     )
 }
 
@@ -919,28 +948,36 @@ fn reaction_target<'a>(
         .then_some(requested)
 }
 
-fn chat_action_script(chat_id: &str, request: &str, action: ChatAction) -> String {
+fn chat_action_script(
+    chat_id: &str,
+    request: &str,
+    action: ChatAction,
+    identity: Option<&str>,
+) -> String {
+    let identity = serde_json::to_string(&identity).unwrap();
     let chat = serde_json::to_string(chat_id).unwrap_or_else(|_| "\"\"".into());
     let request = serde_json::to_string(request).unwrap_or_else(|_| "\"\"".into());
     let method = match action {
         ChatAction::Open => "openChatBottom",
         ChatAction::MarkRead => "markIsRead",
     };
-    format!("window.__whatrustMentionChatAction&&window.__whatrustMentionChatAction({chat},{request},'{method}')")
+    format!("window.__whatrustMentionChatAction&&window.__whatrustMentionChatAction({chat},{request},'{method}',{identity})")
 }
 
-fn listen_script(msg_id: &str, label: &str, request: &str) -> String {
+fn listen_script(msg_id: &str, label: &str, request: &str, identity: Option<&str>) -> String {
+    let identity = serde_json::to_string(&identity).unwrap();
     let msg = serde_json::to_string(msg_id).unwrap_or_else(|_| "\"\"".into());
     let label = serde_json::to_string(label).unwrap_or_else(|_| "\"\"".into());
     let request = serde_json::to_string(request).unwrap_or_else(|_| "\"\"".into());
     format!(
-        "window.__whatrustMentionListen&&window.__whatrustMentionListen({msg},{label},{request})"
+        "window.__whatrustMentionListen&&window.__whatrustMentionListen({msg},{label},{request},{identity})"
     )
 }
 
-fn ensure_script(msg_id: &str) -> String {
+fn ensure_script(msg_id: &str, identity: &str) -> String {
     let msg = serde_json::to_string(msg_id).unwrap_or_else(|_| "\"\"".into());
-    format!("window.__whatrustVoiceEnsure&&window.__whatrustVoiceEnsure({msg})")
+    let identity = serde_json::to_string(identity).unwrap();
+    format!("window.__whatrustVoiceEnsure&&window.__whatrustVoiceEnsure({msg},{identity})")
 }
 
 fn playable(bytes: &[u8]) -> Result<(String, Vec<u8>), String> {
@@ -1005,6 +1042,7 @@ pub fn mention_event(
     replies: bool,
     direct: bool,
     everyone: bool,
+    identity: Option<String>,
 ) -> Result<(), String> {
     crate::integration::remote(&window)?;
     crate::dlog::log(&format!("mention: event received {}", window.label()));
@@ -1027,8 +1065,13 @@ pub fn mention_event(
         return Ok(());
     }
     let prefs = effective_prefs(&settings, &crate::accounts::load(&app), &account);
+    let identity = identity.filter(|value| crate::todo::identity_digest(value).is_ok());
     let held = Held {
         account_label: account.clone(),
+        identity: identity
+            .as_deref()
+            .and_then(|value| crate::todo::identity_digest(value).ok()),
+        identity_address: identity,
         chat_id,
         msg_id: msg_id.clone(),
         chat_name: shown_name(&chat_name),
@@ -1058,7 +1101,7 @@ pub fn mention_event(
         inner
             .seen
             .retain(|_, at| now.duration_since(*at) <= SEEN_FOR);
-        let key = (account.clone(), message_token(&msg_id));
+        let key = (account.clone(), held.identity, message_token(&msg_id));
         if inner.seen.contains_key(&key) {
             return Ok(());
         }
@@ -1077,6 +1120,7 @@ pub fn mention_event(
         if !held.preview.is_empty() {
             inner.photos.push(PhotoStamp {
                 account: held.account_label.clone(),
+                identity: held.identity,
                 chat: held.chat_id.clone(),
                 sender: held.sender_name.clone(),
                 preview: held.preview.clone(),
@@ -1415,7 +1459,7 @@ pub async fn mention_listen(window: tauri::Webview, app: AppHandle) -> Result<He
         .fetch_add(1, Ordering::Relaxed)
         .to_string();
     let (tx, rx) = tokio::sync::oneshot::channel();
-    let (account, msg_id) = {
+    let (account, msg_id, identity) = {
         let state = popups(&app);
         let inner = lock::guard(&state.inner);
         let card = inner.cards.get(&label).ok_or("closed")?;
@@ -1437,9 +1481,18 @@ pub async fn mention_listen(window: tauri::Webview, app: AppHandle) -> Result<He
                 tx,
             },
         );
-        (account, msg_id)
+        (account, msg_id, card.identity_address.clone())
     };
-    if let Err(err) = ask_for_audio(&app, &account, &msg_id, &label, &request).await {
+    if let Err(err) = ask_for_audio(
+        &app,
+        &account,
+        &msg_id,
+        &label,
+        &request,
+        identity.as_deref(),
+    )
+    .await
+    {
         let state = popups(&app);
         take_audio_request(&mut lock::guard(&state.audio), &label, &request);
         return Err(err);
@@ -1516,11 +1569,17 @@ pub async fn mention_transcript(
     }
     lock::require_unlocked(&app)?;
     let label = window.label().to_string();
-    let (account_label, msg_id, voice) = {
+    let (account_label, identity, address, msg_id, voice) = {
         let state = popups(&app);
         let inner = lock::guard(&state.inner);
         let card = inner.cards.get(&label).ok_or("closed")?;
-        (card.account_label.clone(), card.msg_id.clone(), card.voice)
+        (
+            card.account_label.clone(),
+            card.identity,
+            card.identity_address.clone(),
+            card.msg_id.clone(),
+            card.voice,
+        )
     };
     if !voice {
         return Ok(crate::voice::VoiceView {
@@ -1534,10 +1593,10 @@ pub async fn mention_transcript(
         });
     }
     let account = account_id_from_label(&account_label);
-    let view = crate::voice::lookup_for(&app, &account, msg_id.clone()).await?;
+    let view = crate::voice::lookup_for(&app, &account, identity, msg_id.clone()).await?;
     if view.status == "missing" {
-        if let Some(page) = app.get_webview(&account_label) {
-            let _ = page.eval(ensure_script(&msg_id));
+        if let (Some(address), Some(page)) = (address.as_deref(), app.get_webview(&account_label)) {
+            let _ = page.eval(ensure_script(&msg_id, address));
         }
     }
     Ok(view)
@@ -1580,7 +1639,12 @@ pub async fn mention_reply(
         } else {
             card.msg_id.clone()
         };
-        (card.account_label.clone(), card.chat_id.clone(), message_id)
+        (
+            card.account_label.clone(),
+            card.chat_id.clone(),
+            message_id,
+            card.identity_address.clone(),
+        )
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
     let request = popups(&app)
@@ -1621,6 +1685,7 @@ pub async fn mention_reply(
         &label,
         prepared.kind,
         &request,
+        card.3.as_deref(),
     );
     if let Err(err) = deliver_reply(&app, &card.0, &script).await {
         let state = popups(&app);
@@ -1632,13 +1697,40 @@ pub async fn mention_reply(
         _ => {
             let state = popups(&app);
             take_pending_reply(&mut lock::guard(&state.pending), &label, &request);
-            Err(tr("Não foi possível enviar.").into_owned())
+            Err(if prepared.kind == "reaction" {
+                tr("Não foi possível enviar.").into_owned()
+            } else {
+                tr("Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente.").into_owned()
+            })
         }
     };
     if result.is_ok() && prepared.kind != "reaction" {
         close_popup(&app, &label);
     }
     result
+}
+
+#[tauri::command]
+pub fn mention_pending(
+    window: tauri::Webview,
+    app: AppHandle,
+    label: String,
+    request: String,
+) -> Result<bool, String> {
+    crate::integration::remote(&window)?;
+    lock::require_unlocked(&app)?;
+    if !is_popup(&label) {
+        return Err("forbidden".into());
+    }
+    let state = popups(&app);
+    let owns = lock::guard(&state.inner)
+        .cards
+        .get(&label)
+        .is_some_and(|card| card.account_label == window.label());
+    Ok(owns
+        && lock::guard(&state.pending)
+            .get(&label)
+            .is_some_and(|item| item.request == request))
 }
 
 #[tauri::command]
@@ -1753,11 +1845,17 @@ async fn request_chat_action(
     }
     lock::require_unlocked(app)?;
     let label = window.label().to_string();
-    let (account, chat, at_ms) = {
+    let (account, identity, address, chat, at_ms) = {
         let state = popups(app);
         let inner = lock::guard(&state.inner);
         let card = inner.cards.get(&label).ok_or("closed")?;
-        (card.account_label.clone(), card.chat_id.clone(), card.at_ms)
+        (
+            card.account_label.clone(),
+            card.identity,
+            card.identity_address.clone(),
+            card.chat_id.clone(),
+            card.at_ms,
+        )
     };
     // Keep newer alerts that arrive while WhatsApp is handling the request.
     let read_through = (SystemTime::now()
@@ -1791,7 +1889,12 @@ async fn request_chat_action(
         },
     );
     if view
-        .eval(chat_action_script(&chat, &request, action))
+        .eval(chat_action_script(
+            &chat,
+            &request,
+            action,
+            address.as_deref(),
+        ))
         .is_err()
     {
         lock::guard(&state.chat_actions).remove(&request);
@@ -1807,7 +1910,7 @@ async fn request_chat_action(
     }
     match action {
         ChatAction::Open => close_popup(app, &label),
-        ChatAction::MarkRead => settle(app, &account, &chat, "", read_through),
+        ChatAction::MarkRead => settle(app, &account, identity, &chat, "", read_through),
     }
     Ok(())
 }
@@ -1853,8 +1956,15 @@ pub fn mention_settled(
     chat_id: String,
     msg_id: String,
     at_ms: u64,
+    identity: Option<String>,
 ) -> Result<(), String> {
     crate::integration::remote(&window)?;
+    let Some(identity) = identity
+        .as_deref()
+        .and_then(|value| crate::todo::identity_digest(value).ok())
+    else {
+        return Ok(());
+    };
     let account = window.label().to_string();
     if msg_id.is_empty() && !plausible_id(&chat_id) {
         return Ok(());
@@ -1862,7 +1972,14 @@ pub fn mention_settled(
     if !msg_id.is_empty() && !plausible_id(&msg_id) {
         return Ok(());
     }
-    settle(&app, &account, &chat_id, &msg_id, millis(at_ms));
+    settle(
+        &app,
+        &account,
+        Some(identity),
+        &chat_id,
+        &msg_id,
+        millis(at_ms),
+    );
     Ok(())
 }
 
@@ -1901,7 +2018,7 @@ fn millis(at_ms: u64) -> u64 {
 }
 
 fn chime(app: &AppHandle, account_id: &str) {
-    crate::mention_sound::play(app, account_id);
+    crate::mention_sound::play_alert(app, account_id);
 }
 
 fn account_id_from_label(label: &str) -> String {
@@ -1943,7 +2060,7 @@ fn stage(app: &AppHandle, mut held: Held, sound: bool) -> String {
     if let Some(label) = inner
         .cards
         .iter()
-        .find(|(_, card)| same_popup_chat(&card.account_label, &card.chat_id, &held))
+        .find(|(_, card)| same_popup_chat(&card.account_label, card.identity, &card.chat_id, &held))
         .map(|(label, _)| label.clone())
     {
         let card = inner.cards.get_mut(&label).unwrap();
@@ -2005,6 +2122,8 @@ fn card_from_held(held: Held, sound: bool) -> Card {
     Card {
         history: Vec::new(),
         account_label: held.account_label,
+        identity: held.identity,
+        identity_address: held.identity_address,
         automatic_geometry: None,
         manually_resized: false,
         pending_resize: None,
@@ -2031,13 +2150,15 @@ fn card_from_held(held: Held, sound: bool) -> Card {
     }
 }
 
-fn same_popup_chat(account: &str, chat: &str, item: &Held) -> bool {
-    account == item.account_label && chat == item.chat_id
+fn same_popup_chat(account: &str, identity: Option<[u8; 32]>, chat: &str, item: &Held) -> bool {
+    account == item.account_label && identity == item.identity && chat == item.chat_id
 }
 
 fn held_from_card(card: &Card) -> Held {
     Held {
         account_label: card.account_label.clone(),
+        identity: card.identity,
+        identity_address: card.identity_address.clone(),
         chat_id: card.chat_id.clone(),
         msg_id: card.msg_id.clone(),
         chat_name: card.chat_name.clone(),
@@ -2059,6 +2180,8 @@ fn held_from_card(card: &Card) -> Held {
 }
 
 fn apply_held(card: &mut Card, item: Held, sound: bool) {
+    card.identity = item.identity;
+    card.identity_address = item.identity_address;
     card.message_order = item.order;
     card.msg_id = item.msg_id;
     card.chat_name = item.chat_name;
@@ -2143,19 +2266,26 @@ pub fn on_unlock(app: &AppHandle) {
 }
 
 pub fn drop_account(app: &AppHandle, label: &str) {
-    settle(app, label, "", "", 0);
+    settle(app, label, None, "", "", 0);
 }
 
-fn settle(app: &AppHandle, account: &str, chat_id: &str, msg_id: &str, sent_at: u64) {
+fn settle(
+    app: &AppHandle,
+    account: &str,
+    identity: Option<[u8; 32]>,
+    chat_id: &str,
+    msg_id: &str,
+    sent_at: u64,
+) {
     let (labels, refresh, changed) = {
         let state = popups(app);
         let mut inner = lock::guard(&state.inner);
         if msg_id.is_empty() && chat_id.is_empty() {
             hold_drop_account(&mut inner.waiting, account);
         } else if msg_id.is_empty() {
-            hold_drop_chat(&mut inner.waiting, account, chat_id, sent_at);
+            hold_drop_chat(&mut inner.waiting, account, identity, chat_id, sent_at);
         } else {
-            hold_drop_msg(&mut inner.waiting, account, msg_id);
+            hold_drop_msg(&mut inner.waiting, account, identity, msg_id);
         }
         let mut labels = Vec::new();
         let mut refresh = Vec::new();
@@ -2165,6 +2295,9 @@ fn settle(app: &AppHandle, account: &str, chat_id: &str, msg_id: &str, sent_at: 
                 continue;
             }
             let matches = |item: &Held| {
+                if (!chat_id.is_empty() || !msg_id.is_empty()) && item.identity != identity {
+                    return false;
+                }
                 if !msg_id.is_empty() {
                     item.msg_id == msg_id
                 } else if chat_id.is_empty() {
@@ -2213,16 +2346,22 @@ async fn filter_waiting(app: &AppHandle) {
     let groups = {
         let state = popups(app);
         let inner = lock::guard(&state.inner);
-        let mut groups: HashMap<String, Vec<(String, String)>> = HashMap::new();
+        let mut groups: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
         for held in &inner.waiting {
+            let Some(address) = held.identity_address.as_ref() else {
+                continue;
+            };
             groups
-                .entry(held.account_label.clone())
+                .entry((held.account_label.clone(), address.clone()))
                 .or_default()
                 .push((held.chat_id.clone(), held.msg_id.clone()));
         }
         groups
     };
-    for (account, rows) in groups {
+    for ((account, address), rows) in groups {
+        let Ok(identity) = crate::todo::identity_digest(&address) else {
+            continue;
+        };
         let Some(view) = app.get_webview(&account) else {
             continue;
         };
@@ -2243,7 +2382,7 @@ async fn filter_waiting(app: &AppHandle) {
                 },
             );
         }
-        if view.eval(filter_script(&token, &rows)).is_err() {
+        if view.eval(filter_script(&token, &rows, &address)).is_err() {
             let state = popups(app);
             lock::guard(&state.filters).remove(&token);
             continue;
@@ -2252,7 +2391,9 @@ async fn filter_waiting(app: &AppHandle) {
             let state = popups(app);
             let mut inner = lock::guard(&state.inner);
             inner.waiting.retain(|held| {
-                held.account_label != account || !drop_ids.iter().any(|id| id == &held.msg_id)
+                held.account_label != account
+                    || held.identity != Some(identity)
+                    || !drop_ids.iter().any(|id| id == &held.msg_id)
             });
         } else {
             let state = popups(app);
@@ -2261,14 +2402,17 @@ async fn filter_waiting(app: &AppHandle) {
     }
 }
 
-fn filter_script(token: &str, rows: &[(String, String)]) -> String {
+fn filter_script(token: &str, rows: &[(String, String)], identity: &str) -> String {
     let rows: Vec<_> = rows
         .iter()
         .map(|(chat, msg)| serde_json::json!({ "chatId": chat, "msgId": msg }))
         .collect();
     let rows = serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into());
     let token = serde_json::to_string(token).unwrap_or_else(|_| "\"\"".into());
-    format!("window.__whatrustMentionFilter&&window.__whatrustMentionFilter({token},{rows})")
+    let identity = serde_json::to_string(identity).unwrap_or_else(|_| "null".into());
+    format!(
+        "window.__whatrustMentionFilter&&window.__whatrustMentionFilter({token},{rows},{identity})"
+    )
 }
 
 fn pump(app: &AppHandle) {
@@ -2421,11 +2565,12 @@ async fn ask_for_audio(
     msg_id: &str,
     label: &str,
     request: &str,
+    identity: Option<&str>,
 ) -> Result<(), String> {
     let Some(view) = app.get_webview(account) else {
         return Err(tr("O WhatsApp ainda está abrindo. Tente de novo.").into_owned());
     };
-    view.eval(listen_script(msg_id, label, request))
+    view.eval(listen_script(msg_id, label, request, identity))
         .map_err(|_| tr("Não foi possível reproduzir o áudio.").to_string())
 }
 
@@ -3033,6 +3178,7 @@ mod tests {
             "mention-1",
             "text",
             "request-1",
+            Some("1555@c.us"),
         );
         assert!(js.contains(r#"say \"hi\""#));
         assert!(js.starts_with("window.__whatrustMentionSend&&"));
@@ -3086,6 +3232,8 @@ mod tests {
     fn sample(account: &str, msg: &str, queued: Instant) -> Held {
         Held {
             account_label: account.into(),
+            identity: None,
+            identity_address: None,
             chat_id: "1@g.us".into(),
             msg_id: msg.into(),
             chat_name: "Family".into(),
@@ -3108,10 +3256,20 @@ mod tests {
 
     #[test]
     fn popup_grouping_requires_the_same_account_and_chat() {
-        let item = sample("account-one", "false_1@g.us_msg", Instant::now());
-        assert!(same_popup_chat("account-one", "1@g.us", &item));
-        assert!(!same_popup_chat("account-two", "1@g.us", &item));
-        assert!(!same_popup_chat("account-one", "2@g.us", &item));
+        let mut item = sample("account-one", "false_1@g.us_msg", Instant::now());
+        assert!(same_popup_chat("account-one", None, "1@g.us", &item));
+        assert!(!same_popup_chat("account-two", None, "1@g.us", &item));
+        assert!(!same_popup_chat("account-one", None, "2@g.us", &item));
+        assert!(!same_popup_chat(
+            "account-one",
+            Some([1; 32]),
+            "1@g.us",
+            &item
+        ));
+        item.identity = Some([1; 32]);
+        let card = card_from_held(item, false);
+        assert_eq!(card.identity, Some([1; 32]));
+        assert_eq!(super::held_from_card(&card).identity, Some([1; 32]));
     }
 
     #[test]
@@ -3275,12 +3433,37 @@ mod tests {
         queue.push_back(same);
         queue.push_back(newer);
         queue.push_back(other);
-        hold_drop_chat(&mut queue, "wa-default", "1@g.us", 2_000);
+        hold_drop_chat(&mut queue, "wa-default", None, "1@g.us", 2_000);
         let left: Vec<_> = queue.iter().map(|held| held.msg_id.as_str()).collect();
         assert_eq!(left, ["false_1@g.us_new", "false_2@g.us_other"]);
-        hold_drop_chat(&mut queue, "wa-default", "1@g.us", 0);
+        hold_drop_chat(&mut queue, "wa-default", None, "1@g.us", 0);
         assert_eq!(queue.len(), 1);
         assert_eq!(queue[0].chat_id, "2@g.us");
+    }
+
+    #[test]
+    fn settling_one_login_preserves_the_other_logins_alerts() {
+        let now = Instant::now();
+        let mut first = sample("wa-default", "false_1@g.us_shared", now);
+        first.identity = Some([1; 32]);
+        let mut second = first.clone();
+        second.identity = Some([2; 32]);
+        let mut queue = VecDeque::new();
+        hold_push(&mut queue, first.clone(), now);
+        hold_push(&mut queue, second.clone(), now);
+        assert_eq!(queue.len(), 2);
+        hold_drop_chat(&mut queue, "wa-default", Some([2; 32]), "1@g.us", 0);
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].identity, first.identity);
+        queue.push_back(second);
+        super::hold_drop_msg(
+            &mut queue,
+            "wa-default",
+            Some([2; 32]),
+            "false_1@g.us_shared",
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].identity, first.identity);
     }
 
     #[test]
@@ -3355,6 +3538,8 @@ mod tests {
             samples.push((tone * 8000.0) as i16);
         }
         let wav = crate::voice_ogg::pcm_wav(&samples, 16_000, 1);
+        let slow_wav = crate::voice_ogg::pcm_wav(&vec![0; 361], 1, 1);
+        assert!(prepare_reply("", "voice", "voice.wav", "audio/wav", &b64(&slow_wav)).is_err());
         let voice = prepare_reply("", "voice", "voice.m4a", "audio/mp4", &b64(&wav)).unwrap();
         let media = voice.media.unwrap();
         assert_eq!(media.filename, "voice.ogg");

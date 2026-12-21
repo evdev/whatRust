@@ -89,6 +89,38 @@ jobs:
         if: matrix.js
         run: node src-tauri/resources/bridge.test.mjs
 
+      - name: Login isolation and bridge permission regression tests
+        if: matrix.js
+        run: >-
+          node --test
+          settings-ui/mention-sound-runtime.test.mjs
+          src-tauri/resources/autoreply-runtime.test.mjs
+          src-tauri/resources/bookmarks-runtime.test.mjs
+          src-tauri/resources/bridge-permissions.test.mjs
+          src-tauri/resources/schedule-identity-runtime.test.mjs
+          src-tauri/resources/todo-daylight.test.mjs
+          src-tauri/resources/todo-navigation.test.mjs
+          src-tauri/resources/todo-ownership-runtime.test.mjs
+          src-tauri/resources/todo-reply-runtime.test.mjs
+          src-tauri/resources/transcript-privacy.browser.test.mjs
+          src-tauri/resources/transcript-search-context.browser.test.mjs
+
+      - name: Translation, layout, and page performance regression tests
+        if: matrix.js
+        run: |
+          CHROME_BIN="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium)"
+          export CHROME_BIN
+          node --test --test-concurrency=2 \
+            src-tauri/resources/auto-translate.test.mjs \
+            src-tauri/resources/auto-translate.browser.test.mjs \
+            src-tauri/resources/page-performance.test.mjs \
+            src-tauri/resources/page-performance.browser.test.mjs \
+            src-tauri/resources/sidebar-layout.browser.test.mjs \
+            src-tauri/resources/todo-idle.browser.test.mjs \
+            src-tauri/resources/voice-layout.browser.test.mjs \
+            settings-ui/mention-popup.test.mjs \
+            scripts/patch-wppconnect-wa.test.mjs
+
       - name: sync status tests — offline button after idle
         if: matrix.js
         run: node --test src-tauri/resources/sync-status.test.mjs
@@ -107,7 +139,7 @@ jobs:
 
       - name: message actions tests
         if: matrix.js
-        run: node --test src-tauri/resources/message-actions.test.mjs src-tauri/resources/calendar-actions.test.mjs
+        run: node --test src-tauri/resources/message-actions.test.mjs src-tauri/resources/message-actions.browser.test.mjs src-tauri/resources/calendar-actions.test.mjs
 
       - name: quick reply tests
         if: matrix.js

@@ -87,6 +87,7 @@
     now = now || Date.now();
     if (token && tokens && tokens.indexOf(token) !== -1) return true;
     if (!inflight || now > inflight.until) return false;
+    if (token && inflight.token) return token === inflight.token;
     return fold(text) === fold(inflight.text);
   }
 
@@ -192,12 +193,22 @@
     return !!enabled && !!row && row.status === "armed" && !!armedAt && row.armed_at_ms === armedAt;
   }
 
+  function agentConsentText(backend, level, host) {
+    if (root.__WR_LANG === "pt-BR") {
+      var translated = "As mensagens desta conversa serão enviadas para " + backend + ". O nível de ferramentas selecionado (" + level + ") é uma instrução, não um limite imposto. O agente pode usar as ferramentas disponíveis, agir e guardar uma cópia. Configure as permissões no próprio agente.";
+      return host ? translated + " Servidor do webhook: " + host + "." : translated;
+    }
+    var text = "Messages in this chat go to " + backend + ". The selected tool level (" + level + ") is an instruction, not an enforced limit. The agent may use its available tools, act, and keep a copy. Configure its permissions in the agent.";
+    return host ? text + " Webhook host: " + host + "." : text;
+  }
+
   if (root.__WHATRUST_TEST) {
     root.__whatrustAutoreplyApi = {
       normalizeChatId: normalizeChatId,
       isDirectId: isDirectId,
       isFresh: isFresh,
       canSendForTurn: canSendForTurn,
+      agentConsentText: agentConsentText,
       withinCannedHours: withinCannedHours,
       initialCannedText: initialCannedText,
       replySettingsChanged: replySettingsChanged,
@@ -223,6 +234,9 @@
   var pending = {};
   var inflight = {};
   var busy = {};
+  // A local outgoing message immediately blocks the chat, even while the
+  // asynchronous pause command is still being persisted.
+  var selfPausedAt = {};
   var history = {};
   var historyOrder = [];
 
@@ -256,7 +270,9 @@
   var bannerHost = null;
   var HOST_STYLE = "display:flex;align-items:center;flex:0 1 auto;min-width:0;margin-inline-end:6px";
   var open = false;
-  var watching = false;
+  var watching = null;
+  var watched = new WeakSet();
+  var watchEpoch = 0;
   var menuQuietUntil = 0;
 
   var mine = {};
@@ -264,11 +280,104 @@
   var recentSends = {};
   var answered = {};
   var bannerTimer = null;
+  var boundIdentity = "";
+  var identityRequest = null;
+  var storageCorrupt = false;
+  var storageIdentity = null;
+
+  function currentIdentity() {
+    if (typeof root.__wrStandinAccountIdentity !== "function") return null;
+    try { return root.__wrStandinAccountIdentity() || ""; } catch (_) { return ""; }
+  }
+
+  function identityReady() {
+    var identity = currentIdentity();
+    return identity === null || (!!identity && identity === boundIdentity);
+  }
+
+  function resetIdentityWork() {
+    if (storageIdentity !== currentIdentity()) {
+      storageCorrupt = false;
+      storageIdentity = null;
+    }
+    Object.keys(timers).forEach(function (id) { clearTimeout(timers[id]); });
+    timers = {};
+    pending = {};
+    batchStart = {};
+    inflight = {};
+    busy = {};
+    selfPausedAt = {};
+    recentSends = {};
+    answered = {};
+    history = {};
+    historyOrder = [];
+    mine = {};
+    mineAt = 0;
+    chats = {};
+    privacyAck = false;
+    prefs.enabled = false;
+    caughtUp = false;
+    stateLoaded = false;
+  }
+
+  function ensureIdentity() {
+    var identity = currentIdentity();
+    if (identity === null) return Promise.resolve(true);
+    if (!identity) {
+      if (boundIdentity) {
+        boundIdentity = "";
+        resetIdentityWork();
+        if (!identityRequest) {
+          identityRequest = invoke("autoreply_suspend").catch(function () {}).finally(function () { identityRequest = null; });
+        }
+      }
+      return Promise.resolve(false);
+    }
+    if (identity === boundIdentity) return Promise.resolve(true);
+    if (identityRequest) return identityRequest.then(ensureIdentity);
+    boundIdentity = "";
+    resetIdentityWork();
+    var connection = root.WPP, model = connection && connection.conn;
+    var verify = typeof root.__wrVerifyLegacyAccountIdentity === "function"
+      ? Promise.resolve().then(function () { return root.__wrVerifyLegacyAccountIdentity(); })
+      : Promise.resolve().then(function () { return typeof root.__wrLegacyAccountIdentity === "function" ? root.__wrLegacyAccountIdentity() : ""; });
+    identityRequest = verify.then(function (legacyIdentity) {
+      if (root.WPP !== connection || (connection && connection.conn) !== model || currentIdentity() !== identity) throw new Error("identity_changed");
+      return invoke("autoreply_bind_identity", { identity: identity, legacyIdentity: legacyIdentity || null });
+    }).then(function (snapshot) {
+      if (currentIdentity() !== identity) return false;
+      boundIdentity = identity;
+      if (snapshot) applySnapshot(snapshot);
+      return true;
+    }).catch(function (error) {
+      if (currentIdentity() === identity && root.WPP === connection) markStorageError(error);
+      return false;
+    }).finally(function () { identityRequest = null; });
+    return identityRequest.then(function (ready) {
+      return currentIdentity() !== identity ? ensureIdentity() : ready;
+    });
+  }
+
+  if (typeof root.addEventListener === "function") root.addEventListener("whatrust-legacy-identity-verified", function () {
+    if (!boundIdentity || boundIdentity !== currentIdentity()) return;
+    boundIdentity = "";
+    ensureIdentity();
+  });
 
   function invoke(cmd, args) {
     var tauri = root.__TAURI__;
     if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") return Promise.reject("no_tauri");
-    return tauri.core.invoke(cmd, args === undefined ? {} : args);
+    if (cmd.indexOf("autoreply_") === 0 && cmd !== "autoreply_bind_identity" && cmd !== "autoreply_suspend" && !identityReady()) {
+      return Promise.reject("identity_unavailable");
+    }
+    var identity = currentIdentity();
+    if (["autoreply_state", "autoreply_set_chat", "autoreply_set_access", "autoreply_set_reply_mode", "autoreply_pause_self", "autoreply_get_chat_doc", "autoreply_save_chat_doc", "autoreply_reset_chat_doc", "autoreply_open_chat_doc"].indexOf(cmd) !== -1) {
+      args = Object.assign({}, args || {}, { expected_identity: identity || "" });
+    }
+    return tauri.core.invoke(cmd, args === undefined ? {} : args).then(function (result) {
+      if (identity !== currentIdentity()) throw new Error("identity_changed");
+      return result;
+    });
   }
 
   function rememberMine() {
@@ -330,9 +439,8 @@
     var stale = inflight[chatId];
     if (stale && Date.now() > stale.until) delete inflight[chatId];
     var record = rowFor(chatId) || {};
-    // Tokens are the strong signal. The text covers the short window between
-    // typing the reply and WhatsApp reporting its id, during which the echo
-    // arrives with no token this page knows yet.
+    // Prefer the reserved message token. Text is a fallback when WhatsApp
+    // cannot provide an id before the send or the event has no token.
     if (isStandinEcho(token, text, record.tokens || [], inflight[chatId], Date.now())) {
       return true;
     }
@@ -401,6 +509,9 @@
 
   function applySnapshot(snapshot) {
     if (!snapshot) return;
+    var recovering = storageCorrupt;
+    storageCorrupt = false;
+    storageIdentity = null;
     prefs.enabled = !!snapshot.enabled;
     prefs.delay_secs = snapshot.delay_secs || prefs.delay_secs;
     prefs.voice = !!snapshot.voice;
@@ -418,6 +529,16 @@
       (chat.aliases || []).forEach(function (alias) { next[alias] = chat; });
     });
     chats = next;
+    if (recovering) {
+      // A human reply may have arrived while the damaged file prevented its
+      // pause from being saved. Keep the local block and persist it now.
+      Object.keys(selfPausedAt).forEach(function (id) {
+        var row = rowFor(id), marker = selfPausedAt[id];
+        if (!row || !marker || marker.reason !== "human") return;
+        if (marker.armedAt !== row.armed_at_ms) { delete selfPausedAt[id]; return; }
+        if (row.status === "armed" || (row.status === "paused" && row.pause_reason === "delivery")) pauseForHuman(id);
+      });
+    }
     if (!prefs.enabled) {
       Object.keys(timers).forEach(function (id) { clearTimeout(timers[id]); });
       timers = {};
@@ -430,8 +551,26 @@
   var stateLoaded = false;
   var caughtUp = false;
 
+  function markStorageError(error) {
+    if (String(error && error.message || error).indexOf("standin_storage_corrupt") === -1) return;
+    storageCorrupt = true;
+    storageIdentity = currentIdentity();
+    Object.keys(timers).forEach(function (id) { clearTimeout(timers[id]); });
+    timers = {};
+    pending = {};
+    batchStart = {};
+    stateLoaded = false;
+    caughtUp = false;
+    paint(true);
+  }
+
   function refresh() {
-    return invoke("autoreply_state").then(function (snapshot) {
+    var identity = currentIdentity(), connection = root.WPP;
+    return ensureIdentity().then(function (ready) {
+      if (!ready) return null;
+      return invoke("autoreply_state");
+    }).then(function (snapshot) {
+      if (!snapshot || !identityReady()) return;
       var first = !stateLoaded;
       stateLoaded = true;
       applySnapshot(snapshot);
@@ -440,7 +579,9 @@
         catchUp();
       }
       return snapshot;
-    }).catch(function () {});
+    }).catch(function (error) {
+      if (currentIdentity() === identity && root.WPP === connection) markStorageError(error);
+    });
   }
 
   root.__whatrustStandinPrefs = function (next) {
@@ -533,7 +674,19 @@
 
   function statusOf(id) {
     var row = rowFor(id);
+    if (row && row.status === "armed" && pausedBySelf(id)) return "paused";
     return row && row.status || "off";
+  }
+
+  function pausedBySelf(id) {
+    var row = rowFor(id);
+    return !!(row && selfPausedAt[row.id || id]);
+  }
+
+  function canSendNow(id, armedAt) {
+    var row = rowFor(id);
+    return !storageCorrupt && identityReady() && !pausedBySelf(id) && !!row && (row.reply_mode === "canned" || privacyAck) &&
+      canSendForTurn(prefs.enabled, row, armedAt);
   }
 
   function ensureHost() {
@@ -560,6 +713,11 @@
   }
 
   function accessWord(value) {
+    if (root.__WR_LANG === "pt-BR") {
+      if (value === "read") return "Consultas";
+      if (value === "full") return "Todas as ferramentas";
+      return "Somente memória";
+    }
     if (value === "read") return "Lookups";
     if (value === "full") return "Full tools";
     return "Memory only";
@@ -743,6 +901,7 @@
   }
 
   function paint(immediate) {
+    if (!identityReady() && !storageCorrupt) { hideStandin(); return; }
     if (!open) {
       var stale = panelShadow && panelShadow.querySelector(".panel");
       if (stale) stale.remove();
@@ -770,8 +929,9 @@
     var chatRow = rowFor(current.id) || {};
     var access = chatRow.access || "memory";
     var replyMode = chatRow.reply_mode || "ai";
-    var shown = (prefs.enabled ? "on:" : "off:") + status + ":" + (prefs.agent ? access : "") + ":" + (prefs.backend_id || "") + ":" + replyMode + ":" + (chatRow.canned_text || "") + ":" + JSON.stringify(chatRow.canned_hours || null);
-    var label = prefs.enabled && status === "armed"
+    var needsConsent = prefs.enabled && status === "armed" && replyMode !== "canned" && !privacyAck;
+    var shown = (storageCorrupt ? "error:" : "") + (prefs.enabled ? "on:" : "off:") + status + ":" + (chatRow.pause_reason || "") + ":" + needsConsent + ":" + (prefs.agent ? access : "") + ":" + (prefs.backend_id || "") + ":" + replyMode + ":" + (chatRow.canned_text || "") + ":" + JSON.stringify(chatRow.canned_hours || null);
+    var label = storageCorrupt ? "Stand-in: Error" : needsConsent ? "Stand-in: Confirm" : prefs.enabled && status === "armed"
       ? "Stand-in: On"
       : prefs.enabled && status === "paused"
         ? "Stand-in: Paused"
@@ -825,8 +985,16 @@
     dot.className = "dot";
     dot.setAttribute("data-state", status === "armed" || status === "paused" ? status : "off");
     var subText = document.createElement("span");
-    subText.textContent = !prefs.enabled
+    subText.textContent = storageCorrupt
+      ? (root.__WR_LANG === "pt-BR" ? "Não foi possível ler os dados do assistente." : "Could not read stand-in data.")
+      : !prefs.enabled
       ? "Off in Settings"
+      : needsConsent
+        ? (root.__WR_LANG === "pt-BR" ? "Confirme o serviço selecionado para continuar" : "Confirm the selected backend to continue")
+      : status === "paused" && chatRow.pause_reason === "delivery"
+        ? (root.__WR_LANG === "pt-BR" ? "Não foi possível confirmar o envio. Confira a conversa antes de retomar." : "Delivery could not be confirmed. Check this chat before resuming.")
+      : status === "paused" && chatRow.pause_reason === "identity"
+        ? (root.__WR_LANG === "pt-BR" ? "Revise as instruções desta conversa antes de retomar nesta conta" : "Review this chat's instructions before resuming for this login")
       : status === "armed"
         ? "Replying in this chat"
         : status === "paused"
@@ -844,6 +1012,15 @@
     close.appendChild(closeGlyph());
     close.addEventListener("click", function () { open = false; paint(true); });
     head.appendChild(titles);
+    if (storageCorrupt) {
+      head.appendChild(close);
+      panel.appendChild(head);
+      var storageHint = document.createElement("div");
+      storageHint.className = "hint";
+      storageHint.textContent = root.__WR_LANG === "pt-BR" ? "Os arquivos foram preservados. Corrija os dados antes de retomar." : "The files were preserved. Repair the data before resuming.";
+      panel.appendChild(storageHint);
+      return;
+    }
     var headActions = document.createElement("div");
     headActions.className = "head-actions";
     function button(text, kind, fn) {
@@ -855,6 +1032,7 @@
       headActions.appendChild(el);
     }
     if (status === "armed") {
+      if (needsConsent) button("Review and continue", "primary", function () { confirmArm(current, "resume"); });
       button("Pause", "", function () { setChat(current, "pause", false); });
     } else if (status === "paused") {
       button("Resume", "primary", function () { confirmArm(current, "resume"); });
@@ -934,10 +1112,10 @@
       var accessField = document.createElement("label");
       accessField.className = "field";
       var accessLabel = document.createElement("span");
-      accessLabel.textContent = "What the agent may do";
+      accessLabel.textContent = root.__WR_LANG === "pt-BR" ? "Instruções de ferramentas para o agente" : "Tool instructions for the agent";
       var accessSelect = document.createElement("select");
-      accessSelect.setAttribute("aria-label", "What the agent may do");
-      [["memory", "Memory only"], ["read", "Lookups"], ["full", "Full tools"]].forEach(function (pair) {
+      accessSelect.setAttribute("aria-label", accessLabel.textContent);
+      [["memory", accessWord("memory")], ["read", accessWord("read")], ["full", accessWord("full")]].forEach(function (pair) {
         var opt = document.createElement("option");
         opt.value = pair[0];
         opt.textContent = pair[1];
@@ -970,6 +1148,11 @@
       });
       accessField.appendChild(accessLabel);
       accessField.appendChild(accessSelect);
+      var accessNotice = document.createElement("small");
+      accessNotice.textContent = root.__WR_LANG === "pt-BR"
+        ? "Estas são instruções, não limites impostos. Configure as permissões no agente; ele ainda poderá usar as ferramentas disponíveis."
+        : "These are instructions, not enforced limits. Configure tool permissions in the agent; it may still use its available tools.";
+      accessField.appendChild(accessNotice);
       accessField.appendChild(confirmTools);
       accessField.appendChild(applyTools);
       panel.appendChild(accessField);
@@ -1146,10 +1329,7 @@
     var where = prefs.backend;
     var level = accessWord((rowFor(current.id) && rowFor(current.id).access) || "memory");
     if (prefs.agent) {
-      copy.textContent = "Messages in this chat go to " + where + ". It can use the access level shown (" + level + "), and it may act and keep a copy.";
-      if (prefs.backend_id === "grok_bot" && prefs.grok_host) {
-        copy.textContent += " Webhook host: " + prefs.grok_host + ".";
-      }
+      copy.textContent = agentConsentText(where, level, prefs.backend_id === "grok_bot" ? prefs.grok_host : "");
     } else {
       copy.textContent = "Messages in this chat will be sent to " + where + ".";
     }
@@ -1202,6 +1382,9 @@
   }
 
   function setChat(current, action, ack) {
+    var priorRow = rowFor(current.id);
+    var pauseKey = priorRow && priorRow.id || current.id;
+    var priorPause = selfPausedAt[pauseKey];
     invoke("autoreply_set_chat", {
       chat_id: current.id,
       chat_name: current.name,
@@ -1209,6 +1392,9 @@
       action: action,
       ack_privacy: !!ack,
     }).then(function (snapshot) {
+      if ((action === "arm" || action === "resume") && selfPausedAt[pauseKey] === priorPause) {
+        delete selfPausedAt[pauseKey];
+      }
       applySnapshot(snapshot);
       open = true;
       paint(true);
@@ -1300,7 +1486,7 @@
   function loadRecent(chatId) {
     var wpp = root.WPP;
     if (!wpp || !wpp.chat || typeof wpp.chat.getMessages !== "function") return Promise.resolve([]);
-    return Promise.resolve(wpp.chat.getMessages(chatId, { count: prefs.agent ? 40 : 25 })).then(function (list) {
+    return Promise.resolve().then(function () { return wpp.chat.getMessages(chatId, { count: prefs.agent ? 40 : 25 }); }).then(function (list) {
       return (list || []).map(mapMessage).filter(function (msg) { return msg.id; })
         .sort(function (a, b) { return a.timestamp_ms - b.timestamp_ms; });
     }).catch(function () { return []; });
@@ -1310,11 +1496,13 @@
     var have = history[chatId] || [];
     if (have.length >= HISTORY_CAP) return Promise.resolve(have);
     var wpp = root.WPP;
+    var identity = currentIdentity();
     var oldest = have[0] && have[0].id;
     if (!wpp || !wpp.chat || typeof wpp.chat.getMessages !== "function") return Promise.resolve(have);
     var args = { count: 100, direction: "before" };
     if (oldest) args.id = oldest;
-    return Promise.resolve(wpp.chat.getMessages(chatId, args)).then(function (list) {
+    return Promise.resolve().then(function () { return wpp.chat.getMessages(chatId, args); }).then(function (list) {
+      if (root.WPP !== wpp || currentIdentity() !== identity || !identityReady()) return [];
       var mapped = (list || []).map(mapMessage).filter(function (msg) { return msg.id; });
       var seen = {};
       have.forEach(function (msg) { seen[msg.id] = true; });
@@ -1368,52 +1556,124 @@
     })).then(function () { return messages; });
   }
 
-  async function sendText(chatId, step, pendingMsgs, armedAt) {
-    var wpp = root.WPP;
+  async function sendText(chatId, step, pendingMsgs, armedAt, expectedConnection) {
+    var wpp = expectedConnection || root.WPP;
+    var identity = currentIdentity();
+    if (root.WPP !== wpp || currentIdentity() !== identity || !identityReady()) return false;
     if (!wpp || !wpp.chat || typeof wpp.chat.sendTextMessage !== "function") {
       throw new Error("WhatsApp is still opening");
     }
-    if (!canSendForTurn(prefs.enabled, rowFor(chatId), armedAt)) return false;
+    if (!canSendNow(chatId, armedAt)) return false;
     var wait = Math.max(1500, Math.min(4000, String(step.text || "").length * 25));
     if (typeof wpp.chat.markIsComposing === "function") {
       Promise.resolve().then(function () { return wpp.chat.markIsComposing(chatId, wait); }).catch(function () {});
     }
     await new Promise(function (resolve) { setTimeout(resolve, wait); });
-    applySnapshot(await invoke("autoreply_state"));
-    if (!canSendForTurn(prefs.enabled, rowFor(chatId), armedAt)) {
+    if (root.WPP !== wpp || currentIdentity() !== identity || !identityReady()) return false;
+    var reservedId = "";
+    if (typeof wpp.chat.generateMessageID === "function") {
+      reservedId = await new Promise(function (resolve) {
+        var timer = setTimeout(function () { resolve(""); }, 1500);
+        Promise.resolve().then(function () { return wpp.chat.generateMessageID(chatId); }).then(function (id) {
+          clearTimeout(timer);
+          var value = widText(id);
+          var prefix = "true_" + chatId + "_";
+          resolve(value.indexOf(prefix) === 0 && value.length > prefix.length ? value : "");
+        }, function () { clearTimeout(timer); resolve(""); });
+      });
+    }
+    if (root.WPP !== wpp || currentIdentity() !== identity || !identityReady()) return false;
+    var snapshot;
+    try { snapshot = await invoke("autoreply_state"); }
+    catch (error) {
+      if (currentIdentity() !== identity || !identityReady()) return false;
+      throw error;
+    }
+    if (root.WPP !== wpp || currentIdentity() !== identity || !identityReady()) return false;
+    applySnapshot(snapshot);
+    if (!canSendNow(chatId, armedAt)) {
       return false;
     }
     if ((step.turn_id || "").indexOf("canned-") === 0 && !withinCannedHours((rowFor(chatId) || {}).canned_hours, new Date())) {
       await invoke("autoreply_record_outside_hours", {
-        chat_id: chatId, armed_at_ms: armedAt,
+        identity: identity, chat_id: chatId, armed_at_ms: armedAt,
         incoming_tokens: (pendingMsgs || []).map(function (msg) { return msg.msg_token || messageToken(msg.id); })
       });
       return false;
     }
-    inflight[chatId] = { text: step.text, until: Date.now() + 20000, turn_id: step.turn_id };
+    var claim = { identity: identity, chat_id: chatId, armed_at_ms: armedAt, turn_id: step.turn_id || "", action: "reserve" };
+    if (!await invoke("autoreply_send_state", claim)) return false;
+    function canContinue() {
+      var row = rowFor(chatId);
+      return !storageCorrupt && identityReady() && root.WPP === wpp && currentIdentity() === identity && prefs.enabled &&
+        !pausedBySelf(chatId) && row && row.armed_at_ms === armedAt && (row.reply_mode === "canned" || privacyAck) &&
+        (row.status === "armed" || (row.status === "paused" && row.pause_reason === "delivery"));
+    }
+    if (!canContinue()) {
+      await invoke("autoreply_send_state", Object.assign({}, claim, { action: "not_started" })).catch(function () {});
+      return false;
+    }
+    var flight = { text: step.text, token: messageToken(reservedId), until: Date.now() + 60000, turn_id: step.turn_id };
+    inflight[chatId] = flight;
     var token;
+    var submitted = false;
     try {
-      var sent = await wpp.chat.sendTextMessage(chatId, step.text, { createChat: false, waitForAck: true });
-      var id = sent && (typeof sent.id === "string" ? sent.id : widText(sent.id));
-      var result = sent && sent.sendMsgResult && sent.sendMsgResult.messageSendResult;
-      var codes = wpp.whatsapp && wpp.whatsapp.SendMsgResult;
-      if (!id || sent.ack < 0 || (result != null && codes && codes.OK != null && result !== codes.OK)) {
-        throw new Error("WhatsApp rejected the reply");
+      var options = { createChat: false, waitForAck: true };
+      if (reservedId) options.messageId = reservedId;
+      var sent = await new Promise(function (resolve, reject) {
+        var timer = setTimeout(function () { reject(new Error("delivery_timeout")); }, 60000);
+        Promise.resolve().then(function () {
+          if (!canContinue()) throw new Error("not_started");
+          submitted = true;
+          return wpp.chat.sendTextMessage(chatId, step.text, options);
+        }).then(function (value) {
+          clearTimeout(timer); resolve(value);
+        }, function (error) { clearTimeout(timer); reject(error); });
+      });
+      if (root.WPP !== wpp || currentIdentity() !== identity || !identityReady()) return false;
+      var id = sent && widText(sent.id);
+      var prefix = "true_" + chatId + "_";
+      var ack = sent && sent.ack;
+      var enums = wpp.whatsapp && wpp.whatsapp.enums;
+      var ackCodes = enums && enums.ACK;
+      var result = sent && sent.sendMsgResult;
+      var code = result && typeof result === "object" ? result.messageSendResult : result;
+      if (!id || (reservedId ? id !== reservedId : id.indexOf(prefix) !== 0 || id.length <= prefix.length) ||
+          !Number.isInteger(ack) || ack < 1 || ack > 4 ||
+          (ackCodes && ["SENT", "RECEIVED", "READ", "PLAYED"].some(function (name, index) {
+            return ackCodes[name] != null && ackCodes[name] !== index + 1;
+          })) || (result != null && (!enums || !enums.SendMsgResult || enums.SendMsgResult.OK == null || code !== enums.SendMsgResult.OK))) {
+        throw new Error("delivery_uncertain");
       }
       token = messageToken(id);
       rememberSend(chatId, step.text, token);
+    } catch (error) {
+      if (!submitted) {
+        await invoke("autoreply_send_state", Object.assign({}, claim, { action: "not_started" })).catch(function () {});
+        return false;
+      }
+      if (root.WPP === wpp && currentIdentity() === identity && identityReady()) {
+        var pausedRow = rowFor(chatId);
+        selfPausedAt[pausedRow && pausedRow.id || chatId] = {};
+        await invoke("autoreply_send_state", Object.assign({}, claim, { action: "uncertain" })).catch(function () {});
+      }
+      throw new Error("delivery_uncertain");
     } finally {
-      delete inflight[chatId];
+      if (inflight[chatId] === flight) delete inflight[chatId];
     }
     rememberAnswered(chatId, pendingMsgs, 600000, true);
     await invoke("autoreply_record_sent", {
+      identity: identity,
       chat_id: chatId,
       turn_id: step.turn_id || "",
       msg_token: token,
       incoming_tokens: (pendingMsgs || []).map(function (msg) { return msg.msg_token || messageToken(msg.id); }),
       text: step.text,
     }).catch(function () {
-      // The message is already sent. Keep it marked in this webview.
+      if (root.WPP !== wpp || currentIdentity() !== identity || !identityReady()) return;
+      var pausedRow = rowFor(chatId);
+      selfPausedAt[pausedRow && pausedRow.id || chatId] = {};
+      showBanner(chatId, root.__WR_LANG === "pt-BR" ? "Resposta enviada, mas o estado não foi salvo. Confira a conversa antes de retomar." : "Reply sent, but its state could not be saved. Check this chat before resuming.");
     });
     return true;
   }
@@ -1450,11 +1710,16 @@
     });
   }
 
-  function turn(chatId, name, pendingMsgs, round, exchanges, expectedArmedAt) {
+  function turn(chatId, name, pendingMsgs, round, exchanges, expectedArmedAt, expectedConnection) {
+    if (expectedConnection && root.WPP !== expectedConnection) return Promise.resolve();
     if (busy[chatId] && round === 0) return Promise.resolve();
     busy[chatId] = true;
+    var busyScope = busy;
     var armedAt = expectedArmedAt || (rowFor(chatId) || {}).armed_at_ms;
+    var connection = expectedConnection || root.WPP;
+    var identity = currentIdentity();
     return loadRecent(chatId).then(function (loaded) {
+      if (root.WPP !== connection || currentIdentity() !== identity || !identityReady()) return null;
       var messages = loaded.slice();
       // Keep anything an earlier search round already paged in, so a second
       // search does not start over from the newest 25 and re-fetch the same
@@ -1485,11 +1750,13 @@
         return { messages: messages, incomingIds: incomingIds };
       });
     }).then(function (ready) {
-      if (ready.skip) {
+      if (!ready || root.WPP !== connection || currentIdentity() !== identity || !identityReady()) return null;
+      if (ready.skip || !canSendNow(chatId, armedAt)) {
         forgetAnswered(chatId, pendingMsgs);
         return refresh();
       }
       return invoke("autoreply_turn", {
+        identity: identity,
         chat_id: chatId,
         chat_name: name,
         messages: ready.messages,
@@ -1498,24 +1765,28 @@
         round: round || 0,
       });
     }).then(function (step) {
+      if (root.WPP !== connection || currentIdentity() !== identity || !identityReady()) return;
       if (!step || step.kind === "idle") return refresh();
       if (step.kind === "tool" && round < 3) {
         return runTool(chatId, step).then(function (text) {
+          if (root.WPP !== connection || currentIdentity() !== identity || !identityReady()) return;
           var next = (exchanges || []).slice();
           next.push({ role: "assistant", content: JSON.stringify(step) });
           // Rust frames this in <search_results> when it rebuilds the prompt.
           next.push({ role: "user", content: String(text || "").slice(0, 8000) });
-          return turn(chatId, name, pendingMsgs, round + 1, next, armedAt);
+          return turn(chatId, name, pendingMsgs, round + 1, next, armedAt, connection);
         });
       }
       if (step.kind === "send") {
-        return sendText(chatId, step, pendingMsgs, armedAt).then(function (sent) {
+        return sendText(chatId, step, pendingMsgs, armedAt, connection).then(function (sent) {
+          if (root.WPP !== connection || currentIdentity() !== identity || !identityReady()) return;
           if (!sent) forgetAnswered(chatId, pendingMsgs);
-        }).catch(function () {
+        }).catch(function (error) {
+          if (root.WPP !== connection || currentIdentity() !== identity || !identityReady()) return;
           forgetAnswered(chatId, pendingMsgs);
-          showBanner(chatId, root.__WR_LANG === "pt-BR"
-            ? "A resposta automática não foi enviada."
-            : "The stand-in could not send the reply.");
+          showBanner(chatId, error && error.message === "delivery_uncertain"
+            ? (root.__WR_LANG === "pt-BR" ? "Não foi possível confirmar o envio. Confira a conversa antes de retomar." : "Delivery could not be confirmed. Check this chat before resuming.")
+            : (root.__WR_LANG === "pt-BR" ? "A resposta automática não foi enviada." : "The stand-in could not send the reply."));
         }).then(refresh);
       }
       if (step.kind === "skip" || step.kind === "paused") {
@@ -1527,9 +1798,10 @@
       forgetAnswered(chatId, pendingMsgs);
       return refresh();
     }).catch(function () {
+      if (root.WPP !== connection || currentIdentity() !== identity || !identityReady()) return;
       forgetAnswered(chatId, pendingMsgs);
       return refresh();
-    }).then(function () { busy[chatId] = false; });
+    }).then(function () { busyScope[chatId] = false; });
   }
 
   function schedule(chatId, name, msg) {
@@ -1539,18 +1811,21 @@
       });
       return;
     }
-    if (!prefs.enabled || statusOf(chatId) !== "armed") return;
+    if (!prefs.enabled || statusOf(chatId) !== "armed" || pausedBySelf(chatId)) return;
     if (!msg.id && !msg.msg_token) return;
     if (alreadyAnswered(chatId, msg)) return;
     // The event only fires for a new message, so a missing timestamp means the
     // field has not settled yet; treat it as now instead of dropping the reply.
     if (!(msg.timestamp_ms > 0)) msg.timestamp_ms = Date.now();
     var armed = (rowFor(chatId) || {}).armed_at_ms || 0;
-    if (!armed || !isFresh(msg.timestamp_ms, armed, Date.now())) return;
+    if (!armed || !canSendNow(chatId, armed) || !isFresh(msg.timestamp_ms, armed, Date.now())) return;
     // Recorded now, so the second event WhatsApp emits for the same message
     // cannot queue a second answer while the first one is still being written.
     rememberAnswered(chatId, [msg], 120000);
-    var bag = pending[chatId] || (pending[chatId] = { name: name, msgs: [] });
+    var bag = pending[chatId];
+    if (!bag || bag.connection !== root.WPP || bag.identity !== currentIdentity()) {
+      bag = pending[chatId] = { name: name, msgs: [], connection: root.WPP, identity: currentIdentity() };
+    }
     if (name) bag.name = name;
     if (!bag.msgs.some(function (have) { return sameMessage(have, msg); })) bag.msgs.push(msg);
     bag.msgs.sort(function (a, b) { return a.timestamp_ms - b.timestamp_ms; });
@@ -1565,6 +1840,11 @@
     delete timers[chatId];
     var bag = pending[chatId];
     if (!bag || !bag.msgs.length) return;
+    if (bag.connection !== root.WPP || bag.identity !== currentIdentity() || !identityReady()) {
+      delete pending[chatId];
+      delete batchStart[chatId];
+      return;
+    }
     if (busy[chatId]) {
       timers[chatId] = setTimeout(function () { fire(chatId); }, 2000);
       return;
@@ -1576,27 +1856,45 @@
     delete pending[chatId];
     delete batchStart[chatId];
     if (!msgs.length) return;
-    turn(chatId, bag.name, msgs, 0, []);
+    turn(chatId, bag.name, msgs, 0, [], undefined, bag.connection);
+  }
+
+  function pauseForHuman(chatId) {
+    var scope = busy, connection = root.WPP, identity = currentIdentity();
+    var row = rowFor(chatId);
+    var key = row && row.id || chatId;
+    var marker = row && { reason: "human", armedAt: row.armed_at_ms };
+    if (marker) selfPausedAt[key] = marker;
+    paint();
+    if (timers[chatId]) clearTimeout(timers[chatId]);
+    delete timers[chatId];
+    delete pending[chatId];
+    delete batchStart[chatId];
+    invoke("autoreply_pause_self", { chat_id: chatId, armed_at_ms: marker && marker.armedAt }).then(function (snapshot) {
+      if (busy !== scope || root.WPP !== connection || currentIdentity() !== identity || !identityReady() || selfPausedAt[key] !== marker) return;
+      applySnapshot(snapshot);
+      showBanner(chatId, "The stand-in paused because you replied.");
+    }).catch(function () {});
   }
 
   function onMessage(msg) {
+    if (!identityReady()) { refresh(); return; }
     if (msg && blockedChat(msg.chat)) return;
     var mapped = mapMessage(msg || {});
     var chatId = messageChatId(msg);
     if (!isDirectId(chatId) || isMine(chatId)) return;
+    // WhatsApp can report the same direct chat by its phone JID or LID. Keep
+    // its queue, in-flight send and pause state under the saved chat key.
+    var knownChat = rowFor(chatId);
+    if (knownChat && isDirectId(knownChat.id)) chatId = knownChat.id;
     var name = "";
     var current = activeChat();
     if (current && (current.id === chatId || relatedIds(current.chat).indexOf(chatId) !== -1)) name = current.name;
     if (mapped.from_me) {
       if (isOurSend(chatId, mapped.msg_token, mapped.text)) return;
-      if (statusOf(chatId) !== "armed") return;
-      if (timers[chatId]) clearTimeout(timers[chatId]);
-      delete timers[chatId];
-      delete pending[chatId];
-      delete batchStart[chatId];
-      invoke("autoreply_pause_self", { chat_id: chatId }).then(applySnapshot).then(function () {
-        showBanner(chatId, "The stand-in paused because you replied.");
-      }).catch(function () {});
+      var row = rowFor(chatId);
+      if (statusOf(chatId) !== "armed" && !(row && row.status === "paused" && row.pause_reason === "delivery")) return;
+      pauseForHuman(chatId);
       return;
     }
     schedule(chatId, name, mapped);
@@ -1604,19 +1902,34 @@
 
   function armWatch() {
     var wpp = root.WPP;
+    if (storageCorrupt || !identityReady()) { refresh(); return; }
     if (!wpp || !wpp.isReady || typeof wpp.on !== "function") {
-      setTimeout(armWatch, 500);
       return;
     }
-    if (!watching) {
-      watching = true;
+    if (!watched.has(wpp)) {
       try {
-        wpp.on("chat.new_message", onMessage);
+        wpp.on("chat.new_message", function (message) {
+          if (root.WPP === wpp) onMessage(message);
+        });
+        watched.add(wpp);
       } catch (e) {
-        watching = false;
-        setTimeout(armWatch, 1000);
         return;
       }
+    }
+    if (watching !== wpp) {
+      if (watching) {
+        Object.keys(timers).forEach(function (id) { clearTimeout(timers[id]); });
+        timers = {};
+        pending = {};
+        batchStart = {};
+        history = {};
+        historyOrder = [];
+        mine = {};
+        mineAt = 0;
+      }
+      watching = wpp;
+      watchEpoch++;
+      caughtUp = false;
     }
     catchUp();
   }
@@ -1629,6 +1942,7 @@
     if (caughtUp || !stateLoaded || !prefs.enabled) return;
     var wpp = root.WPP;
     if (!wpp || !wpp.isReady || !wpp.chat || typeof wpp.chat.getMessages !== "function") return;
+    var epoch = watchEpoch;
     var ids = [];
     Object.keys(chats).forEach(function (id) {
       var row = chats[id];
@@ -1636,10 +1950,26 @@
       ids.push(row.id);
     });
     caughtUp = true;
-    ids.forEach(function (id) {
-      Promise.resolve(wpp.chat.getMessages(id, { count: 5 })).then(function (list) {
+    var retryUntil = Date.now() + FRESH_MS;
+    function scan(id, armedAt) {
+      if (epoch !== watchEpoch || root.WPP !== wpp || !canSendNow(id, armedAt)) return;
+      var request = new Promise(function (resolve, reject) {
+        var timer = setTimeout(function () { reject(new Error("history_timeout")); }, 5000);
+        Promise.resolve().then(function () { return wpp.chat.getMessages(id, { count: 5 }); }).then(function (list) {
+          clearTimeout(timer);
+          resolve(list);
+        }, function (error) { clearTimeout(timer); reject(error); });
+      });
+      request.then(function (list) {
+        if (epoch !== watchEpoch || root.WPP !== wpp || !canSendNow(id, armedAt)) return;
         var name = (chats[id] && chats[id].name) || "";
         var messages = (list || []).map(mapMessage);
+        if (messages.some(function (msg) {
+          return msg.from_me && msg.timestamp_ms > armedAt && !isOurSend(id, msg.msg_token, msg.text);
+        })) {
+          pauseForHuman(id);
+          return;
+        }
         var lastOutgoing = messages.reduce(function (at, msg) {
           return msg.from_me ? Math.max(at, msg.timestamp_ms) : at;
         }, 0);
@@ -1649,7 +1979,14 @@
           if (msg.from_me || msg.timestamp_ms <= lastOutgoing) return;
           schedule(id, name, msg);
         });
-      }).catch(function () {});
+      }).catch(function () {
+        if (epoch === watchEpoch && root.WPP === wpp && Date.now() < retryUntil && canSendNow(id, armedAt)) {
+          setTimeout(function () { scan(id, armedAt); }, 5000);
+        }
+      });
+    }
+    ids.forEach(function (id) {
+      scan(id, (rowFor(id) || {}).armed_at_ms);
     });
   }
 
@@ -1698,6 +2035,7 @@
   }
 
   setInterval(paint, 2000);
+  setInterval(armWatch, 5000);
   watchPlacement();
   // The first ask often runs before the app can answer. Keep asking until the
   // saved stand-in state, including which chats are armed, has loaded.

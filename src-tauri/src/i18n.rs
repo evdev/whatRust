@@ -139,6 +139,14 @@ pub fn switch_script() -> String {
 
 /// English text for each Portuguese source string. Placeholders are `{0}`, `{1}`.
 static EN_TABLE: &[(&str, &str)] = &[
+    (
+        "Não foi possível ler as contas salvas. Os arquivos foram preservados.",
+        "Saved accounts could not be read. The files were preserved.",
+    ),
+    (
+        "Não foi possível ler as configurações salvas. Os arquivos foram preservados.",
+        "Saved settings could not be read. The files were preserved.",
+    ),
     ("Vídeo do WhatsApp", "WhatsApp Video"),
     // download folder and app icon
     ("A pasta não existe.", "The folder does not exist."),
@@ -152,6 +160,13 @@ static EN_TABLE: &[(&str, &str)] = &[
     ("Salvar backup do whatRust", "Save whatRust backup"),
     ("Salvar evento", "Save event"),
     ("Restaurar backup do whatRust", "Restore whatRust backup"),
+    ("Não foi possível atualizar as preferências de alerta. Tente novamente.", "Could not update alert preferences. Please try again."),
+    ("Os identificadores de algumas contas do backup já existem neste computador, mas podem pertencer a contas diferentes. Crie contas separadas para entrar novamente ou atualize as contas com identificadores iguais.", "Some account IDs in this backup already exist on this computer, but they may belong to different accounts. Create separate accounts to sign in again, or update the accounts with matching IDs."),
+    ("Backup → este computador:", "Backup → this computer:"),
+    ("Criar contas separadas", "Create separate accounts"),
+    ("Atualizar contas iguais", "Update matching accounts"),
+    ("Cancelar restauração", "Cancel restore"),
+    ("As contas mudaram durante a restauração. Escolha o backup novamente.", "Accounts changed during the restore. Choose the backup again."),
     ("Este arquivo não é um backup do whatRust.", "This file is not a whatRust backup."),
     ("Ícone do aplicativo", "App icon"),
     ("A imagem tem mais de 5 MB.", "The image is larger than 5 MB."),
@@ -228,6 +243,10 @@ static EN_TABLE: &[(&str, &str)] = &[
     ("Escreva uma resposta.", "Write a reply."),
     ("A resposta é longa demais.", "The reply is too long."),
     ("Não foi possível enviar.", "Could not send."),
+    (
+        "Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente.",
+        "Delivery could not be confirmed. Check the chat before trying again.",
+    ),
     ("Essa mensagem não está mais disponível. Escolha novamente.", "That message is no longer available. Select it again."),
     ("Não foi possível marcar a conversa como lida. Tente de novo.", "Could not mark the chat as read. Try again."),
     ("O áudio tem mais de 2 MB.", "The voice note is larger than 2 MB."),

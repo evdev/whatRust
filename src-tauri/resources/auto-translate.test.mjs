@@ -298,4 +298,239 @@ await oldGeneration;
 assert.equal(changes.length, priorNotifications, "a response from an earlier opt-in cannot repaint the current generation");
 await root.__whatrustAutoTranslateTest.processMessage(generationMessage, chat);
 assert.equal(generationCalls, 2, "a stale response does not suppress work for the new generation");
+
+let finishEdit, editTexts = [];
+const editing = { ...retry, id: { _serialized: "false_123@g.us_EDITPENDING00001", fromMe: false }, body: "before edit" };
+root.__TAURI__.core.invoke = (command, args = {}) => {
+  if (command !== "auto_translate_message") return Promise.resolve(null);
+  editTexts.push(args.text);
+  if (editTexts.length === 1) return new Promise(resolve => { finishEdit = resolve; });
+  return Promise.resolve({ done: true, translation: "new translation" });
+};
+const changesBeforeEdit = changes.length;
+const oldEdit = root.__whatrustAutoTranslateTest.processMessage(editing, chat);
+await root.__whatrustAutoTranslateTest.processMessage({ ...editing, body: "after edit" }, chat, true);
+finishEdit({ done: true, translation: "old translation" });
+await oldEdit;
+await flush();
+assert.deepEqual(editTexts, ["before edit", "after edit"], "a changed message is retried after its prior translation completes");
+assert.deepEqual(changes.slice(changesBeforeEdit).map(item => item[2]), ["new translation"], "the prior translation never repaints edited text");
+
+let finishMutation, mutationTexts = [];
+const mutated = { ...retry, id: { _serialized: "false_123@g.us_EDITMUTATE000001", fromMe: false }, body: "before" };
+root.__TAURI__.core.invoke = (command, args = {}) => {
+  if (command !== "auto_translate_message") return Promise.resolve(null);
+  mutationTexts.push(args.text);
+  return mutationTexts.length === 1 ? new Promise(resolve => { finishMutation = resolve; }) : Promise.resolve({ done: true, translation: null });
+};
+const mutation = root.__whatrustAutoTranslateTest.processMessage(mutated, chat);
+mutated.body = "after";
+finishMutation({ done: true, translation: "old translation" });
+await mutation; await flush();
+assert.deepEqual(mutationTexts, ["before", "after"], "an in-place edit is retried even without a second event");
+
+let rejectOld, failedEditTexts = [];
+const failedEdit = { ...retry, id: { _serialized: "false_123@g.us_EDITFAIL00000001", fromMe: false }, body: "before" };
+root.__TAURI__.core.invoke = (command, args = {}) => {
+  if (command !== "auto_translate_message") return Promise.resolve(null);
+  failedEditTexts.push(args.text);
+  return failedEditTexts.length === 1 ? new Promise((resolve, reject) => { rejectOld = reject; }) : Promise.resolve({ done: true, translation: null });
+};
+const failedEditRequest = root.__whatrustAutoTranslateTest.processMessage(failedEdit, chat);
+failedEdit.body = "after";
+rejectOld(new Error("temporary failure"));
+await assert.rejects(failedEditRequest); await flush();
+assert.deepEqual(failedEditTexts, ["before", "after"], "an edit is retried even if the old translation fails");
+
+let finishRevert, revertTexts = [];
+const reverting = { ...retry, id: { _serialized: "false_123@g.us_EDITREVERT000002", fromMe: false }, body: "original" };
+root.__TAURI__.core.invoke = (command, args = {}) => {
+  if (command !== "auto_translate_message") return Promise.resolve(null);
+  revertTexts.push(args.text);
+  return new Promise(resolve => { finishRevert = resolve; });
+};
+const revertingRequest = root.__whatrustAutoTranslateTest.processMessage(reverting, chat);
+await root.__whatrustAutoTranslateTest.processMessage({ ...reverting, body: "temporary" }, chat);
+await root.__whatrustAutoTranslateTest.processMessage({ ...reverting, body: "original" }, chat);
+finishRevert({ done: true, translation: "original translation" });
+await revertingRequest; await flush();
+assert.deepEqual(revertTexts, ["original"], "a message reverted during translation does not trigger a redundant request");
+
+let finishSnapshot, snapshotCalls = 0, staleJobs = 0;
+const oldState = { enabled: true, offered: true, since_ms: 1000, generation: 77, cursor: null };
+root.WPP.chat.getMessages = () => Promise.resolve([]);
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_chats") {
+    snapshotCalls++;
+    return snapshotCalls === 1 ? new Promise(resolve => { finishSnapshot = resolve; }) : Promise.resolve({});
+  }
+  if (command === "auto_translate_set") return Promise.resolve({ ...oldState, enabled: false, generation: 78 });
+  if (command === "auto_translate_message") staleJobs++;
+  return Promise.resolve(null);
+};
+const oldRefresh = root.__whatrustAutoTranslateTest.refresh();
+await root.__whatrustAutoTranslateTest.setEnabled(chat, false);
+finishSnapshot({ [chat]: oldState });
+await oldRefresh; await flush();
+await root.__whatrustAutoTranslateTest.processMessage(retry, chat);
+assert.equal(staleJobs, 0, "a late state snapshot cannot undo an opt-out");
+assert.equal(snapshotCalls, 2, "a fresh snapshot is requested after the stale refresh finishes");
+
+let finishHistory;
+let optedOut = false;
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_chats") return Promise.resolve(optedOut ? {} : { [chat]: oldState });
+  if (command === "auto_translate_set") { optedOut = true; return Promise.resolve({ ...oldState, enabled: false, generation: 78 }); }
+  if (command === "auto_translate_message") staleJobs++;
+  return Promise.resolve(null);
+};
+root.WPP.chat.getMessages = () => new Promise(resolve => { finishHistory = resolve; });
+const scanningOld = root.__whatrustAutoTranslateTest.refresh();
+await flush();
+await root.__whatrustAutoTranslateTest.setEnabled(chat, false);
+finishHistory([retry]);
+await scanningOld; await flush();
+assert.equal(staleJobs, 0, "a history response received after opt-out is not processed");
+
+let replacementJobs = 0;
+const oldListener = onMessage;
+const handlers = {};
+root.WPP = { isReady: true, chat: {
+  getActiveChat: () => ({ id: { _serialized: chat } }),
+  getMessages: () => Promise.resolve([]),
+}, on(name, fn) { (handlers[name] ||= []).push(fn); } };
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_chats") return Promise.resolve({ [chat]: oldState });
+  if (command === "auto_translate_message") { replacementJobs++; return Promise.resolve({ done: true, translation: null }); }
+  return Promise.resolve(null);
+};
+root.__whatrustAutoTranslateTest.arm();
+await flush();
+const freshMessage = { ...retry, id: { _serialized: "false_123@g.us_NEWOBJECT0000001", fromMe: false } };
+handlers["chat.new_message"][0](freshMessage);
+await flush();
+assert.equal(replacementJobs, 1, "a replacement WhatsApp object receives live messages");
+oldListener({ ...freshMessage, id: { _serialized: "false_123@g.us_OLDOBJECT0000001", fromMe: false } });
+await flush();
+assert.equal(replacementJobs, 1, "an old WhatsApp object cannot submit messages");
+
+let resolveOldSession, resolveNewSession, sessionCalls = 0;
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_chats") return Promise.resolve({ [chat]: oldState });
+  if (command === "auto_translate_message") {
+    sessionCalls++;
+    return new Promise(resolve => { if (sessionCalls === 1) resolveOldSession = resolve; else resolveNewSession = resolve; });
+  }
+  return Promise.resolve(null);
+};
+const sessionMessage = { ...retry, id: { _serialized: "false_123@g.us_SESSION000000001", fromMe: false }, body: "same text" };
+const oldSessionWork = root.__whatrustAutoTranslateTest.processMessage(sessionMessage, chat);
+root.WPP = { ...root.WPP, chat: { ...root.WPP.chat }, on() {} };
+await root.__whatrustAutoTranslateTest.refresh();
+const newSessionWork = root.__whatrustAutoTranslateTest.processMessage(sessionMessage, chat);
+assert.equal(sessionCalls, 2, "an old session's pending request does not suppress the new session");
+const beforeSessionChange = changes.length;
+resolveOldSession({ done: true, translation: "old session" });
+await oldSessionWork;
+await root.__whatrustAutoTranslateTest.processMessage(sessionMessage, chat);
+assert.equal(sessionCalls, 2, "an old completion cannot remove the new session's pending request");
+resolveNewSession({ done: true, translation: "new session" });
+await newSessionWork;
+assert.deepEqual(changes.slice(beforeSessionChange).map(item => item[2]), ["new session"]);
+
+let identity = "111@c.us", resolveVoice, translatedVoice = 0;
+root.__wrMediaAccountIdentity = () => identity;
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_chats") return Promise.resolve({ [chat]: oldState });
+  if (command === "voice_transcript_text") return new Promise(resolve => { resolveVoice = resolve; });
+  if (command === "auto_translate_message") translatedVoice++;
+  return Promise.resolve(null);
+};
+await root.__whatrustAutoTranslateTest.refresh();
+const voiceMessage = { ...sessionMessage, id: { _serialized: "false_123@g.us_VOICESESSION0001", fromMe: false }, type: "ptt" };
+const voiceWork = root.__whatrustAutoTranslateTest.processMessage(voiceMessage, chat);
+identity = "222@c.us";
+resolveVoice("old account transcript");
+await voiceWork;
+assert.equal(translatedVoice, 0, "an account change prevents a pending transcript from being sent for translation");
+
+let resolveBoundary, setCalls = 0;
+root.WPP.chat.getMessages = () => new Promise(resolve => { resolveBoundary = resolve; });
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_set") setCalls++;
+  return Promise.resolve(null);
+};
+const enabling = root.__whatrustAutoTranslateTest.setEnabled(chat, true);
+identity = "333@c.us";
+resolveBoundary([]);
+await assert.rejects(enabling, /account_unavailable/);
+assert.equal(setCalls, 0, "an opt-in started for an old account is not applied to its replacement");
+
+const stateRequests = [];
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_state") return new Promise(resolve => stateRequests.push(resolve));
+  return Promise.resolve(null);
+};
+root.__whatrustOfferAutoTranslate(chat);
+identity = "444@c.us";
+root.__whatrustOfferAutoTranslate(chat);
+assert.equal(stateRequests.length, 2);
+stateRequests[0]({ offered: false, enabled: false });
+await flush();
+root.__whatrustOfferAutoTranslate(chat);
+assert.equal(stateRequests.length, 2, "an old prompt response cannot clear the new account's request");
+assert.equal(body.children.length, 0, "the old account cannot display its delayed prompt");
+stateRequests[1]({ offered: false, enabled: false });
+await flush();
+assert.equal(body.children.length, 1, "the new account can display its own prompt");
+
+const replacementInfo = new Element("section");
+const replacementHeading = replacementInfo.appendChild(new Element("h2"));
+replacementHeading.textContent = "Group info";
+doc.querySelectorAll = () => [replacementHeading];
+identity = "555@c.us";
+root.__whatrustAutoTranslateTest.mountInfo();
+assert.equal(body.children.length, 0, "changing accounts removes a visible old prompt");
+identity = "666@c.us";
+root.__whatrustAutoTranslateTest.mountInfo();
+stateRequests[2]({ enabled: false });
+await flush();
+assert.equal(replacementInfo.querySelector("[data-wr-auto-translate]"), null, "an old account's delayed switch is discarded");
+stateRequests[3]({ enabled: true });
+await flush();
+const newAccountControl = replacementInfo.querySelector("[data-wr-auto-translate]");
+assert.ok(newAccountControl);
+assert.equal(newAccountControl.children[1].getAttribute("aria-checked"), "true");
+root.__whatrustLocked = true;
+root.__wrAutoTranslateLockChanged();
+assert.equal(newAccountControl.isConnected, false, "locking removes the account-specific switch");
+root.__whatrustLocked = false;
+
+let releaseOldScan, releaseNewScan, newScanReads = 0, staleScanJobs = 0;
+root.WPP.chat.getMessages = () => new Promise(resolve => { releaseOldScan = resolve; });
+root.__TAURI__.core.invoke = command => {
+  if (command === "auto_translate_chats") return Promise.resolve({ [chat]: oldState });
+  if (command === "auto_translate_message") staleScanJobs++;
+  return Promise.resolve(null);
+};
+const oldSessionScan = root.__whatrustAutoTranslateTest.refresh();
+await flush();
+root.WPP = { ...root.WPP, chat: { ...root.WPP.chat, getMessages() {
+  newScanReads++;
+  return newScanReads === 1 ? new Promise(resolve => { releaseNewScan = resolve; }) : Promise.resolve([]);
+} }, on() {} };
+const newSessionScan = root.__whatrustAutoTranslateTest.refresh();
+await flush();
+assert.equal(newScanReads, 1, "a new session starts scanning while an old history request is stalled");
+releaseOldScan([retry]);
+await oldSessionScan;
+root.__whatrustAutoTranslateTest.refresh();
+await flush();
+assert.equal(newScanReads, 1, "the old scan cannot release the new session's scan slot");
+assert.equal(staleScanJobs, 0, "the old history response is not translated");
+releaseNewScan([]);
+await newSessionScan; await flush();
+assert.equal(newScanReads, 2, "a refresh requested during the new scan is still applied");
+root.__whatrustAutoTranslateTest.arm();
+assert.equal(handlers["chat.new_message"].length, 1, "periodic arming does not duplicate listeners");
 console.log("automatic translation controls and listener passed");

@@ -80,6 +80,19 @@
     return Math.max(0, startLocal - offset);
   }
 
+  function dayBounds(now, offsetMin) {
+    // Explicit offsets remain useful for fixed-offset callers. The live page
+    // uses the computer's local calendar, whose days may be 23 or 25 hours.
+    if (offsetMin != null) {
+      var start = dayStart(now, offsetMin);
+      return { start: start, end: start + DAY };
+    }
+    var date = new Date(now);
+    var start = new Date(date.getFullYear(), date.getMonth(), date.getDate()).getTime();
+    var end = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1).getTime();
+    return { start: start, end: end };
+  }
+
   function tagIs(el, name) {
     return !!el && String(el.tagName || "").toLowerCase() === name;
   }
@@ -393,8 +406,7 @@
   }
 
   function badgeFor(items, now, offsetMin) {
-    var start = dayStart(now, offsetMin);
-    var end = start + DAY;
+    var bounds = dayBounds(now, offsetMin), start = bounds.start, end = bounds.end;
     var overdue = 0;
     var today = 0;
     var open = 0;
@@ -445,8 +457,7 @@
   }
 
   function sectionOf(item, now, offsetMin) {
-    var start = dayStart(now, offsetMin);
-    var end = start + DAY;
+    var bounds = dayBounds(now, offsetMin), start = bounds.start, end = bounds.end;
     var when = dueWhen(item, now);
     if (!when) return "none";
     if (when < start) return "overdue";
@@ -455,8 +466,7 @@
   }
 
   function filterItems(items, mode, query, now, offsetMin) {
-    var start = dayStart(now, offsetMin);
-    var end = start + DAY;
+    var bounds = dayBounds(now, offsetMin), start = bounds.start, end = bounds.end;
     var q = String(query || "").trim().toLowerCase();
     var out = [];
     for (var i = 0; i < items.length; i++) {
@@ -988,6 +998,7 @@
       chatForMark: chatForMark,
       parsePlain: parsePlain,
       dayStart: dayStart,
+      dayBounds: dayBounds,
       extractDom: extractDom,
       findRail: findRail,
       findMetaButton: findMetaButton,
@@ -998,6 +1009,7 @@
       sortItems: sortItems,
       sectionOf: sectionOf,
       groupItems: groupItems,
+      draftFrom: draftFrom,
       menuActions: menuActions,
       indexMessages: indexMessages,
       isWatch: isWatch,
@@ -1034,6 +1046,10 @@
 
   var items = [];
   var stars = [];
+  var messageOwners = Object.create(null);
+  var boundTodoIdentity = "";
+  var boundTodoFingerprint = "";
+  var todoIdentityRequest = null;
   var starBusy = false;
   var starRetryAt = Object.create(null);
   var tracked = Object.create(null);
@@ -1117,11 +1133,66 @@
   function invoke(cmd, args) {
     var tauri = root.__TAURI__;
     if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") return Promise.reject("no_tauri");
+    if (["matching_translation", "message_summaries", "message_translations", "summarize_message", "translate_message"].indexOf(cmd) !== -1 && typeof root.__wrVoiceInvoke === "function") return root.__wrVoiceInvoke(cmd, args);
+    if (cmd === "todo_add" && args && args.draft && args.draft.message && replyIdentity() !== null) {
+      var identity = replyIdentity();
+      return ensureTodoIdentity().then(function (ready) {
+        if (!ready || replyIdentity() !== identity) throw new Error("identity_unavailable");
+        return tauri.core.invoke(cmd, Object.assign({}, args, { identity: identity }));
+      });
+    }
     return tauri.core.invoke(cmd, args === undefined ? {} : args);
   }
 
+  function fingerprint(value) { return Array.isArray(value) ? value.join(",") : ""; }
+
+  function ownsMessage(id) {
+    var identity = replyIdentity();
+    if (identity === null) return true;
+    return !!identity && identity === boundTodoIdentity && !!boundTodoFingerprint &&
+      fingerprint(messageOwners[id]) === boundTodoFingerprint;
+  }
+
+  function ensureTodoIdentity() {
+    var identity = replyIdentity();
+    if (identity === null) return Promise.resolve(true);
+    if (!identity) { boundTodoIdentity = ""; boundTodoFingerprint = ""; return Promise.resolve(false); }
+    if (identity === boundTodoIdentity && boundTodoFingerprint) return Promise.resolve(true);
+    if (todoIdentityRequest) return todoIdentityRequest.then(ensureTodoIdentity);
+    boundTodoIdentity = "";
+    boundTodoFingerprint = "";
+    var tauri = root.__TAURI__;
+    if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") return Promise.resolve(false);
+    var connection = root.WPP, model = connection && connection.conn;
+    var verify = typeof root.__wrVerifyLegacyAccountIdentity === "function"
+      ? Promise.resolve().then(function () { return root.__wrVerifyLegacyAccountIdentity(); })
+      : Promise.resolve().then(function () { return typeof root.__wrLegacyAccountIdentity === "function" ? root.__wrLegacyAccountIdentity() : ""; });
+    todoIdentityRequest = verify.then(function (legacyIdentity) {
+      if (root.WPP !== connection || (connection && connection.conn) !== model || replyIdentity() !== identity) throw new Error("identity_changed");
+      return tauri.core.invoke("todo_bind_identity", { identity: identity, legacy_identity: legacyIdentity || null });
+    }).then(function (snapshot) {
+      if (replyIdentity() !== identity || !snapshot || !fingerprint(snapshot.message_identity)) return false;
+      boundTodoIdentity = identity;
+      boundTodoFingerprint = fingerprint(snapshot.message_identity);
+      applyState(snapshot);
+      return true;
+    }).catch(function () { return false; }).finally(function () { todoIdentityRequest = null; });
+    return todoIdentityRequest.then(function (ready) {
+      return replyIdentity() !== identity ? ensureTodoIdentity() : ready;
+    });
+  }
+
+  if (typeof root.addEventListener === "function") root.addEventListener("whatrust-legacy-identity-verified", function () {
+    if (!boundTodoIdentity || boundTodoIdentity !== replyIdentity()) return;
+    boundTodoIdentity = "";
+    boundTodoFingerprint = "";
+    ensureTodoIdentity();
+  });
+
+  root.__wrTodoEnsureIdentity = ensureTodoIdentity;
+
   function indexItems() {
-    var indexed = indexMessages(items);
+    var indexed = indexMessages(items.filter(function (item) { return !item.message || ownsMessage(item.id); }));
     tracked = indexed.any;
     openTracked = indexed.open;
     watchOpen = indexed.watches.open;
@@ -1596,7 +1667,7 @@
   function paintBadge() {
     if (!tabBadge && !fallbackBadge && !replyBadgeEl && !replyFallbackBadge) return;
     var dark = themeDark();
-    var info = badgeFor(items, Date.now(), tzOffset());
+    var info = badgeFor(items, Date.now(), null);
     var text = paintCount([tabBadge, fallbackBadge], info, dark);
     var replies = replyBadge(items);
     var replyText = paintCount([replyBadgeEl, replyFallbackBadge], replies, dark, "#53bdeb");
@@ -2454,9 +2525,9 @@
   function chipText(item) {
     var when = dueWhen(item, Date.now());
     if (!when) return "";
-    var start = dayStart(Date.now(), tzOffset());
-    if (when < start) return L("Atrasada", "Overdue");
-    if (when < start + DAY) return L("Hoje", "Today");
+    var bounds = dayBounds(Date.now(), null);
+    if (when < bounds.start) return L("Atrasada", "Overdue");
+    if (when < bounds.end) return L("Hoje", "Today");
     try {
       return new Date(when).toLocaleDateString(undefined, { month: "short", day: "numeric" });
     } catch (e) {
@@ -2507,11 +2578,19 @@
   function renderList() {
     if (!listEl || page === "scheduled" || page === "attention") return;
     renderChrome();
+    if (storageCorrupt) {
+      listEl.replaceChildren();
+      appendEmpty({
+        title: L("Não foi possível ler as tarefas salvas.", "Could not read saved to-do data."),
+        hint: L("Os arquivos foram preservados; edições estarão indisponíveis até corrigir os dados.", "The files were preserved; changes are unavailable until the data is repaired.")
+      });
+      return;
+    }
     if (page === "replies") {
       renderReplyList();
       return;
     }
-    var shown = filterItems(items, filterMode, query, Date.now(), tzOffset());
+    var shown = filterItems(items, filterMode, query, Date.now(), null);
     if (filterMode === "done") {
       shown = shown.slice().sort(function (a, b) {
         return (b.completed_at || b.created_at || 0) - (a.completed_at || a.created_at || 0);
@@ -2523,7 +2602,7 @@
       return;
     }
     if (filterMode === "open" && !String(query || "").trim()) {
-      groupItems(shown, Date.now(), tzOffset()).forEach(function (group) {
+      groupItems(shown, Date.now(), null).forEach(function (group) {
         var heading = el("h2", sectionLabel(group.id));
         if (group.id === "overdue") heading.className = "late";
         listEl.appendChild(heading);
@@ -2577,10 +2656,10 @@
     var when = item.snooze_until && item.snooze_until > now ? item.snooze_until : (item.remind_at || 0);
     if (!when) return "";
     if (item.fired && when <= now) return L("Agora", "Now");
-    var start = dayStart(now, tzOffset());
-    if (when < start) return L("Atrasado", "Late");
+    var bounds = dayBounds(now, null);
+    if (when < bounds.start) return L("Atrasado", "Late");
     try {
-      if (when < start + DAY) return new Date(when).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+      if (when < bounds.end) return new Date(when).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
       return new Date(when).toLocaleDateString(undefined, { month: "short", day: "numeric" });
     } catch (e) {
       return "";
@@ -2773,7 +2852,7 @@
     var chip = chipText(item);
     if (chip) {
       var chipEl = el("span", chip);
-      chipEl.className = "chip" + (sectionOf(item, Date.now(), tzOffset()) === "overdue" ? " late" : "");
+      chipEl.className = "chip" + (sectionOf(item, Date.now(), null) === "overdue" ? " late" : "");
       line.appendChild(chipEl);
     }
     var dot = el("button");
@@ -2963,6 +3042,9 @@
     };
     if (item.due_at) draft.due_at = item.due_at;
     if (item.remind_at) draft.remind_at = item.remind_at;
+    if (Number.isInteger(item.repeat_clock_ms) && item.repeat_clock_ms >= 0 && item.repeat_clock_ms < 86400000) {
+      draft.repeat_clock_ms = item.repeat_clock_ms;
+    }
     if (item.message) draft.message = item.message;
     if (isWatch(item)) draft.kind = item.kind;
     return draft;
@@ -2971,18 +3053,52 @@
   var clearQueue = [];
   var clearing = Object.create(null);
   var catchupChatAt = Object.create(null);
-  var wppWatching = false;
+  var wppWatching = null;
+  var replyWatchIdentity = null;
+  var watchedReplyConnections = new WeakSet();
+  var replyWatchEpoch = 0;
 
   function isLockedError(err) {
     var msg = err && typeof err === "object" && err.message ? String(err.message) : String(err || "");
     return msg.indexOf("locked") !== -1;
   }
 
-  function clearWatch(item, manual) {
+  function watchGuard(item) {
+    var message = item.message || {};
+    return {
+      created_at: item.created_at || 0,
+      kind: item.kind,
+      msg_id: message.msg_id || "",
+      msg_epoch: message.msg_epoch || null,
+    };
+  }
+
+  function sameWatchGuard(item, guard) {
+    if (!item || !guard || item.done || !isWatch(item)) return false;
+    var current = watchGuard(item);
+    return current.created_at === guard.created_at && current.kind === guard.kind &&
+      current.msg_id === guard.msg_id && current.msg_epoch === guard.msg_epoch;
+  }
+
+  function replyIdentity() {
+    if (typeof root.__wrStandinAccountIdentity !== "function") return null;
+    try { return root.__wrStandinAccountIdentity() || ""; } catch (_) { return ""; }
+  }
+
+  function clearWatch(item, manual, expected, expectedIdentity) {
     if (!item || item.done || clearing[item.id]) return;
+    var guard = expected || watchGuard(item);
+    var identity = expectedIdentity === undefined ? replyIdentity() : expectedIdentity;
+    if (identity !== null && (!identity || replyIdentity() !== identity)) return;
+    if (!sameWatchGuard(item, guard)) return;
+    if (!manual && !ownsMessage(item.id)) return;
     clearing[item.id] = true;
-    invoke("todo_toggle_done", { id: item.id, done: true }).then(function (snapshot) {
+    var nativeGuard = manual ? null : Object.assign({}, guard, { identity: identity });
+    invoke("todo_toggle_done", { id: item.id, done: true, watch_guard: nativeGuard }).then(function (snapshot) {
       delete clearing[item.id];
+      if (identity !== null && replyIdentity() !== identity) return;
+      var current = items.find(function (row) { return row && row.id === item.id; });
+      if (!sameWatchGuard(current, guard)) { refresh(); return; }
       applyState(snapshot);
       var chat = (item.message && item.message.chat_name) || L("essa conversa", "this chat");
       var text = manual
@@ -2999,21 +3115,26 @@
     }).catch(function (err) {
       delete clearing[item.id];
       if (isLockedError(err)) {
-        if (clearQueue.indexOf(item.id) === -1) clearQueue.push(item.id);
+        if (!clearQueue.some(function (queued) { return queued.id === item.id && queued.identity === identity && sameWatchGuard(item, queued.guard); })) {
+          clearQueue.push({ id: item.id, guard: guard, identity: identity });
+        }
         return;
       }
+      if (String(err).indexOf("stale_watch") !== -1) { refresh(); return; }
       if (manual) saveFailed();
     });
   }
 
   function flushClears() {
     if (!clearQueue.length) return;
-    var ids = clearQueue.slice();
+    var queued = clearQueue.slice();
     clearQueue = [];
-    ids.forEach(function (id) {
+    queued.forEach(function (entry) {
       var item = null;
-      for (var i = 0; i < items.length; i++) if (items[i] && items[i].id === id) item = items[i];
-      if (item && !item.done && isWatch(item)) clearWatch(item, false);
+      for (var i = 0; i < items.length; i++) if (items[i] && items[i].id === entry.id) item = items[i];
+      if (sameWatchGuard(item, entry.guard) && (entry.identity === null || replyIdentity() === entry.identity)) {
+        clearWatch(item, false, entry.guard, entry.identity);
+      }
     });
   }
 
@@ -3060,18 +3181,21 @@
     if (!signal) return;
     var hit = [];
     for (var i = 0; i < items.length; i++) {
-      if (clearsWatch(items[i], signal, lookupChat)) hit.push(items[i]);
+      if (ownsMessage(items[i].id) && clearsWatch(items[i], signal, lookupChat)) hit.push(items[i]);
     }
     hit.forEach(function (item) { clearWatch(item, false); });
   }
 
   function runCatchup() {
     var wpp = root.WPP;
+    var identity = replyIdentity();
+    if (identity !== null && !identity) return;
     if (!wpp || !wpp.isReady || !wpp.chat || typeof wpp.chat.getMessages !== "function") return;
+    var epoch = replyWatchEpoch;
     var now = Date.now();
     var seen = Object.create(null);
     items.forEach(function (item) {
-      if (!isWatch(item) || item.done) return;
+      if (!isWatch(item) || item.done || !ownsMessage(item.id)) return;
       var raw = item.message && item.message.chat_id;
       if (!raw) return;
       var id = lookupChat(raw) || raw;
@@ -3079,13 +3203,16 @@
       if (now - (catchupChatAt[id] || 0) < 60000) return;
       seen[id] = true;
       catchupChatAt[id] = now;
-      Promise.resolve(wpp.chat.getMessages(id, { count: 30 })).then(function (list) {
+      Promise.resolve().then(function () { return wpp.chat.getMessages(id, { count: 30 }); }).then(function (list) {
+        if (root.WPP !== wpp || epoch !== replyWatchEpoch || replyIdentity() !== identity) return;
         var msgs = list || [];
         for (var n = 0; n < msgs.length; n++) {
           var signal = signalFromWpp(msgs[n], false);
           if (signal) applySignal(signal);
         }
-      }).catch(function () {});
+      }).catch(function () {
+        if (root.WPP === wpp && epoch === replyWatchEpoch && replyIdentity() === identity && catchupChatAt[id] === now) delete catchupChatAt[id];
+      });
     });
     Object.keys(catchupChatAt).forEach(function (chat) {
       if (now - catchupChatAt[chat] >= 60000) delete catchupChatAt[chat];
@@ -3093,42 +3220,49 @@
   }
 
   function armReplyWatch() {
-    (function tick() {
-      var wpp = root.WPP;
-      if (!wpp || !wpp.isReady || typeof wpp.on !== "function") {
-        setTimeout(tick, 500);
+    var wpp = root.WPP;
+    var identity = replyIdentity();
+    if (wppWatching !== wpp || replyWatchIdentity !== identity) {
+      wppWatching = wpp;
+      replyWatchIdentity = identity;
+      replyWatchEpoch++;
+      catchupChatAt = Object.create(null);
+    }
+    if (!wpp || !wpp.isReady || typeof wpp.on !== "function" || (identity !== null && !identity)) return;
+    if (!watchedReplyConnections.has(wpp)) {
+      try {
+        wpp.on("chat.new_message", function (msg) {
+          if (root.WPP !== wpp) return;
+          if (replyIdentity() !== replyWatchIdentity) { armReplyWatch(); return; }
+          var signal = signalFromWpp(msg, true);
+          if (!signal) return;
+          // Opening a chat replays older messages through this event. Those
+          // stay off the live rule, but they should still reach catch-up,
+          // which clears from the timestamp alone.
+          var age = signal.now - signal.at_ms;
+          if (signal.at_ms && (age > 120000 || age < -15000)) {
+            runCatchup();
+            return;
+          }
+          applySignal(signal);
+        });
+        watchedReplyConnections.add(wpp);
+      } catch (e) {
         return;
       }
-      if (!wppWatching) {
-        wppWatching = true;
-        try {
-          wpp.on("chat.new_message", function (msg) {
-            var signal = signalFromWpp(msg, true);
-            if (!signal) return;
-            // Opening a chat replays older messages through this event. Those
-            // stay off the live rule, but they should still reach catch-up,
-            // which clears from the timestamp alone.
-            var age = signal.now - signal.at_ms;
-            if (signal.at_ms && (age > 120000 || age < -15000)) {
-              runCatchup();
-              return;
-            }
-            applySignal(signal);
-          });
-        } catch (e) {
-          wppWatching = false;
-          setTimeout(tick, 1000);
-          return;
-        }
-      }
-      runCatchup();
-    })();
+    }
+    ensureTodoIdentity().then(function (ready) {
+      if (ready && root.WPP === wpp && replyIdentity() === identity) runCatchup();
+    });
   }
 
   function applyState(snapshot) {
     if (!snapshot || !snapshot.items) return snapshot;
+    if (replyIdentity() !== null && boundTodoIdentity === replyIdentity() && boundTodoFingerprint &&
+        fingerprint(snapshot.message_identity) !== boundTodoFingerprint) return snapshot;
     items = snapshot.items;
     stars = snapshot.stars || [];
+    messageOwners = snapshot.message_owners || Object.create(null);
     indexItems();
     paintBadge();
     paintMarkers();
@@ -3147,9 +3281,12 @@
   function syncStars() {
     if (starBusy) return;
     var wpp = root.WPP;
+    var identity = replyIdentity();
+    if (identity !== null && !identity) return;
     if (!wpp || !wpp.isReady || !wpp.chat || typeof wpp.chat.getMessageById !== "function" || typeof wpp.chat.starMessage !== "function") return;
     var star = null, action = "";
     for (var i = 0; i < stars.length; i++) {
+      if (!ownsMessage(stars[i].item_ids[0])) continue;
       if (Date.now() < (starRetryAt[stars[i].item_ids[0]] || 0)) continue;
       action = starAction(stars[i], items);
       if (action) { star = stars[i]; break; }
@@ -3157,17 +3294,25 @@
     if (!star) return;
     starBusy = true;
     var itemId = star.item_ids[0];
+    function ensureConnection() {
+      if (root.WPP !== wpp || replyIdentity() !== identity || !wpp.isReady) throw new Error("identity_changed");
+    }
     function record(state) {
-      return invoke("todo_star_state", { item_id: itemId, state: state }).then(applyState);
+      ensureConnection();
+      return invoke("todo_star_state", { item_id: itemId, state: state, identity: identity }).then(function (snapshot) {
+        ensureConnection();
+        return applyState(snapshot);
+      });
     }
     var operation;
     if (action === "reset") {
-      operation = record("pending");
+      operation = Promise.resolve().then(function () { return record("pending"); });
     } else {
       var ref = star.message || {};
       var loaded = loadedMessage(ref.msg_token || messageToken(ref.msg_id));
       var lookup = (loaded && serializedOf(loaded.id)) || ref.msg_id || "";
       operation = Promise.resolve().then(function () {
+        ensureConnection();
         if (/^(?:true|false)_/.test(lookup)) return;
         if (!ref.chat_id || typeof wpp.chat.getMessages !== "function") throw new Error("Message is not available yet");
         return Promise.resolve(wpp.chat.getMessages(ref.chat_id, { count: 100 })).then(function (messages) {
@@ -3178,9 +3323,11 @@
           if (match) lookup = serializedOf(match.id);
         });
       }).then(function () {
+        ensureConnection();
         if (!/^(?:true|false)_/.test(lookup)) throw new Error("Message is not available yet");
         return wpp.chat.getMessageById(lookup);
       }).then(function (message) {
+        ensureConnection();
         if (!message) throw new Error("Message is not available yet");
         if (action === "inspect") {
           if (message.star || (message.attributes && message.attributes.star)) return record("existing");
@@ -3198,6 +3345,7 @@
       setTimeout(syncStars, 0);
     }).catch(function () {
       starBusy = false;
+      if (root.WPP !== wpp || replyIdentity() !== identity || !wpp.isReady) return;
       starRetryAt[itemId] = Date.now() + 60000;
       // A later refresh, reconnect, or retry resumes the durable operation.
       setTimeout(syncStars, 60000);
@@ -3211,12 +3359,24 @@
     }).join("\n");
   }
 
-  var refreshTries = 0;
+  var refreshTries = 0, storageErrorShown = false, storageCorrupt = false;
   function refresh() {
     return invoke("todo_list", { tz_offset_minutes: tzOffset() }).then(function (snapshot) {
       refreshTries = 0;
+      storageErrorShown = false;
+      storageCorrupt = false;
       return applyState(snapshot);
-    }).catch(function () {
+    }).catch(function (error) {
+      if (String(error && error.message || error).indexOf("todo_storage_corrupt") !== -1) {
+        storageCorrupt = true;
+        var typing = shadow && shadow.activeElement && /^(INPUT|TEXTAREA|SELECT)$/.test(shadow.activeElement.tagName);
+        if (open && !typing) renderList();
+        if (!storageErrorShown) {
+          storageErrorShown = true;
+          showToast(L("Não foi possível ler as tarefas salvas. Os dados não foram sobrescritos.", "Saved to-do data could not be read. It has not been overwritten."));
+        }
+        return;
+      }
       if (refreshTries >= 8) return;
       refreshTries += 1;
       setTimeout(refresh, 500);
@@ -3426,7 +3586,7 @@
   function findOpenWatch(list, extract) {
     for (var i = 0; i < list.length; i++) {
       var item = list[i];
-      if (!isWatch(item) || item.done) continue;
+      if (!isWatch(item) || item.done || !ownsMessage(item.id)) continue;
       var msg = item.message || {};
       if (extract.msg_token && msg.msg_token === extract.msg_token) return item;
       if (extract.msg_id && msg.msg_id === extract.msg_id) return item;
@@ -3595,15 +3755,14 @@
   }
 
   function withExtract(extract, fn) {
-    try {
-      Promise.resolve(enrich(extract)).then(function (next) {
-        fn(next || extract);
-      }).catch(function () {
-        fn(extract);
-      });
-    } catch (e) {
-      fn(extract);
+    var identity = replyIdentity(), wpp = root.WPP;
+    function deliver(next) {
+      if (root.WPP !== wpp || replyIdentity() !== identity || (identity !== null && !identity)) return;
+      fn(next || extract);
     }
+    Promise.resolve().then(function () { return enrich(extract); }).then(deliver, function () { deliver(extract); }).catch(function () {
+      crumb("todo: message action failed");
+    });
   }
 
   function menuLabel(action) {
@@ -4738,12 +4897,14 @@
   function findRow(item) {
     var main = document.getElementById("main");
     if (!main || !item || !item.message) return null;
+    var chat = item.message.chat_id;
+    if (chat && !sameWatchChat(chat, openChatId(), lookupChat)) return null;
     var rows = main.querySelectorAll("[data-id]");
     var token = item.message.msg_token;
     var id = item.message.msg_id;
     for (var i = 0; i < rows.length; i++) {
       var data = attr(rows[i], "data-id");
-      if (data === id || data === token || messageToken(data) === token) return rows[i];
+      if ((id && data === id) || (token && (data === token || messageToken(data) === token))) return rows[i];
     }
     return null;
   }
@@ -4752,8 +4913,10 @@
     if (!row) return;
     if (row.scrollIntoView) row.scrollIntoView({ block: "center", behavior: "smooth" });
     var previous = row.style.boxShadow;
-    row.style.boxShadow = "inset 0 0 0 3px #1daa61";
-    setTimeout(function () { row.style.boxShadow = previous; }, 2000);
+    var marker = "inset 0 0 0 3px #1daa61";
+    row.style.boxShadow = marker;
+    var applied = row.style.boxShadow;
+    setTimeout(function () { if (row.style.boxShadow === applied) row.style.boxShadow = previous; }, 2000);
   }
 
   function jumpIds(item) {
@@ -4771,38 +4934,66 @@
     return lookupChat(chat) || chat;
   }
 
-  function openBottom(chat) {
+  var jumpSequence = 0;
+  function newJump(chat) {
+    return { sequence: ++jumpSequence, origin: openChatId(), target: chat,
+      identity: typeof root.__wrMediaAccountIdentity === "function" ? root.__wrMediaAccountIdentity() : null };
+  }
+
+  function jumpAllowed(jump) {
+    if (!jump || jump.sequence !== jumpSequence || root.__whatrustLocked) return false;
+    if (jump.identity !== null && (!jump.identity || typeof root.__wrMediaAccountIdentity !== "function" || root.__wrMediaAccountIdentity() !== jump.identity)) return false;
+    var current = openChatId();
+    if (!current) return true;
+    if (sameWatchChat(current, jump.target, lookupChat)) { jump.reached = true; return true; }
+    return !jump.reached && sameWatchChat(current, jump.origin, lookupChat);
+  }
+
+  function openBottom(chat, jump) {
+    jump = jump || newJump(chat);
+    if (!jumpAllowed(jump)) return;
     var wpp = root.WPP;
     var id = resolvedChat(chat);
     if (!id || !wpp || !wpp.chat || typeof wpp.chat.openChatBottom !== "function") {
       showToast(L("Não foi possível abrir essa mensagem.", "Could not open that message."));
       return;
     }
-    Promise.resolve().then(function () { return wpp.chat.openChatBottom(id); }).then(function (opened) {
+    Promise.resolve().then(function () { if (jumpAllowed(jump)) return wpp.chat.openChatBottom(id); }).then(function (opened) {
+      if (!jumpAllowed(jump)) return;
       if (opened === false) throw new Error("chat not opened");
       showToast(L("A conversa foi aberta. A mensagem não está mais no histórico local.", "The chat was opened. That message is no longer in local history."));
     }).catch(function () {
-      showToast(L("Não foi possível abrir essa mensagem.", "Could not open that message."));
+      if (jumpAllowed(jump)) showToast(L("Não foi possível abrir essa mensagem.", "Could not open that message."));
     });
   }
 
-  function tryOpenAt(item, ids, index) {
+  function tryOpenAt(item, ids, index, jump) {
+    if (!jumpAllowed(jump)) return;
     var chat = resolvedChat(item.message && item.message.chat_id);
     var wpp = root.WPP;
     if (!chat || !wpp || !wpp.chat || typeof wpp.chat.openChatAt !== "function" || index >= ids.length) {
-      openBottom(chat);
+      openBottom(chat, jump);
       return;
     }
-    Promise.resolve().then(function () { return wpp.chat.openChatAt(chat, ids[index]); }).then(function (opened) {
+    Promise.resolve().then(function () { if (jumpAllowed(jump)) return wpp.chat.openChatAt(chat, ids[index]); }).then(function (opened) {
+      if (!jumpAllowed(jump)) return;
       if (opened === false) throw new Error("message not opened");
       setTimeout(function () {
+        if (!jumpAllowed(jump)) return;
         var row = findRow(item);
         if (row) highlight(row);
       }, 500);
-    }).catch(function () { tryOpenAt(item, ids, index + 1); });
+    }).catch(function () { if (jumpAllowed(jump)) tryOpenAt(item, ids, index + 1, jump); });
   }
 
   function jumpTo(item) {
+    if (root.__whatrustLocked) return;
+    if (item && item.id && item.message && !ownsMessage(item.id)) {
+      showToast(L("Esta mensagem não está disponível nesta conta do WhatsApp.", "This message is unavailable for the current WhatsApp account."));
+      return;
+    }
+    var jump = newJump(item && item.message && item.message.chat_id);
+    if (!jumpAllowed(jump)) return;
     closePanel();
     var row = findRow(item);
     if (row) {
@@ -4813,7 +5004,7 @@
       showToast(L("O WhatsApp ainda não está pronto.", "WhatsApp is not ready yet."));
       return;
     }
-    tryOpenAt(item, jumpIds(item), 0);
+    tryOpenAt(item, jumpIds(item), 0, jump);
   }
 
   function showAlarms(alarms, summary) {
@@ -4868,7 +5059,6 @@
       }
       if (watchAlarm) {
         if (match && match.message) act(L("Abrir conversa", "Open chat"), "reply", function () { jumpTo(match); });
-        else if (alarm.chat_id) act(L("Abrir conversa", "Open chat"), "reply", function () { openBottom(alarm.chat_id); });
         act(L("1 h", "1 h"), false, function () {
           invoke("todo_snooze", { id: alarm.id, until_ms: Date.now() + 60 * 60000 }).then(applyState).catch(saveFailed);
         });
@@ -4933,15 +5123,11 @@
     extract.kind = "voice";
     var spoken = String(payload.transcript || "").replace(/\u0000/g, "").trim();
     if (spoken) extract.snippet = spoken.slice(0, 1000);
-    enrich(extract).then(function (next) {
+    withExtract(extract, function (next) {
       if (!next) return;
       if (spoken) next.snippet = spoken.slice(0, 1000);
       next.kind = "voice";
       addExtract(next, { title: summary });
-    }).catch(function () {
-      if (spoken) extract.snippet = spoken.slice(0, 1000);
-      extract.kind = "voice";
-      addExtract(extract, { title: summary });
     });
   };
 
@@ -5171,5 +5357,6 @@
   // A reply can land without a fresh event the live rule will accept. Catch-up
   // is already limited to one fetch per chat a minute.
   setInterval(runCatchup, 60_000);
+  setInterval(armReplyWatch, 5000);
   setInterval(syncStars, 60_000);
 })();

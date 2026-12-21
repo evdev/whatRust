@@ -135,9 +135,15 @@ pub struct TodoItem {
     pub snooze_until: Option<u64>,
     #[serde(default)]
     pub repeat: RepeatRule,
-    /// The current `effective_remind_at` has already been announced.
+    /// Original local clock time for repeats, in milliseconds after midnight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repeat_clock_ms: Option<u32>,
+    /// The current `effective_remind_at` has come due.
     #[serde(default)]
     pub fired: bool,
+    /// Persisted until a due reminder has been handed to the notification UI.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub notification_pending: bool,
     #[serde(default)]
     pub done: bool,
     #[serde(default)]
@@ -148,6 +154,10 @@ pub struct TodoItem {
     /// the to-do page.
     #[serde(default)]
     pub kind: ItemKind,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Durable ownership and membership for automatic WhatsApp stars.
@@ -167,6 +177,12 @@ pub struct TodoFile {
     pub items: Vec<TodoItem>,
     #[serde(default)]
     pub stars: Vec<TodoStar>,
+    /// WhatsApp login currently associated with this local profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    message_identity: Option<[u8; 32]>,
+    /// Owners survive item deletion while a star still needs cleanup.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    message_owners: BTreeMap<String, [u8; 32]>,
     // Keep receipts after completion or deletion. A recovered transfer must
     // find the same destination even when it is no longer in the list.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -177,10 +193,18 @@ pub struct TodoFile {
 pub(crate) struct AttentionReceipt {
     pub destination_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<[u8; 32]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     created_fingerprint: Option<[u8; 32]>,
     pub undone: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     undo_result: Option<AttentionUndo>,
+}
+
+impl AttentionReceipt {
+    pub(crate) fn belongs_to(&self, identity: [u8; 32]) -> bool {
+        self.identity.is_none_or(|owner| owner == identity)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,6 +229,8 @@ pub struct TodoAlarm {
     pub chat_name: String,
     pub kind: ItemKind,
     pub chat_id: String,
+    #[serde(skip)]
+    reminder_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -216,6 +242,8 @@ pub struct TodoSnapshot {
     pub alarms: Vec<TodoAlarm>,
     pub reply_open_count: u32,
     pub stars: Vec<TodoStar>,
+    pub message_identity: Option<[u8; 32]>,
+    pub message_owners: BTreeMap<String, [u8; 32]>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,6 +254,8 @@ pub struct TodoDraft {
     pub due_at: Option<u64>,
     pub remind_at: Option<u64>,
     pub repeat: Option<RepeatRule>,
+    #[serde(default)]
+    pub repeat_clock_ms: Option<u32>,
     pub message: Option<TodoMessageRef>,
     #[serde(default)]
     pub kind: Option<ItemKind>,
@@ -246,11 +276,23 @@ pub struct TodoPatch {
     pub kind: Option<ItemKind>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct WatchGuard {
+    pub created_at: u64,
+    pub kind: ItemKind,
+    pub msg_id: String,
+    pub msg_epoch: Option<u64>,
+    #[serde(default)]
+    pub identity: Option<String>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum EditError {
     Invalid,
     Full,
     Missing,
+    StaleWatch,
+    IdentityChanged,
 }
 
 impl EditError {
@@ -259,6 +301,8 @@ impl EditError {
             Self::Invalid => tr("Dados da tarefa inválidos.").into_owned(),
             Self::Full => tr("A lista de tarefas está cheia.").into_owned(),
             Self::Missing => tr("Tarefa não encontrada.").into_owned(),
+            Self::StaleWatch => "stale_watch".into(),
+            Self::IdentityChanged => "identity_changed".into(),
         }
     }
 }
@@ -314,34 +358,47 @@ pub fn scheduler(app: AppHandle) {
     }
 }
 
-pub fn delete_account(app: &AppHandle, id: &str) {
+pub fn delete_account(app: &AppHandle, id: &str) -> Result<(), String> {
     if !valid_account_id(id) {
-        return;
+        return Err("bad_account".into());
     }
-    let Ok(path) = account_path(app, id) else {
-        return;
-    };
+    let path = account_path(app, id)?;
     let state = app.try_state::<TodoState>();
     let _gate = state.as_ref().map(|state| crate::lock::guard(&state.gate));
-    let _ = std::fs::remove_file(&path);
-    for side in crate::jsonfile::sidecar_paths(&path) {
-        let _ = std::fs::remove_file(side);
+    delete_account_file(&path)
+}
+
+fn delete_account_file(path: &Path) -> Result<(), String> {
+    for file in std::iter::once(path.to_path_buf()).chain(crate::jsonfile::sidecar_paths(path)) {
+        if let Err(error) = std::fs::remove_file(&file) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "Could not remove to-do data {}: {error}",
+                    file.display()
+                ));
+            }
+        }
     }
+    Ok(())
 }
 
 fn scan(app: &AppHandle) {
-    if !crate::lock::is_unlocked(app) {
+    let Ok(generation) = crate::lock::unlocked_generation(app) else {
         return;
-    }
+    };
     let state = app.state::<TodoState>();
     let summarize = state.summarize_next.swap(false, Ordering::SeqCst);
     let now = now_ms();
-    let accounts = crate::accounts::load(app);
     let mut pending = Vec::new();
     {
         let _gate = crate::lock::guard(&state.gate);
-        let offset = *crate::lock::guard(&state.tz);
-        if !crate::lock::is_unlocked(app) {
+        let Ok(accounts) = crate::accounts::load_checked(app) else {
+            if summarize {
+                state.summarize_next.store(true, Ordering::SeqCst);
+            }
+            return;
+        };
+        if crate::lock::require_generation(app, generation).is_err() {
             state.summarize_next.store(true, Ordering::SeqCst);
             return;
         }
@@ -349,12 +406,14 @@ fn scan(app: &AppHandle) {
             let Ok(path) = account_path(app, &account.id) else {
                 continue;
             };
-            let mut file = read_file(&path);
+            let Ok(mut file) = read_file(&path) else {
+                continue;
+            };
             let grace = state.grace_until.load(Ordering::SeqCst);
             let alarms = take_due(&mut file, now, grace);
             if alarms.is_empty() {
                 if summarize {
-                    pending.push((account.id.clone(), alarms, snapshot_of(&file, now, offset)));
+                    pending.push((account.id.clone(), alarms));
                 }
                 continue;
             }
@@ -362,17 +421,64 @@ fn scan(app: &AppHandle) {
                 crate::dlog::log("todo: could not save a due reminder");
                 continue;
             }
-            pending.push((account.id.clone(), alarms, snapshot_of(&file, now, offset)));
+            pending.push((account.id.clone(), alarms));
         }
     }
-    for (id, alarms, snapshot) in pending {
-        if !crate::lock::is_unlocked(app) {
+    for (id, alarms) in pending {
+        let _account_guard = crate::accounts::lock_mutations();
+        if crate::accounts::load_checked(app)
+            .and_then(|accounts| require_registered_account(&accounts, &id))
+            .is_err()
+        {
+            continue;
+        }
+        if crate::lock::require_generation(app, generation).is_err() {
             state.summarize_next.store(true, Ordering::SeqCst);
             return;
         }
-        if !alarms.is_empty() {
-            announce(app, &id, &alarms, summarize);
-            push_alarm(app, &id, &alarms, summarize);
+        let Ok(path) = account_path(app, &id) else {
+            continue;
+        };
+        let alarms = {
+            let _gate = crate::lock::guard(&state.gate);
+            if crate::lock::require_generation(app, generation).is_err() {
+                state.summarize_next.store(true, Ordering::SeqCst);
+                return;
+            }
+            // Discard reminders changed since they were staged.
+            let Ok(file) = read_file(&path) else {
+                continue;
+            };
+            still_pending(&file, &alarms, now_ms())
+        };
+        let delivered = if alarms.is_empty() {
+            Vec::new()
+        } else {
+            announce(app, &id, &alarms, summarize)
+        };
+        // If locking interrupted delivery, leave the staged reminders
+        // pending so the next unlocked scan can retry them.
+        if crate::lock::require_generation(app, generation).is_err() {
+            state.summarize_next.store(true, Ordering::SeqCst);
+            return;
+        }
+        let (snapshot, current) = {
+            let _gate = crate::lock::guard(&state.gate);
+            let Ok(mut file) = read_file(&path) else {
+                continue;
+            };
+            let current = still_pending(&file, &delivered, now_ms());
+            if !current.is_empty() {
+                acknowledge_alarms(&mut file, &current);
+                if write_file(&path, &file).is_err() {
+                    crate::dlog::log("todo: could not acknowledge delivered reminders");
+                }
+            }
+            let offset = *crate::lock::guard(&state.tz);
+            (snapshot_of(&file, now_ms(), offset), current)
+        };
+        if !current.is_empty() {
+            push_alarm(app, &id, &current, summarize);
         }
         publish(app, &id, &snapshot);
     }
@@ -388,7 +494,12 @@ fn next_wait(state: &TodoState) -> Duration {
     IDLE_TICK
 }
 
-fn announce(app: &AppHandle, account_id: &str, alarms: &[TodoAlarm], summarize: bool) {
+fn announce(
+    app: &AppHandle,
+    account_id: &str,
+    alarms: &[TodoAlarm],
+    summarize: bool,
+) -> Vec<TodoAlarm> {
     let label = crate::accounts::window_label(account_id);
     if (summarize || alarms.len() > 3) && alarms.len() > 1 {
         let watch_count = alarms.iter().filter(|alarm| alarm.kind.is_watch()).count();
@@ -414,9 +525,18 @@ fn announce(app: &AppHandle, account_id: &str, alarms: &[TodoAlarm], summarize: 
         } else {
             tr("Abra a lista de tarefas para vê-los.")
         };
-        crate::notify::show_for_account(app, &label, &clip_chars(&title, 180), body.as_ref());
-        return;
+        return if crate::notify::show_for_account_confirmed(
+            app,
+            &label,
+            &clip_chars(&title, 180),
+            body.as_ref(),
+        ) {
+            alarms.to_vec()
+        } else {
+            Vec::new()
+        };
     }
+    let mut delivered = Vec::new();
     for alarm in alarms {
         if alarm.kind.is_watch() {
             let title = watch_notice(alarm);
@@ -426,7 +546,9 @@ fn announce(app: &AppHandle, account_id: &str, alarms: &[TodoAlarm], summarize: 
             } else {
                 clip_chars(snippet, 160)
             };
-            crate::notify::show_for_account(app, &label, &title, &body);
+            if crate::notify::show_for_account_confirmed(app, &label, &title, &body) {
+                delivered.push(alarm.clone());
+            }
             continue;
         }
         let title = trf("Lembrete: {0}", &[&clip_chars(&alarm.title, 120)]);
@@ -438,8 +560,11 @@ fn announce(app: &AppHandle, account_id: &str, alarms: &[TodoAlarm], summarize: 
                 clip_chars(chat, 160)
             }
         };
-        crate::notify::show_for_account(app, &label, &title, &body);
+        if crate::notify::show_for_account_confirmed(app, &label, &title, &body) {
+            delivered.push(alarm.clone());
+        }
     }
+    delivered
 }
 
 fn watch_notice(alarm: &TodoAlarm) -> String {
@@ -517,9 +642,37 @@ fn with_file<T>(
     let _gate = crate::lock::guard(&state.gate);
     let offset = *crate::lock::guard(&state.tz);
     let path = account_path(app, account_id)?;
-    let mut file = read_file(&path);
+    edit_registered(
+        &crate::accounts::load_checked(app)?,
+        account_id,
+        &path,
+        offset,
+        edit,
+    )
+}
+
+fn require_registered_account(
+    accounts: &crate::accounts::AccountsFile,
+    id: &str,
+) -> Result<(), String> {
+    if accounts.accounts.iter().any(|account| account.id == id) {
+        Ok(())
+    } else {
+        Err("account_unavailable".into())
+    }
+}
+
+fn edit_registered<T>(
+    accounts: &crate::accounts::AccountsFile,
+    account_id: &str,
+    path: &Path,
+    offset: i32,
+    edit: impl FnOnce(&mut TodoFile) -> Result<T, EditError>,
+) -> Result<(T, TodoSnapshot), String> {
+    require_registered_account(accounts, account_id)?;
+    let mut file = read_file(path)?;
     let value = edit(&mut file).map_err(EditError::message)?;
-    write_file(&path, &file)?;
+    write_file(path, &file)?;
     let snapshot = snapshot_of(&file, now_ms(), offset);
     Ok((value, snapshot))
 }
@@ -534,6 +687,101 @@ fn finish(
     Ok(snapshot)
 }
 
+pub(crate) fn identity_digest(identity: &str) -> Result<[u8; 32], String> {
+    if crate::autoreply::direct_chat(identity).as_deref() != Some(identity) {
+        return Err("identity_unavailable".into());
+    }
+    Ok(Sha256::digest(identity.as_bytes()).into())
+}
+
+pub(crate) fn legacy_lid_digest(
+    identity: &str,
+    legacy: Option<&str>,
+) -> Result<Option<[u8; 32]>, String> {
+    let Some(legacy) = legacy else {
+        return Ok(None);
+    };
+    if !identity.ends_with("@c.us") || !legacy.ends_with("@lid") {
+        return Err("identity_unavailable".into());
+    }
+    Ok(Some(identity_digest(legacy)?))
+}
+
+fn migrate_lid_owners(file: &mut TodoFile, identity: [u8; 32], legacy: Option<[u8; 32]>) {
+    let Some(legacy) = legacy else { return };
+    for owner in file.message_owners.values_mut() {
+        if *owner == legacy {
+            *owner = identity;
+        }
+    }
+    for receipt in file.attention_receipts.values_mut() {
+        if receipt.identity == Some(legacy) {
+            receipt.identity = Some(identity);
+        }
+    }
+    if file.message_identity == Some(legacy) {
+        file.message_identity = Some(identity);
+    }
+}
+
+fn bind_identity(file: &mut TodoFile, identity: [u8; 32]) {
+    // Legacy files belong to the login present at migration. Do this only on
+    // the first bind; unowned records created later must never be adopted by a
+    // different login automatically.
+    if file.message_identity.is_none() {
+        for item in &file.items {
+            if item.message.is_some() {
+                file.message_owners
+                    .entry(item.id.clone())
+                    .or_insert(identity);
+            }
+        }
+        for star in &file.stars {
+            for id in &star.item_ids {
+                file.message_owners.entry(id.clone()).or_insert(identity);
+            }
+        }
+    }
+    file.message_identity = Some(identity);
+}
+
+fn require_identity(file: &TodoFile, expected: Option<[u8; 32]>) -> Result<(), EditError> {
+    if file.message_identity.is_some() && file.message_identity != expected {
+        return Err(EditError::IdentityChanged);
+    }
+    Ok(())
+}
+
+fn require_message_owner(
+    file: &TodoFile,
+    id: &str,
+    expected: Option<[u8; 32]>,
+) -> Result<(), EditError> {
+    require_identity(file, expected)?;
+    if file.message_identity.is_some() && file.message_owners.get(id) != expected.as_ref() {
+        return Err(EditError::IdentityChanged);
+    }
+    Ok(())
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn todo_bind_identity(
+    window: tauri::Webview,
+    app: AppHandle,
+    identity: String,
+    legacy_identity: Option<String>,
+) -> Result<TodoSnapshot, String> {
+    let account_id = account_of(&window, &app)?;
+    let digest = identity_digest(&identity)?;
+    let legacy = legacy_lid_digest(&identity, legacy_identity.as_deref())?;
+    let (_, snapshot) = with_file(&app, &account_id, |file| {
+        migrate_lid_owners(file, digest, legacy);
+        bind_identity(file, digest);
+        Ok(())
+    })?;
+    finish(&app, &account_id, snapshot)
+}
+
 // The page sends snake_case keys. Tauri otherwise requires camelCase.
 #[tauri::command(rename_all = "snake_case")]
 pub fn todo_list(
@@ -544,9 +792,10 @@ pub fn todo_list(
     let account_id = account_of(&window, &app)?;
     let state = app.state::<TodoState>();
     let _gate = crate::lock::guard(&state.gate);
+    require_registered_account(&crate::accounts::load_checked(&app)?, &account_id)?;
     let offset = remember_tz(&app, tz_offset_minutes);
     let path = account_path(&app, &account_id)?;
-    let file = read_file(&path);
+    let file = read_file(&path)?;
     Ok(snapshot_of(&file, now_ms(), offset))
 }
 
@@ -556,12 +805,17 @@ pub fn todo_add(
     app: AppHandle,
     draft: TodoDraft,
     tz_offset_minutes: Option<i32>,
+    identity: Option<String>,
 ) -> Result<TodoSnapshot, String> {
     let account_id = account_of(&window, &app)?;
     remember_tz(&app, tz_offset_minutes);
     let now = now_ms();
     let enabled = crate::settings::load(&app).auto_star_todos;
+    let expected = identity.as_deref().map(identity_digest).transpose()?;
     let (_, snapshot) = with_file(&app, &account_id, |file| {
+        if draft.message.is_some() {
+            require_identity(file, expected)?;
+        }
         let previous_seq = file.next_seq;
         add_item(file, draft, now)?;
         if enabled && file.next_seq != previous_seq {
@@ -577,12 +831,15 @@ pub(crate) fn attention_destinations(
     account_id: &str,
     source: &TodoMessageRef,
     kind: ItemKind,
+    identity: Option<[u8; 32]>,
 ) -> Result<Vec<AttentionDestination>, String> {
     let source = sanitize_message(source.clone()).map_err(EditError::message)?;
     let state = app.state::<TodoState>();
     let _gate = crate::lock::guard(&state.gate);
     crate::lock::require_unlocked(app)?;
-    let file = read_file(&account_path(app, account_id)?);
+    require_registered_account(&crate::accounts::load_checked(app)?, account_id)?;
+    let file = read_file(&account_path(app, account_id)?)?;
+    require_identity(&file, identity).map_err(EditError::message)?;
     Ok(file
         .items
         .iter()
@@ -599,18 +856,23 @@ pub(crate) fn attention_transfer_receipt(
     app: &AppHandle,
     account_id: &str,
     operation_id: &str,
+    identity: [u8; 32],
 ) -> Result<Option<AttentionReceipt>, String> {
-    Ok(attention_transfer_receipts(app, account_id)?.remove(operation_id))
+    Ok(attention_transfer_receipts(app, account_id, identity)?.remove(operation_id))
 }
 
 pub(crate) fn attention_transfer_receipts(
     app: &AppHandle,
     account_id: &str,
+    identity: [u8; 32],
 ) -> Result<BTreeMap<String, AttentionReceipt>, String> {
     let state = app.state::<TodoState>();
     let _gate = crate::lock::guard(&state.gate);
     crate::lock::require_unlocked(app)?;
-    Ok(read_file(&account_path(app, account_id)?).attention_receipts)
+    require_registered_account(&crate::accounts::load_checked(app)?, account_id)?;
+    let file = read_file(&account_path(app, account_id)?)?;
+    require_identity(&file, Some(identity)).map_err(EditError::message)?;
+    Ok(file.attention_receipts)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -624,6 +886,7 @@ pub(crate) fn attention_transfer(
     due_at: Option<u64>,
     remind_at: Option<u64>,
     existing_id: Option<&str>,
+    identity: Option<[u8; 32]>,
 ) -> Result<String, String> {
     crate::lock::require_unlocked(app)?;
     let draft = TodoDraft {
@@ -633,6 +896,7 @@ pub(crate) fn attention_transfer(
         due_at,
         remind_at,
         repeat: None,
+        repeat_clock_ms: None,
         message: Some(source),
         kind: Some(kind),
     };
@@ -641,6 +905,7 @@ pub(crate) fn attention_transfer(
         if !crate::lock::is_unlocked(app) {
             return Err(EditError::Invalid);
         }
+        require_identity(file, identity)?;
         transfer_item(file, operation_id, draft, existing_id, auto_star, now_ms())
     })?;
     finish(app, account_id, snapshot)?;
@@ -651,13 +916,14 @@ pub(crate) fn attention_transfer_undo(
     app: &AppHandle,
     account_id: &str,
     operation_id: &str,
+    identity: [u8; 32],
 ) -> Result<AttentionUndo, String> {
     crate::lock::require_unlocked(app)?;
     let (result, snapshot) = with_file(app, account_id, |file| {
         if !crate::lock::is_unlocked(app) {
             return Err(EditError::Invalid);
         }
-        undo_transfer(file, operation_id)
+        undo_transfer_for_identity(file, operation_id, identity)
     })?;
     finish(app, account_id, snapshot)?;
     Ok(result)
@@ -675,11 +941,16 @@ fn enroll_star(file: &mut TodoFile) {
     }
     let id = item.id.clone();
     let message = message.clone();
+    let owner = file.message_owners.get(&id);
     if let Some(star) = file.stars.iter_mut().find(|star| {
-        (!message.msg_id.is_empty() && star.message.msg_id == message.msg_id)
-            || (!message.msg_token.is_empty()
-                && star.message.msg_token == message.msg_token
-                && star.message.chat_id == message.chat_id)
+        star.item_ids
+            .first()
+            .and_then(|id| file.message_owners.get(id))
+            == owner
+            && ((!message.msg_id.is_empty() && star.message.msg_id == message.msg_id)
+                || (!message.msg_token.is_empty()
+                    && star.message.msg_token == message.msg_token
+                    && star.message.chat_id == message.chat_id))
     }) {
         star.item_ids.push(id);
     } else {
@@ -697,9 +968,12 @@ pub fn todo_star_state(
     app: AppHandle,
     item_id: String,
     state: String,
+    identity: Option<String>,
 ) -> Result<TodoSnapshot, String> {
     let account_id = account_of(&window, &app)?;
+    let expected = identity.as_deref().map(identity_digest).transpose()?;
     let (_, snapshot) = with_file(&app, &account_id, |file| {
+        require_message_owner(file, &item_id, expected)?;
         let star = file
             .stars
             .iter_mut()
@@ -747,16 +1021,49 @@ pub fn todo_toggle_done(
     app: AppHandle,
     id: String,
     done: Option<bool>,
+    watch_guard: Option<WatchGuard>,
 ) -> Result<TodoSnapshot, String> {
     let account_id = account_of(&window, &app)?;
     let now = now_ms();
+    let expected = watch_guard
+        .as_ref()
+        .and_then(|guard| guard.identity.as_deref())
+        .map(identity_digest)
+        .transpose()?;
     let (_, snapshot) = with_file(&app, &account_id, |file| {
+        if watch_guard.is_some() {
+            require_message_owner(file, &id, expected)?;
+        }
         let item = find_mut(file, &id)?;
         let done = done.unwrap_or(!item.done);
-        set_done(item, done, now);
-        Ok(())
+        set_done_checked(item, done, watch_guard.as_ref(), now)
     })?;
     finish(&app, &account_id, snapshot)
+}
+
+fn set_done_checked(
+    item: &mut TodoItem,
+    done: bool,
+    guard: Option<&WatchGuard>,
+    now: u64,
+) -> Result<(), EditError> {
+    if let Some(guard) = guard {
+        if !done || !watch_matches(item, guard) {
+            return Err(EditError::StaleWatch);
+        }
+    }
+    set_done(item, done, now);
+    Ok(())
+}
+
+fn watch_matches(item: &TodoItem, guard: &WatchGuard) -> bool {
+    let msg = item.message.as_ref();
+    !item.done
+        && item.kind.is_watch()
+        && item.kind == guard.kind
+        && item.created_at == guard.created_at
+        && msg.map(|value| value.msg_id.as_str()).unwrap_or("") == guard.msg_id
+        && msg.and_then(|value| value.msg_epoch) == guard.msg_epoch
 }
 
 fn set_done(item: &mut TodoItem, done: bool, now: u64) {
@@ -765,12 +1072,13 @@ fn set_done(item: &mut TodoItem, done: bool, now: u64) {
     if done {
         item.completed_at = Some(now);
         item.fired = true;
+        item.notification_pending = false;
     } else {
         item.completed_at = None;
         // Reopening a reply watch starts a new observation window. Without
         // this, catch-up immediately clears it again using the old reply.
         if was_done && item.kind.is_watch() {
-            item.created_at = now;
+            item.created_at = now.max(item.created_at.saturating_add(1));
         }
         if effective_remind_at(item).is_some_and(|t| t > now) {
             item.fired = false;
@@ -813,6 +1121,7 @@ pub fn todo_snooze(
         let item = find_mut(file, &id)?;
         item.snooze_until = Some(until_ms);
         item.fired = false;
+        item.notification_pending = false;
         Ok(())
     })?;
     finish(&app, &account_id, snapshot)
@@ -916,6 +1225,115 @@ pub fn advance(from: u64, now: u64, repeat: RepeatRule) -> Option<u64> {
         .and_then(|delta| from.checked_add(delta))
 }
 
+fn local_clock<T: chrono::TimeZone>(timestamp: u64, zone: &T) -> Option<u32> {
+    use chrono::Timelike;
+    let utc = chrono::DateTime::from_timestamp_millis(i64::try_from(timestamp).ok()?)?;
+    let time = utc.with_timezone(zone).time();
+    Some(time.num_seconds_from_midnight() * 1_000 + time.nanosecond() / 1_000_000)
+}
+
+fn local_occurrence<T: chrono::TimeZone>(
+    zone: &T,
+    local: chrono::NaiveDateTime,
+) -> Option<chrono::DateTime<T>> {
+    use chrono::{LocalResult, Offset};
+    match zone.from_local_datetime(&local) {
+        LocalResult::Single(value) => Some(value),
+        LocalResult::Ambiguous(first, second) => Some(first.min(second)),
+        LocalResult::None => {
+            // Preserve minutes through a gap (02:30 becomes 03:30 for a
+            // one-hour jump), including the rare skipped calendar day.
+            let mut before = None;
+            let mut after = None;
+            for minutes in 1..=26 * 60 {
+                let delta = chrono::Duration::minutes(minutes);
+                if before.is_none() {
+                    before = local
+                        .checked_sub_signed(delta)
+                        .and_then(|time| zone.from_local_datetime(&time).earliest());
+                }
+                if after.is_none() {
+                    after = local
+                        .checked_add_signed(delta)
+                        .and_then(|time| zone.from_local_datetime(&time).earliest());
+                }
+                if before.is_some() && after.is_some() {
+                    break;
+                }
+            }
+            let gap =
+                after?.offset().fix().local_minus_utc() - before?.offset().fix().local_minus_utc();
+            if gap <= 0 {
+                return None;
+            }
+            let shifted = local.checked_add_signed(chrono::Duration::seconds(i64::from(gap)))?;
+            zone.from_local_datetime(&shifted).earliest()
+        }
+    }
+}
+
+fn local_day_bounds<T: chrono::TimeZone>(now: u64, zone: &T) -> Option<(u64, u64)> {
+    let utc = chrono::DateTime::from_timestamp_millis(i64::try_from(now).ok()?)?;
+    let date = utc.with_timezone(zone).date_naive();
+    let next = date.checked_add_days(chrono::Days::new(1))?;
+    let start = local_occurrence(zone, date.and_hms_opt(0, 0, 0)?)?.timestamp_millis();
+    let end = local_occurrence(zone, next.and_hms_opt(0, 0, 0)?)?.timestamp_millis();
+    Some((u64::try_from(start).ok()?, u64::try_from(end).ok()?))
+}
+
+fn advance_in_timezone<T: chrono::TimeZone>(
+    from: u64,
+    now: u64,
+    repeat: RepeatRule,
+    clock_ms: u32,
+    zone: &T,
+) -> Option<u64> {
+    let step = match repeat {
+        RepeatRule::None => return None,
+        RepeatRule::Daily => 1u64,
+        RepeatRule::Weekly => 7u64,
+    };
+    if from > now {
+        return Some(from);
+    }
+    let from_utc = chrono::DateTime::from_timestamp_millis(i64::try_from(from).ok()?)?;
+    let now_utc = chrono::DateTime::from_timestamp_millis(i64::try_from(now).ok()?)?;
+    let start = from_utc.with_timezone(zone).date_naive();
+    let today = now_utc.with_timezone(zone).date_naive();
+    let elapsed = u64::try_from((today - start).num_days().max(0)).ok()?;
+    let mut index = (elapsed / step).max(1);
+    let time = chrono::NaiveTime::from_num_seconds_from_midnight_opt(
+        clock_ms / 1_000,
+        (clock_ms % 1_000) * 1_000_000,
+    )?;
+    for _ in 0..3 {
+        let date = start.checked_add_days(chrono::Days::new(index.checked_mul(step)?))?;
+        let due = local_occurrence(zone, date.and_time(time))?.timestamp_millis();
+        let due = u64::try_from(due).ok()?;
+        if due > now {
+            return Some(due);
+        }
+        index = index.checked_add(1)?;
+    }
+    None
+}
+
+fn remember_repeat_clock(item: &mut TodoItem) {
+    remember_repeat_clock_in_timezone(item, &chrono::Local);
+}
+
+fn remember_repeat_clock_in_timezone<T: chrono::TimeZone>(item: &mut TodoItem, zone: &T) {
+    if item
+        .repeat_clock_ms
+        .is_some_and(|clock| clock >= DAY_MS as u32)
+    {
+        item.repeat_clock_ms = None;
+    }
+    if item.repeat != RepeatRule::None && item.repeat_clock_ms.is_none() {
+        item.repeat_clock_ms = item.remind_at.and_then(|at| local_clock(at, zone));
+    }
+}
+
 fn effective_remind_at(item: &TodoItem) -> Option<u64> {
     if item.done {
         return None;
@@ -924,6 +1342,11 @@ fn effective_remind_at(item: &TodoItem) -> Option<u64> {
 }
 
 fn dismiss_alarm(item: &mut TodoItem, now: u64) {
+    dismiss_alarm_in_timezone(item, now, &chrono::Local);
+}
+
+fn dismiss_alarm_in_timezone<T: chrono::TimeZone>(item: &mut TodoItem, now: u64, zone: &T) {
+    item.notification_pending = false;
     if item.repeat == RepeatRule::None {
         item.remind_at = None;
         item.snooze_until = None;
@@ -931,7 +1354,11 @@ fn dismiss_alarm(item: &mut TodoItem, now: u64) {
         return;
     }
     let base = item.remind_at.or(item.snooze_until).unwrap_or(now);
-    item.remind_at = advance(base, now, item.repeat);
+    remember_repeat_clock_in_timezone(item, zone);
+    item.remind_at = item
+        .repeat_clock_ms
+        .and_then(|clock| advance_in_timezone(base, now, item.repeat, clock, zone))
+        .or_else(|| advance(base, now, item.repeat));
     item.snooze_until = None;
     item.fired = false;
 }
@@ -939,7 +1366,7 @@ fn dismiss_alarm(item: &mut TodoItem, now: u64) {
 fn take_due(file: &mut TodoFile, now: u64, grace_until: u64) -> Vec<TodoAlarm> {
     let mut alarms = Vec::new();
     for item in &mut file.items {
-        if item.done || item.fired {
+        if item.done || (item.fired && !item.notification_pending) {
             continue;
         }
         if item.kind.is_watch() && now < grace_until {
@@ -950,6 +1377,7 @@ fn take_due(file: &mut TodoFile, now: u64, grace_until: u64) -> Vec<TodoAlarm> {
         };
         if at <= now {
             item.fired = true;
+            item.notification_pending = true;
             alarms.push(alarm_of(item));
         }
     }
@@ -966,6 +1394,38 @@ fn alarm_of(item: &TodoItem) -> TodoAlarm {
         chat_id: message
             .and_then(|msg| msg.chat_id.clone())
             .unwrap_or_default(),
+        reminder_at: effective_remind_at(item).unwrap_or_default(),
+    }
+}
+
+fn still_pending(file: &TodoFile, alarms: &[TodoAlarm], now: u64) -> Vec<TodoAlarm> {
+    alarms
+        .iter()
+        .filter_map(|alarm| {
+            file.items
+                .iter()
+                .find(|item| {
+                    item.id == alarm.id
+                        && !item.done
+                        && item.fired
+                        && item.notification_pending
+                        && effective_remind_at(item) == Some(alarm.reminder_at)
+                        && alarm.reminder_at <= now
+                })
+                .map(alarm_of)
+        })
+        .collect()
+}
+
+fn acknowledge_alarms(file: &mut TodoFile, alarms: &[TodoAlarm]) {
+    for item in &mut file.items {
+        if item.notification_pending
+            && alarms.iter().any(|alarm| {
+                item.id == alarm.id && effective_remind_at(item) == Some(alarm.reminder_at)
+            })
+        {
+            item.notification_pending = false;
+        }
     }
 }
 
@@ -975,8 +1435,14 @@ fn clear_done(file: &mut TodoFile, watches: bool) {
 }
 
 fn snapshot_of(file: &TodoFile, now: u64, offset_minutes: i32) -> TodoSnapshot {
-    let start = day_start(now, offset_minutes);
-    let end = start.saturating_add(DAY_MS);
+    let (start, end) = local_day_bounds(now, &chrono::Local).unwrap_or_else(|| {
+        let start = day_start(now, offset_minutes);
+        (start, start.saturating_add(DAY_MS))
+    });
+    snapshot_in_bounds(file, now, start, end)
+}
+
+fn snapshot_in_bounds(file: &TodoFile, now: u64, start: u64, end: u64) -> TodoSnapshot {
     let mut overdue_count = 0;
     let mut today_count = 0;
     let mut open_count = 0;
@@ -1010,6 +1476,8 @@ fn snapshot_of(file: &TodoFile, now: u64, offset_minutes: i32) -> TodoSnapshot {
         alarms,
         reply_open_count,
         stars: file.stars.clone(),
+        message_identity: file.message_identity,
+        message_owners: file.message_owners.clone(),
     }
 }
 
@@ -1030,6 +1498,7 @@ fn save_item(
         due_at,
         remind_at,
         repeat,
+        repeat_clock_ms,
         message,
         kind,
     } = draft;
@@ -1046,12 +1515,16 @@ fn save_item(
         checked_time(due_at)?
     };
     let remind_at = checked_time(remind_at)?;
+    if repeat_clock_ms.is_some_and(|clock| clock >= DAY_MS as u32) {
+        return Err(EditError::Invalid);
+    }
     if let Some(msg) = message.as_ref().filter(|_| merge_matching) {
         let receipts = &file.attention_receipts;
         if let Some(existing) = file.items.iter_mut().find(|item| {
             !item.done
                 && item.kind.same_class(kind)
                 && same_message(item, msg)
+                && file.message_owners.get(&item.id) == file.message_identity.as_ref()
                 && !attention_owns_destination(receipts, &item.id)
         }) {
             // A second "add" of the same message keeps the title the user gave
@@ -1059,7 +1532,7 @@ fn save_item(
             // Marking the other reply kind switches the open watch.
             if kind.is_watch() {
                 if existing.kind != kind {
-                    existing.created_at = now;
+                    existing.created_at = now.max(existing.created_at.saturating_add(1));
                 }
                 existing.kind = kind;
             }
@@ -1079,6 +1552,12 @@ fn save_item(
                 existing.remind_at = Some(remind);
                 existing.snooze_until = None;
                 existing.fired = false;
+                existing.notification_pending = false;
+                existing.repeat_clock_ms = if existing.repeat == RepeatRule::None {
+                    None
+                } else {
+                    repeat_clock_ms
+                };
             }
             // A second "add" of the same message refreshes the link. It must
             // not clear a note, priority, or repeat the user already set.
@@ -1088,6 +1567,7 @@ fn save_item(
                 Some(previous) => merge_message(previous, incoming),
                 None => incoming,
             });
+            remember_repeat_clock(existing);
             return Ok(());
         }
     }
@@ -1114,7 +1594,7 @@ fn save_item(
         return Err(EditError::Invalid);
     };
     file.next_seq = file.next_seq.saturating_add(1);
-    file.items.push(TodoItem {
+    let mut item = TodoItem {
         id: format!("todo-{}-{}", file.next_seq, now % 1_000_000_000),
         title,
         note: clean(note.as_deref().unwrap_or(""), 4_000),
@@ -1132,12 +1612,25 @@ fn save_item(
         } else {
             repeat.unwrap_or_default()
         },
+        repeat_clock_ms: if kind.is_watch() || repeat.unwrap_or_default() == RepeatRule::None {
+            None
+        } else {
+            repeat_clock_ms
+        },
         fired: false,
+        notification_pending: false,
         done: false,
         created_at: now,
         completed_at: None,
         kind,
-    });
+    };
+    remember_repeat_clock(&mut item);
+    if item.message.is_some() {
+        if let Some(identity) = file.message_identity {
+            file.message_owners.insert(item.id.clone(), identity);
+        }
+    }
+    file.items.push(item);
     Ok(())
 }
 
@@ -1158,7 +1651,11 @@ fn is_attention_destination(
     source: &TodoMessageRef,
     kind: ItemKind,
 ) -> bool {
-    if item.done || !item.kind.same_class(kind) || source.chat_id.is_none() {
+    if item.done
+        || !item.kind.same_class(kind)
+        || source.chat_id.is_none()
+        || file.message_owners.get(&item.id) != file.message_identity.as_ref()
+    {
         return false;
     }
     let Some(message) = &item.message else {
@@ -1220,12 +1717,33 @@ fn transfer_item(
         operation_id.into(),
         AttentionReceipt {
             destination_id: destination_id.clone(),
+            identity: file.message_identity,
             created_fingerprint,
             undone: false,
             undo_result: None,
         },
     );
     Ok(destination_id)
+}
+
+fn undo_transfer_for_identity(
+    file: &mut TodoFile,
+    operation_id: &str,
+    identity: [u8; 32],
+) -> Result<AttentionUndo, EditError> {
+    require_identity(file, Some(identity))?;
+    let receipt = file
+        .attention_receipts
+        .get(operation_id)
+        .ok_or(EditError::Missing)?;
+    if !receipt.belongs_to(identity) {
+        return Err(EditError::IdentityChanged);
+    }
+    let destination = receipt.destination_id.clone();
+    if file.items.iter().any(|item| item.id == destination) {
+        require_message_owner(file, &destination, Some(identity))?;
+    }
+    undo_transfer(file, operation_id)
 }
 
 fn undo_transfer(file: &mut TodoFile, operation_id: &str) -> Result<AttentionUndo, EditError> {
@@ -1264,6 +1782,9 @@ fn update_item(file: &mut TodoFile, patch: TodoPatch) -> Result<(), EditError> {
     let item = find_mut(file, &patch.id)?;
     if let Some(kind) = patch.kind {
         if item.kind.is_watch() && kind.is_watch() {
+            if item.kind != kind {
+                item.created_at = now_ms().max(item.created_at.saturating_add(1));
+            }
             item.kind = kind;
         } else if kind != item.kind {
             return Err(EditError::Invalid);
@@ -1294,14 +1815,22 @@ fn update_item(file: &mut TodoFile, patch: TodoPatch) -> Result<(), EditError> {
         item.remind_at = None;
         item.snooze_until = None;
         item.fired = true;
+        item.notification_pending = false;
+        item.repeat_clock_ms = None;
     } else if let Some(remind) = checked_time(patch.remind_at)? {
         item.remind_at = Some(remind);
         item.snooze_until = None;
         item.fired = false;
+        item.notification_pending = false;
+        item.repeat_clock_ms = None;
     }
     if let Some(repeat) = patch.repeat.filter(|_| !watch) {
         item.repeat = repeat;
+        if repeat == RepeatRule::None {
+            item.repeat_clock_ms = None;
+        }
     }
+    remember_repeat_clock(item);
     Ok(())
 }
 
@@ -1513,17 +2042,17 @@ fn account_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
         .join(format!("{id}.json")))
 }
 
-fn read_file(path: &Path) -> TodoFile {
+fn read_file(path: &Path) -> Result<TodoFile, String> {
     match crate::jsonfile::read(path) {
         Loaded::Ok(mut file) | Loaded::Recovered(mut file) => {
             normalize(&mut file);
-            file
+            Ok(file)
         }
-        Loaded::Missing => TodoFile::default(),
+        Loaded::Missing => Ok(TodoFile::default()),
         Loaded::Corrupt => {
             crate::jsonfile::preserve_corrupt(path);
-            crate::dlog::log("todo: unreadable file, starting empty");
-            TodoFile::default()
+            crate::dlog::log("todo: unreadable file and backup");
+            Err("todo_storage_corrupt".into())
         }
     }
 }
@@ -1537,11 +2066,314 @@ fn write_file(path: &Path, file: &TodoFile) -> Result<(), String> {
 
 fn normalize(file: &mut TodoFile) {
     file.items.retain(|item| valid_todo_id(&item.id));
+    file.message_owners.retain(|id, _| {
+        file.items.iter().any(|item| &item.id == id)
+            || file.stars.iter().any(|star| star.item_ids.contains(id))
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failed_account_deletion_preserves_todo_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("default.json");
+        std::fs::create_dir(&path).unwrap();
+        let backup = crate::jsonfile::backup_path(&path);
+        std::fs::write(&backup, b"recovery data").unwrap();
+        let error = delete_account_file(&path).unwrap_err();
+        assert!(error.contains(&path.display().to_string()));
+        assert_eq!(std::fs::read(backup).unwrap(), b"recovery data");
+    }
+
+    #[test]
+    fn verified_lid_migration_preserves_message_and_star_ownership() {
+        let phone = identity_digest("111@c.us").unwrap();
+        let lid = legacy_lid_digest("111@c.us", Some("999@lid"))
+            .unwrap()
+            .unwrap();
+        let unrelated = identity_digest("222@c.us").unwrap();
+        let mut file = TodoFile {
+            message_identity: Some(lid),
+            ..Default::default()
+        };
+        file.message_owners.insert("old".into(), lid);
+        file.message_owners.insert("other".into(), unrelated);
+        file.attention_receipts.insert(
+            "operation".into(),
+            AttentionReceipt {
+                destination_id: "old".into(),
+                identity: Some(lid),
+                created_fingerprint: None,
+                undone: false,
+                undo_result: None,
+            },
+        );
+        migrate_lid_owners(&mut file, phone, Some(lid));
+        bind_identity(&mut file, phone);
+        assert_eq!(file.message_identity, Some(phone));
+        assert_eq!(file.message_owners["old"], phone);
+        assert_eq!(file.attention_receipts["operation"].identity, Some(phone));
+        assert_eq!(file.message_owners["other"], unrelated);
+        assert!(legacy_lid_digest("111@lid", Some("999@lid")).is_err());
+        assert!(legacy_lid_digest("111@c.us", Some("222@c.us")).is_err());
+        assert_eq!(legacy_lid_digest("111@c.us", None).unwrap(), None);
+    }
+
+    #[test]
+    fn migration_and_relink_keep_message_owners_and_stars_separate() {
+        let now = 1_700_000_100_000;
+        let source = format!("false_15551212@c.us_{}", "A".repeat(20));
+        let mut file = TodoFile::default();
+        let mut legacy = draft_message(&source);
+        legacy.kind = Some(ItemKind::Waiting);
+        add_item(&mut file, legacy, now).unwrap();
+        enroll_star(&mut file);
+        let first_id = file.items[0].id.clone();
+        let fingerprint_before = item_fingerprint(&file.items[0]).unwrap();
+
+        bind_identity(&mut file, [1; 32]);
+        assert_eq!(file.message_owners.get(&first_id), Some(&[1; 32]));
+        assert_eq!(
+            item_fingerprint(&file.items[0]).unwrap(),
+            fingerprint_before
+        );
+        let serialized = serde_json::to_string(&file).unwrap();
+        let mut file: TodoFile = serde_json::from_str(&serialized).unwrap();
+        bind_identity(&mut file, [2; 32]);
+        let mut second = draft_message(&source);
+        second.kind = Some(ItemKind::Waiting);
+        add_item(&mut file, second, now + 1).unwrap();
+        enroll_star(&mut file);
+        let second_id = file.items[1].id.clone();
+        assert_eq!(file.message_owners.get(&first_id), Some(&[1; 32]));
+        assert_eq!(file.message_owners.get(&second_id), Some(&[2; 32]));
+        assert_eq!(file.stars.len(), 2);
+        assert_eq!(
+            require_message_owner(&file, &first_id, Some([1; 32])),
+            Err(EditError::IdentityChanged)
+        );
+        assert_eq!(
+            require_message_owner(&file, &first_id, Some([2; 32])),
+            Err(EditError::IdentityChanged)
+        );
+        assert_eq!(
+            require_message_owner(&file, &second_id, Some([2; 32])),
+            Ok(())
+        );
+        let message = file.items[0].message.clone().unwrap();
+        assert!(!is_attention_destination(
+            &file,
+            &file.items[0],
+            &message,
+            ItemKind::Waiting
+        ));
+        assert!(is_attention_destination(
+            &file,
+            &file.items[1],
+            &message,
+            ItemKind::Waiting
+        ));
+
+        file.items.retain(|item| item.id != first_id);
+        normalize(&mut file);
+        assert_eq!(
+            file.message_owners.get(&first_id),
+            Some(&[1; 32]),
+            "pending star cleanup keeps its owner"
+        );
+        file.stars.retain(|star| !star.item_ids.contains(&first_id));
+        normalize(&mut file);
+        assert!(!file.message_owners.contains_key(&first_id));
+    }
+
+    #[test]
+    fn a_late_reply_cannot_clear_a_reopened_or_changed_watch() {
+        let now = 1_700_000_100_000;
+        let mut file = TodoFile::default();
+        let mut draft = draft_message(&format!("false_15551212@c.us_{}", "F".repeat(20)));
+        draft.kind = Some(ItemKind::Waiting);
+        add_item(&mut file, draft, now).unwrap();
+        let item = &mut file.items[0];
+        let guard = WatchGuard {
+            created_at: item.created_at,
+            kind: item.kind,
+            msg_id: item.message.as_ref().unwrap().msg_id.clone(),
+            msg_epoch: item.message.as_ref().unwrap().msg_epoch,
+            identity: None,
+        };
+        set_done(item, true, now);
+        set_done(item, false, now);
+        assert!(item.created_at > guard.created_at);
+        assert_eq!(
+            set_done_checked(item, true, Some(&guard), now),
+            Err(EditError::StaleWatch)
+        );
+        assert!(!item.done);
+        let fresh = WatchGuard {
+            created_at: item.created_at,
+            ..guard
+        };
+        assert!(set_done_checked(item, true, Some(&fresh), now).is_ok());
+        set_done(item, false, now);
+        item.kind = ItemKind::Owe;
+        assert_eq!(
+            set_done_checked(item, true, Some(&fresh), now),
+            Err(EditError::StaleWatch)
+        );
+    }
+
+    #[test]
+    fn staged_reminder_is_retried_after_an_interruption_until_acknowledged() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("todos.json");
+        let now = 1_700_000_100_000;
+        let mut file = TodoFile::default();
+        add_item(
+            &mut file,
+            TodoDraft {
+                title: Some("Call".into()),
+                note: None,
+                priority: None,
+                due_at: None,
+                remind_at: Some(now - 1_000),
+                repeat: None,
+                repeat_clock_ms: None,
+                message: None,
+                kind: None,
+            },
+            now - DAY_MS,
+        )
+        .unwrap();
+        let staged = take_due(&mut file, now, 0);
+        assert_eq!(staged.len(), 1);
+        write_file(&path, &file).unwrap();
+
+        // Simulate a lock or process exit before notification delivery.
+        let mut recovered = read_file(&path).unwrap();
+        let retry = take_due(&mut recovered, now + 1, 0);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].id, staged[0].id);
+        acknowledge_alarms(&mut recovered, &retry);
+        write_file(&path, &recovered).unwrap();
+        assert!(take_due(&mut read_file(&path).unwrap(), now + 2, 0).is_empty());
+    }
+
+    #[test]
+    fn a_failed_notification_remains_pending_when_another_was_delivered() {
+        let now = 1_700_000_100_000;
+        let mut file = TodoFile::default();
+        for title in ["First", "Second"] {
+            add_item(
+                &mut file,
+                TodoDraft {
+                    title: Some(title.into()),
+                    note: None,
+                    priority: None,
+                    due_at: None,
+                    remind_at: Some(now - 1_000),
+                    repeat: None,
+                    repeat_clock_ms: None,
+                    message: None,
+                    kind: None,
+                },
+                now - DAY_MS,
+            )
+            .unwrap();
+        }
+        let staged = take_due(&mut file, now, 0);
+        acknowledge_alarms(&mut file, &staged[..1]);
+        let retry = take_due(&mut file, now + 1, 0);
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].title, "Second");
+    }
+
+    #[test]
+    fn completed_or_rescheduled_reminders_are_not_delivered_from_a_stale_scan() {
+        let now = 1_700_000_100_000;
+        let mut file = TodoFile::default();
+        add_item(
+            &mut file,
+            TodoDraft {
+                title: Some("Call".into()),
+                note: None,
+                priority: None,
+                due_at: None,
+                remind_at: Some(now - 1_000),
+                repeat: None,
+                repeat_clock_ms: None,
+                message: None,
+                kind: None,
+            },
+            now - DAY_MS,
+        )
+        .unwrap();
+        let staged = take_due(&mut file, now, 0);
+        file.items[0].snooze_until = Some(now + 60_000);
+        file.items[0].fired = false;
+        file.items[0].notification_pending = false;
+        assert!(still_pending(&file, &staged, now).is_empty());
+        let new_alarm = take_due(&mut file, now + 60_000, 0);
+        acknowledge_alarms(&mut file, &staged);
+        assert!(file.items[0].notification_pending);
+        set_done(&mut file.items[0], true, now + 60_000);
+        assert!(still_pending(&file, &new_alarm, now + 60_000).is_empty());
+    }
+
+    #[test]
+    fn staged_reminders_use_edits_made_before_delivery() {
+        let now = 1_700_000_100_000;
+        let mut file = TodoFile::default();
+        let mut draft = draft_message(&format!("false_15551212@c.us_{}", "A".repeat(20)));
+        draft.title = Some("Old title".into());
+        draft.kind = Some(ItemKind::Waiting);
+        draft.remind_at = Some(now - 1_000);
+        add_item(&mut file, draft, now - DAY_MS).unwrap();
+        let staged = take_due(&mut file, now, 0);
+        file.items[0].title = "Updated title".into();
+        file.items[0].kind = ItemKind::Owe;
+        file.items[0].message.as_mut().unwrap().chat_name = "Updated chat".into();
+        let current = still_pending(&file, &staged, now);
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0].title, "Updated title");
+        assert_eq!(current[0].kind, ItemKind::Owe);
+        assert_eq!(current[0].chat_name, "Updated chat");
+    }
+
+    #[test]
+    fn an_old_fired_reminder_is_not_reannounced_during_upgrade() {
+        let mut file: TodoFile = serde_json::from_str(
+            r#"{"items":[{"id":"todo-1-1","fired":true,"remind_at":1700000000000}]}"#,
+        )
+        .unwrap();
+        assert!(take_due(&mut file, 1_700_000_100_000, 0).is_empty());
+    }
+
+    #[test]
+    fn late_todo_edit_does_not_recreate_a_removed_account_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut accounts = crate::accounts::AccountsFile::default();
+        let account = crate::accounts::add(&mut accounts, "Second");
+        let path = dir.path().join("account.json");
+        edit_registered(&accounts, &account.id, &path, 0, |file| {
+            file.next_seq = 5;
+            Ok(())
+        })
+        .unwrap();
+        assert!(path.exists());
+        crate::accounts::remove(&mut accounts, &account.id).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut ran = false;
+        let result = edit_registered(&accounts, &account.id, &path, 0, |_| {
+            ran = true;
+            Ok(())
+        });
+        assert_eq!(result.err().as_deref(), Some("account_unavailable"));
+        assert!(!ran);
+        assert!(!path.exists());
+    }
 
     fn scratch(name: &str) -> PathBuf {
         use std::sync::atomic::AtomicU64;
@@ -1578,6 +2410,7 @@ mod tests {
             due_at: None,
             remind_at: None,
             repeat: None,
+            repeat_clock_ms: None,
             message: Some(message(id)),
             kind: None,
         }
@@ -1644,10 +2477,59 @@ mod tests {
             transfer_item(&mut file, link, owe, Some(&id), true, now),
             Ok(id)
         );
-        assert_eq!(file.items, [original.clone()]);
+        assert_eq!(file.items.as_slice(), std::slice::from_ref(&original));
         assert!(file.stars.is_empty());
         assert_eq!(undo_transfer(&mut file, link), Ok(AttentionUndo::Kept));
         assert_eq!(file.items, [original]);
+    }
+
+    #[test]
+    fn transfer_undo_never_changes_a_destination_owned_by_another_login() {
+        let mut file = TodoFile::default();
+        let first = [1; 32];
+        let second = [2; 32];
+        bind_identity(&mut file, first);
+        let operation = "0123456789abcdef0123456789abcdef";
+        let source = "false_15551212@c.us_3EB0AAAAAAAAAAAAAAAAAA";
+        let id = transfer_item(
+            &mut file,
+            operation,
+            draft_message(source),
+            None,
+            false,
+            1000,
+        )
+        .unwrap();
+        bind_identity(&mut file, second);
+
+        assert_eq!(
+            undo_transfer_for_identity(&mut file, operation, first),
+            Err(EditError::IdentityChanged)
+        );
+        assert_eq!(
+            undo_transfer_for_identity(&mut file, operation, second),
+            Err(EditError::IdentityChanged)
+        );
+        assert!(file.items.iter().any(|item| item.id == id));
+        assert!(!file.attention_receipts[operation].undone);
+
+        let mut deleted = file.clone();
+        deleted.items.clear();
+        assert_eq!(
+            undo_transfer_for_identity(&mut deleted, operation, second),
+            Err(EditError::IdentityChanged)
+        );
+        bind_identity(&mut deleted, first);
+        assert_eq!(
+            undo_transfer_for_identity(&mut deleted, operation, first),
+            Ok(AttentionUndo::AlreadyAbsent)
+        );
+
+        bind_identity(&mut file, first);
+        assert_eq!(
+            undo_transfer_for_identity(&mut file, operation, first),
+            Ok(AttentionUndo::Removed)
+        );
     }
 
     #[test]
@@ -1761,6 +2643,7 @@ mod tests {
                     due_at: None,
                     remind_at: None,
                     repeat: None,
+                    repeat_clock_ms: None,
                     message: None,
                     kind: None,
                 },
@@ -1777,6 +2660,7 @@ mod tests {
                 due_at: None,
                 remind_at: None,
                 repeat: None,
+                repeat_clock_ms: None,
                 message: None,
                 kind: None,
             },
@@ -1798,7 +2682,9 @@ mod tests {
             remind_at: Some(1_700_000_000_000),
             snooze_until: None,
             repeat: RepeatRule::Weekly,
+            repeat_clock_ms: None,
             fired: true,
+            notification_pending: false,
             done: false,
             created_at: 1_700_000_000_000,
             completed_at: None,
@@ -1827,7 +2713,9 @@ mod tests {
             remind_at: Some(1_700_000_000_000),
             snooze_until: Some(1_700_000_060_000),
             repeat: RepeatRule::None,
+            repeat_clock_ms: None,
             fired: true,
+            notification_pending: false,
             done: false,
             created_at: 1,
             completed_at: None,
@@ -1866,12 +2754,176 @@ mod tests {
     }
 
     #[test]
+    fn repeats_keep_local_time_across_daylight_saving_changes() {
+        let zone: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        let utc = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        let spring = utc("2026-03-07T14:00:00Z"); // 09:00 EST
+        let clock = local_clock(spring, &zone).unwrap();
+        let next = advance_in_timezone(spring, spring, RepeatRule::Daily, clock, &zone).unwrap();
+        assert_eq!(next, utc("2026-03-08T13:00:00Z")); // 09:00 EDT
+        assert_eq!(
+            advance_in_timezone(spring, spring, RepeatRule::Weekly, clock, &zone),
+            Some(utc("2026-03-14T13:00:00Z"))
+        );
+        let autumn = utc("2026-10-31T13:00:00Z"); // 09:00 EDT
+        assert_eq!(
+            advance_in_timezone(autumn, autumn, RepeatRule::Daily, clock, &zone),
+            Some(utc("2026-11-01T14:00:00Z")) // 09:00 EST
+        );
+        assert_eq!(
+            advance_in_timezone(
+                spring,
+                utc("2026-03-10T14:00:00Z"),
+                RepeatRule::Daily,
+                clock,
+                &zone
+            ),
+            Some(utc("2026-03-11T13:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn repeat_recovers_original_clock_time_after_a_missing_local_hour() {
+        let zone: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        let utc = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        let before_gap = utc("2026-03-07T07:30:00Z"); // 02:30 EST
+        let clock = local_clock(before_gap, &zone).unwrap();
+        let during_gap =
+            advance_in_timezone(before_gap, before_gap, RepeatRule::Daily, clock, &zone).unwrap();
+        assert_eq!(during_gap, utc("2026-03-08T07:30:00Z")); // shifted to 03:30 EDT
+        assert_eq!(
+            advance_in_timezone(during_gap, during_gap, RepeatRule::Daily, clock, &zone),
+            Some(utc("2026-03-09T06:30:00Z")) // returns to 02:30 EDT
+        );
+        let mut legacy: TodoItem = serde_json::from_value(serde_json::json!({
+            "id": "todo-1-1", "remind_at": before_gap, "repeat": "daily", "fired": true
+        }))
+        .unwrap();
+        dismiss_alarm_in_timezone(&mut legacy, before_gap, &zone);
+        assert_eq!(legacy.remind_at, Some(during_gap));
+        assert_eq!(legacy.repeat_clock_ms, Some(clock));
+        dismiss_alarm_in_timezone(&mut legacy, during_gap, &zone);
+        assert_eq!(legacy.remind_at, Some(utc("2026-03-09T06:30:00Z")));
+        // Deleting and undoing a reminder carries its original clock even if
+        // the currently displayed occurrence was shifted into the gap.
+        let draft: TodoDraft = serde_json::from_value(serde_json::json!({
+            "title": "Call", "remind_at": during_gap, "repeat": "daily", "repeat_clock_ms": clock
+        }))
+        .unwrap();
+        let mut restored = TodoFile::default();
+        add_item(&mut restored, draft, before_gap).unwrap();
+        dismiss_alarm_in_timezone(&mut restored.items[0], during_gap, &zone);
+        assert_eq!(
+            restored.items[0].remind_at,
+            Some(utc("2026-03-09T06:30:00Z"))
+        );
+        let before_fold = utc("2026-10-31T05:30:00Z"); // 01:30 EDT
+        assert_eq!(
+            advance_in_timezone(
+                before_fold,
+                before_fold,
+                RepeatRule::Daily,
+                5_400_000,
+                &zone
+            ),
+            Some(utc("2026-11-01T05:30:00Z")) // first 01:30
+        );
+    }
+
+    #[test]
+    fn repeats_handle_non_hour_gaps_and_a_skipped_calendar_day() {
+        let utc = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        let lord_howe: chrono_tz::Tz = "Australia/Lord_Howe".parse().unwrap();
+        let before = utc("2026-10-02T15:45:00Z"); // 02:15 local
+        let clock = local_clock(before, &lord_howe).unwrap();
+        let shifted =
+            advance_in_timezone(before, before, RepeatRule::Daily, clock, &lord_howe).unwrap();
+        assert_eq!(shifted, utc("2026-10-03T15:45:00Z")); // 02:45 after a 30-minute gap
+        assert_eq!(
+            advance_in_timezone(shifted, shifted, RepeatRule::Daily, clock, &lord_howe),
+            Some(utc("2026-10-04T15:15:00Z"))
+        );
+
+        let apia: chrono_tz::Tz = "Pacific/Apia".parse().unwrap();
+        let before = utc("2011-12-29T20:00:00Z"); // Dec 29, 10:00 local
+        let clock = local_clock(before, &apia).unwrap();
+        assert_eq!(
+            advance_in_timezone(before, before, RepeatRule::Daily, clock, &apia),
+            Some(utc("2011-12-30T20:00:00Z")) // Dec 31, 10:00 after the skipped day
+        );
+    }
+
+    #[test]
     fn local_day_start_follows_the_offset() {
         let hour = 3_600_000;
         let now = DAY_MS + hour;
         assert_eq!(day_start(now, 0), DAY_MS);
         assert_eq!(day_start(now, -60), now);
         assert_eq!(day_start(now, 60), DAY_MS - hour);
+    }
+
+    #[test]
+    fn local_day_counts_use_actual_midnights_during_clock_changes() {
+        let zone: chrono_tz::Tz = "America/New_York".parse().unwrap();
+        let utc = |s: &str| {
+            chrono::DateTime::parse_from_rfc3339(s)
+                .unwrap()
+                .timestamp_millis() as u64
+        };
+        for (now, start, end) in [
+            (
+                "2026-03-08T16:00:00Z",
+                "2026-03-08T05:00:00Z",
+                "2026-03-09T04:00:00Z",
+            ),
+            (
+                "2026-11-01T17:00:00Z",
+                "2026-11-01T04:00:00Z",
+                "2026-11-02T05:00:00Z",
+            ),
+        ] {
+            let now = utc(now);
+            let (start, end) = (utc(start), utc(end));
+            assert_eq!(local_day_bounds(now, &zone), Some((start, end)));
+            let mut file = TodoFile::default();
+            for (name, due) in [
+                ("Yesterday", start - 1),
+                ("Late today", end - 1),
+                ("Tomorrow", end),
+            ] {
+                add_item(
+                    &mut file,
+                    TodoDraft {
+                        title: Some(name.into()),
+                        note: None,
+                        priority: None,
+                        due_at: Some(due),
+                        remind_at: None,
+                        repeat: None,
+                        repeat_clock_ms: None,
+                        message: None,
+                        kind: None,
+                    },
+                    now,
+                )
+                .unwrap();
+            }
+            let snapshot = snapshot_in_bounds(&file, now, start, end);
+            assert_eq!(snapshot.overdue_count, 1);
+            assert_eq!(snapshot.today_count, 1);
+        }
     }
 
     #[test]
@@ -1887,6 +2939,7 @@ mod tests {
                 due_at: Some(start - DAY_MS),
                 remind_at: Some(start - 1_000),
                 repeat: None,
+                repeat_clock_ms: None,
                 message: None,
                 kind: None,
             },
@@ -1902,6 +2955,7 @@ mod tests {
                 due_at: Some(start + 1_000),
                 remind_at: None,
                 repeat: None,
+                repeat_clock_ms: None,
                 message: None,
                 kind: None,
             },
@@ -1909,7 +2963,7 @@ mod tests {
         )
         .unwrap();
         file.items[0].fired = true;
-        let snapshot = snapshot_of(&file, start + 1_000, 0);
+        let snapshot = snapshot_in_bounds(&file, start + 1_000, start, start + DAY_MS);
         assert_eq!(snapshot.overdue_count, 1);
         assert_eq!(snapshot.today_count, 1);
         assert_eq!(snapshot.open_count, 2);
@@ -1918,13 +2972,48 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_is_kept_beside_an_empty_list() {
+    fn corrupt_todo_storage_is_preserved_and_edits_are_rejected() {
         let dir = scratch("corrupt");
         let path = dir.join("default.json");
-        std::fs::write(&path, b"{not json").unwrap();
-        let file = read_file(&path);
-        assert!(file.items.is_empty());
-        assert!(dir.join("default.json.corrupt").exists());
+        let bad = b"{not json";
+        std::fs::write(&path, bad).unwrap();
+        std::fs::write(crate::jsonfile::backup_path(&path), b"also broken").unwrap();
+        let mut accounts = crate::accounts::AccountsFile::default();
+        let account = crate::accounts::add(&mut accounts, "Second");
+        let mut ran = false;
+        let result = edit_registered(&accounts, &account.id, &path, 0, |_| {
+            ran = true;
+            Ok(())
+        });
+        assert_eq!(result.err().as_deref(), Some("todo_storage_corrupt"));
+        assert!(!ran);
+        assert_eq!(std::fs::read(&path).unwrap(), bad);
+        assert_eq!(
+            std::fs::read(dir.join("default.json.corrupt")).unwrap(),
+            bad
+        );
+        assert_eq!(
+            std::fs::read(crate::jsonfile::backup_path(&path)).unwrap(),
+            b"also broken"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_valid_backup_still_recovers_tasks() {
+        let dir = scratch("recover");
+        let path = dir.join("default.json");
+        let mut saved = TodoFile::default();
+        add_item(
+            &mut saved,
+            draft_message(&format!("false_15551212@c.us_{}", "A".repeat(20))),
+            1_700_000_000_000,
+        )
+        .unwrap();
+        write_file(&path, &saved).unwrap();
+        write_file(&path, &saved).unwrap();
+        std::fs::write(&path, b"broken").unwrap();
+        assert_eq!(read_file(&path).unwrap().items[0].id, saved.items[0].id);
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1936,7 +3025,7 @@ mod tests {
         let id = format!("true_120363@g.us_{}", "B".repeat(20));
         add_item(&mut file, draft_message(&id), 1_700_000_000_000).unwrap();
         write_file(&path, &file).unwrap();
-        let loaded = read_file(&path);
+        let loaded = read_file(&path).unwrap();
         assert_eq!(loaded.items.len(), 1);
         assert_eq!(loaded.items[0].message.as_ref().unwrap().msg_id, id);
         assert_eq!(loaded.items[0].priority, Priority::High);
@@ -1955,6 +3044,7 @@ mod tests {
                 due_at: None,
                 remind_at: Some(10),
                 repeat: None,
+                repeat_clock_ms: None,
                 message: None,
                 kind: None,
             },
@@ -1970,6 +3060,7 @@ mod tests {
                 due_at: None,
                 remind_at: None,
                 repeat: None,
+                repeat_clock_ms: None,
                 message: None,
                 kind: None,
             },
@@ -2088,6 +3179,7 @@ mod tests {
                 due_at: Some(start - DAY_MS),
                 remind_at: None,
                 repeat: None,
+                repeat_clock_ms: None,
                 message: None,
                 kind: None,
             },
@@ -2106,7 +3198,7 @@ mod tests {
         open_watch.remind_at = Some(start - 1_000);
         add_item(&mut file, open_watch, start).unwrap();
         file.items[2].fired = true;
-        let snapshot = snapshot_of(&file, start + 1_000, 0);
+        let snapshot = snapshot_in_bounds(&file, start + 1_000, start, start + DAY_MS);
         assert_eq!(snapshot.open_count, 0);
         assert_eq!(snapshot.overdue_count, 0);
         assert_eq!(snapshot.reply_open_count, 1);
@@ -2139,6 +3231,7 @@ mod tests {
                 due_at: None,
                 remind_at: Some(now - 1_000),
                 repeat: None,
+                repeat_clock_ms: None,
                 message: None,
                 kind: None,
             },
@@ -2150,6 +3243,7 @@ mod tests {
         assert_eq!(held[0].kind, ItemKind::Task);
         assert!(!file.items[0].fired);
         assert!(file.items[1].fired);
+        acknowledge_alarms(&mut file, &held);
         let due = take_due(&mut file, now, now);
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].kind, ItemKind::Waiting);

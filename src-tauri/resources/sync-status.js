@@ -541,23 +541,32 @@
       }
       report();
     }
-    var wppBound = false;
-    var socketBound = false;
+    // WhatsApp may replace either object while this page stays open. Track
+    // each emitter so replacements get listeners without duplicating old ones.
+    var boundWpps = new WeakMap();
+    var boundSockets = new WeakMap();
+    function bindEvent(map, emitter, name) {
+      var events = map.get(emitter);
+      if (!events) { events = new Set(); map.set(emitter, events); }
+      if (events.has(name)) return;
+      try {
+        emitter.on(name, check);
+        events.add(name);
+      } catch (e) { /* Retry this registration on the next check. */ }
+    }
     function bindWpp() {
       var wpp = target.WPP;
       if (!wpp) return;
-      if (!wppBound && typeof wpp.on === "function") {
-        wppBound = true;
+      if (typeof wpp.on === "function") {
         ["conn.online", "conn.stream_mode_changed", "conn.stream_info_changed"].forEach(function (name) {
-          try { wpp.on(name, check); } catch (e) {}
+          bindEvent(boundWpps, wpp, name);
         });
       }
       var sock = null;
       try { sock = wpp.whatsapp && wpp.whatsapp.Socket; } catch (e2) {}
-      if (sock && !socketBound && typeof sock.on === "function") {
-        socketBound = true;
-        try { sock.on("change:state", check); } catch (e3) {}
-        try { sock.on("change:stream", check); } catch (e4) {}
+      if (sock && typeof sock.on === "function") {
+        bindEvent(boundSockets, sock, "change:state");
+        bindEvent(boundSockets, sock, "change:stream");
       }
     }
     function scheduleGrace() {

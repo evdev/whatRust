@@ -333,6 +333,7 @@ async function chatAction(command) {
     await invoke(command);
   } catch (error) {
     showError(String(error));
+  } finally {
     setActionPending(false);
   }
 }

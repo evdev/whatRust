@@ -155,3 +155,19 @@ test("reusing the same player for another source replaces its old aspect ratio",
   media("loadedmetadata", video);
   assert.deepEqual(size(), ["450px", "600px"]);
 });
+
+test("resizing while a new source loads does not reuse the previous dimensions", () => {
+  const { addPlayer, media, resize } = setup();
+  const { attributes, video, size } = addPlayer();
+  video.videoWidth = 160;
+  video.videoHeight = 90;
+  media("loadedmetadata", video);
+  media("emptied", video);
+  resize();
+  assert.deepEqual(size(), [undefined, undefined]);
+  assert.equal(attributes.get(marker), "");
+  video.videoWidth = 600;
+  video.videoHeight = 800;
+  media("loadedmetadata", video);
+  assert.deepEqual(size(), ["450px", "600px"]);
+});

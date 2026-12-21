@@ -16,16 +16,19 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
 pub const LEGACY_JSON: &str = "voice-transcripts.json";
 pub const LEGACY_MARKER: &str = "voice-transcripts.imported";
 
 const LEGACY_DB: &str = "legacy.sqlite";
+static OWNER_GATE: Mutex<()> = Mutex::new(());
 
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS note (
-  token TEXT PRIMARY KEY,
+  storage_key TEXT PRIMARY KEY,
+  token TEXT NOT NULL,
   id TEXT NOT NULL,
   chat TEXT NOT NULL DEFAULT '',
   from_me INTEGER NOT NULL DEFAULT 0,
@@ -42,6 +45,7 @@ CREATE TABLE IF NOT EXISTS note (
   translation_claim_ms INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS note_chat ON note(chat, at_ms);
+CREATE INDEX IF NOT EXISTS note_token ON note(token);
 CREATE TABLE IF NOT EXISTS message_summary (
   chat TEXT NOT NULL,
   token TEXT NOT NULL,
@@ -139,8 +143,76 @@ struct LegacyEntry {
     summary_key: Option<String>,
 }
 
+fn storage_profile(account: &str) -> Option<&str> {
+    if let Some((profile, digest)) = account.split_once('~') {
+        return (crate::todo::valid_account_id(profile)
+            && digest.len() == 64
+            && digest
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+        .then_some(profile);
+    }
+    crate::todo::valid_account_id(account).then_some(account)
+}
+
+pub(crate) fn profile_of(account: &str) -> Result<&str, String> {
+    storage_profile(account).ok_or_else(|| "bad_account".into())
+}
+
+#[derive(Serialize, Deserialize)]
+struct ProfileOwner {
+    identity: [u8; 32],
+}
+
+pub(crate) fn storage_for_identity(
+    dir: &Path,
+    profile: &str,
+    identity: [u8; 32],
+) -> Result<String, String> {
+    use std::fmt::Write;
+    if !crate::todo::valid_account_id(profile) {
+        return Err("bad_account".into());
+    }
+    let _guard = OWNER_GATE.lock().unwrap_or_else(|err| err.into_inner());
+    std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    let path = dir.join(format!("{profile}.owner.json"));
+    let owner = match crate::jsonfile::read::<ProfileOwner>(&path) {
+        Loaded::Ok(owner) | Loaded::Recovered(owner) => owner,
+        Loaded::Missing => {
+            let owner = ProfileOwner { identity };
+            crate::jsonfile::save(&path, &owner).map_err(|err| err.to_string())?;
+            owner
+        }
+        Loaded::Corrupt => return Err("transcript_owner_corrupt".into()),
+    };
+    if owner.identity == identity {
+        return Ok(profile.to_string());
+    }
+    let mut key = format!("{profile}~");
+    for byte in identity {
+        let _ = write!(&mut key, "{byte:02x}");
+    }
+    Ok(key)
+}
+
+pub(crate) fn identity_for_storage(dir: &Path, account: &str) -> Result<[u8; 32], String> {
+    let profile = profile_of(account)?;
+    if let Some((_, hex)) = account.split_once('~') {
+        let mut identity = [0; 32];
+        for (index, byte) in identity.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16)
+                .map_err(|_| "bad_account")?;
+        }
+        return Ok(identity);
+    }
+    match crate::jsonfile::read::<ProfileOwner>(&dir.join(format!("{profile}.owner.json"))) {
+        Loaded::Ok(owner) | Loaded::Recovered(owner) => Ok(owner.identity),
+        _ => Err("identity_unavailable".into()),
+    }
+}
+
 fn db_path(dir: &Path, account: &str) -> Result<PathBuf, String> {
-    if !crate::todo::valid_account_id(account) {
+    if storage_profile(account).is_none() {
         return Err("bad_account".into());
     }
     Ok(dir.join(format!("{account}.sqlite")))
@@ -154,13 +226,52 @@ fn open_path(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
-    let conn = Connection::open(path).map_err(|err| err.to_string())?;
+    let mut conn = Connection::open(path).map_err(|err| err.to_string())?;
     conn.busy_timeout(Duration::from_secs(5))
         .map_err(|err| err.to_string())?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .map_err(|err| err.to_string())?;
     conn.execute_batch(SCHEMA).map_err(|err| err.to_string())?;
+    migrate_note_keys(&mut conn)?;
     Ok(conn)
+}
+
+fn note_primary_key(conn: &Connection) -> Result<String, String> {
+    conn.query_row(
+        "SELECT name FROM pragma_table_info('note') WHERE pk = 1",
+        [],
+        |row| row.get(0),
+    )
+    .map_err(|err| err.to_string())
+}
+
+fn migrate_note_keys(conn: &mut Connection) -> Result<(), String> {
+    if note_primary_key(conn)? != "token" {
+        return Ok(());
+    }
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    if note_primary_key(&tx)? == "token" {
+        tx.execute_batch("DROP INDEX IF EXISTS note_chat;
+            DROP INDEX IF EXISTS note_token;
+            ALTER TABLE note RENAME TO note_old;
+            CREATE TABLE note (
+              storage_key TEXT PRIMARY KEY, token TEXT NOT NULL, id TEXT NOT NULL,
+              chat TEXT NOT NULL DEFAULT '', from_me INTEGER NOT NULL DEFAULT 0,
+              state TEXT NOT NULL, text TEXT NOT NULL DEFAULT '', at_ms INTEGER NOT NULL DEFAULT 0,
+              saved_ms INTEGER NOT NULL DEFAULT 0, translation TEXT, translation_key TEXT,
+              summary TEXT, summary_key TEXT, claimed_ms INTEGER NOT NULL DEFAULT 0,
+              media TEXT NOT NULL DEFAULT 'voice', translation_claim_ms INTEGER NOT NULL DEFAULT 0
+            );
+            INSERT INTO note SELECT id,token,id,chat,from_me,state,text,at_ms,saved_ms,
+              translation,translation_key,summary,summary_key,claimed_ms,media,translation_claim_ms FROM note_old;
+            DROP TABLE note_old;
+            CREATE INDEX note_chat ON note(chat, at_ms);
+            CREATE INDEX note_token ON note(token);")
+            .map_err(|err| err.to_string())?;
+    }
+    tx.commit().map_err(|err| err.to_string())
 }
 
 fn open_account(dir: &Path, account: &str) -> Result<Connection, String> {
@@ -225,6 +336,7 @@ fn select_from(table: &str) -> String {
     format!("{NOTE_COLUMNS} FROM {table}")
 }
 
+#[cfg(test)]
 fn load_token(conn: &Connection, token: &str) -> Result<Option<Note>, String> {
     conn.query_row(
         &(select_from("note") + " WHERE token = ?1"),
@@ -235,28 +347,96 @@ fn load_token(conn: &Connection, token: &str) -> Result<Option<Note>, String> {
     .map_err(|err| err.to_string())
 }
 
-fn load_id(conn: &Connection, id: &str) -> Result<Option<Note>, String> {
-    conn.query_row(&(select_from("note") + " WHERE id = ?1"), [id], map_note)
-        .optional()
-        .map_err(|err| err.to_string())
+#[derive(PartialEq, Eq)]
+struct VoiceId<'a> {
+    direction: &'a str,
+    chat: &'a str,
+    token: &'a str,
+    participant: Option<&'a str>,
+}
+
+fn voice_id(id: &str) -> Option<VoiceId<'_>> {
+    let (direction, rest) = id.split_once('_')?;
+    if direction != "true" && direction != "false" {
+        return None;
+    }
+    let (chat, mut token) = rest.split_once('_')?;
+    if chat.is_empty() || token.is_empty() || !chat.contains('@') {
+        return None;
+    }
+    let mut participant = None;
+    if let Some((base, suffix)) = token.rsplit_once('_') {
+        if !base.is_empty() && suffix.contains('@') && !suffix.contains('_') {
+            token = base;
+            participant = Some(suffix);
+        }
+    }
+    if direction == "true" {
+        token = token.strip_suffix("_out").unwrap_or(token);
+    }
+    Some(VoiceId {
+        direction,
+        chat,
+        token,
+        participant,
+    })
+}
+
+pub(crate) fn same_voice(stored: &str, asked: &str) -> bool {
+    if stored == asked {
+        return true;
+    }
+    match (voice_id(stored), voice_id(asked)) {
+        (Some(a), Some(b)) => {
+            a.direction == b.direction
+                && a.chat == b.chat
+                && a.token == b.token
+                && (a.participant.is_none()
+                    || b.participant.is_none()
+                    || a.participant == b.participant)
+        }
+        (Some(a), None) => a.token == asked,
+        (None, Some(b)) => stored == b.token,
+        (None, None) => false,
+    }
+}
+
+fn find_in_table(conn: &Connection, table: &str, id: &str) -> Result<Option<Note>, String> {
+    let token = token_of(id)?;
+    let (token, alternate) = if let Some(parsed) = voice_id(id) {
+        let alternate = if parsed.direction == "true" {
+            format!("{}_out", parsed.token)
+        } else {
+            parsed.token.to_string()
+        };
+        (parsed.token.to_string(), alternate)
+    } else {
+        (token.clone(), token)
+    };
+    let mut stmt = conn
+        .prepare(&(select_from(table) + " WHERE token = ?1 OR token = ?2"))
+        .map_err(|err| err.to_string())?;
+    let rows = stmt
+        .query_map(params![token, alternate], map_note)
+        .map_err(|err| err.to_string())?;
+    let mut matches = Vec::new();
+    for row in rows {
+        let note = row.map_err(|err| err.to_string())?;
+        if note.id == id {
+            return Ok(Some(note));
+        }
+        if same_voice(&note.id, id) {
+            matches.push(note);
+        }
+    }
+    if matches.len() > 1 {
+        return Err("ambiguous_message".into());
+    }
+    Ok(matches.pop())
 }
 
 fn load_conn(conn: &Connection, id: &str) -> Result<Option<Note>, String> {
-    let parsed = crate::todo::message_token(id);
-    let token = if parsed.is_empty() {
-        id
-    } else {
-        parsed.as_str()
-    };
-    if !token.is_empty() {
-        if let Some(note) = load_token(conn, token)? {
-            return Ok(Some(note));
-        }
-    }
-    if !id.is_empty() && id != token {
-        return load_id(conn, id);
-    }
-    Ok(None)
+    find_in_table(conn, "note", id)
 }
 
 /// The account file only. Does not create a row and does not read the legacy file.
@@ -272,53 +452,33 @@ fn adopt(conn: &Connection, legacy: &Path, id: &str) -> Result<Option<Note>, Str
     if !legacy.exists() {
         return Ok(None);
     }
+    drop(open_path(legacy)?);
     conn.execute(
         "ATTACH DATABASE ?1 AS legacy",
         [legacy.to_string_lossy().as_ref()],
     )
     .map_err(|err| err.to_string())?;
     let detach = Detach(conn);
-    let parsed = crate::todo::message_token(id);
-    let token = if parsed.is_empty() {
-        id.to_string()
-    } else {
-        parsed
-    };
-    let note = if token.is_empty() {
-        None
-    } else {
-        conn.query_row(
-            &(select_from("legacy.note") + " WHERE token = ?1"),
-            [&token],
-            map_note,
-        )
-        .optional()
-        .map_err(|err| err.to_string())?
-    };
-    let note = match note {
-        Some(note) => Some(note),
-        None if !id.is_empty() => conn
-            .query_row(
-                &(select_from("legacy.note") + " WHERE id = ?1"),
-                [id],
-                map_note,
-            )
-            .optional()
-            .map_err(|err| err.to_string())?,
-        None => None,
-    };
-    let Some(note) = note else {
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    if let Some(current) = find_in_table(&tx, "note", id)? {
+        tx.commit().map_err(|err| err.to_string())?;
+        drop(detach);
+        return Ok(Some(current));
+    }
+    let Some(note) = find_in_table(&tx, "legacy.note", id)? else {
+        tx.commit().map_err(|err| err.to_string())?;
         drop(detach);
         return Ok(None);
     };
-    conn.execute(
-        "INSERT OR REPLACE INTO note (
-            token, id, chat, from_me, state, text, at_ms, saved_ms,
+    tx.execute(
+        "INSERT OR IGNORE INTO note (
+            storage_key, token, id, chat, from_me, state, text, at_ms, saved_ms,
             translation, translation_key, summary, summary_key, claimed_ms, media, translation_claim_ms
-         ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0)",
+         ) VALUES (?1,?2,?1,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,0)",
         params![
-            note.token,
             note.id,
+            note.token,
             note.chat,
             note.from_me as i64,
             note.state,
@@ -334,8 +494,9 @@ fn adopt(conn: &Connection, legacy: &Path, id: &str) -> Result<Option<Note>, Str
         ],
     )
     .map_err(|err| err.to_string())?;
-    conn.execute("DELETE FROM legacy.note WHERE token = ?1", [&note.token])
+    tx.execute("DELETE FROM legacy.note WHERE storage_key = ?1", [&note.id])
         .map_err(|err| err.to_string())?;
+    tx.commit().map_err(|err| err.to_string())?;
     drop(detach);
     Ok(Some(note))
 }
@@ -353,6 +514,9 @@ pub fn read(dir: &Path, account: &str, id: &str) -> Result<Option<Note>, String>
     if let Some(note) = load(dir, account, id)? {
         return Ok(Some(note));
     }
+    if account.contains('~') {
+        return Ok(None);
+    }
     let conn = open_account(dir, account)?;
     adopt(&conn, &legacy_path(dir), id)
 }
@@ -364,32 +528,39 @@ pub fn claim(
     now: u64,
     stale_ms: u64,
 ) -> Result<Claim, String> {
-    let token = token_of(&seed.id)?;
+    let mut conn = open_account(dir, account)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    let result = claim_in(&tx, seed, now, stale_ms)?;
+    tx.commit().map_err(|err| err.to_string())?;
+    Ok(result)
+}
+
+fn claim_in(conn: &Connection, seed: &NewNote, now: u64, stale_ms: u64) -> Result<Claim, String> {
+    let token = voice_id(&seed.id)
+        .map(|parts| parts.token.to_string())
+        .unwrap_or(token_of(&seed.id)?);
     let chat = crate::todo::chat_from_compound(&seed.id).unwrap_or_default();
     let from_me = seed.id.starts_with("true_") as i64;
-    let conn = open_account(dir, account)?;
-    let inserted = conn
-        .execute(
+    let note = find_in_table(conn, "note", &seed.id)?;
+    let Some(note) = note else {
+        conn.execute(
             "INSERT INTO note (
-                token, id, chat, from_me, state, text, at_ms, saved_ms, claimed_ms, media
-             ) VALUES (?1,?2,?3,?4,'running','',?5,?6,?6,?7)
-             ON CONFLICT(token) DO NOTHING",
-            params![token, seed.id, chat, from_me, seed.at_ms, now, seed.media],
+                storage_key, token, id, chat, from_me, state, text, at_ms, saved_ms, claimed_ms, media
+             ) VALUES (?1,?2,?1,?3,?4,'running','',?5,?6,?6,?7)",
+            params![seed.id, token, chat, from_me, seed.at_ms, now, seed.media],
         )
         .map_err(|err| err.to_string())?;
-    if inserted == 1 {
         return Ok(Claim::Owned(now));
-    }
-    let Some(note) = load_token(&conn, &token)? else {
-        return Err("claim".into());
     };
     if note.state == "ready" {
         if note.text.trim().is_empty() {
             let updated = conn
                 .execute(
-                    "UPDATE note SET state = 'running', claimed_ms = ?1, id = ?2
-                     WHERE token = ?3 AND state = 'ready' AND text = ?4",
-                    params![now, seed.id, token, note.text],
+                    "UPDATE note SET state = 'running', claimed_ms = ?1
+                     WHERE storage_key = ?2 AND state = 'ready' AND text = ?3",
+                    params![now, note.id, note.text],
                 )
                 .map_err(|err| err.to_string())?;
             if updated == 1 {
@@ -402,15 +573,15 @@ pub fn claim(
     if now.saturating_sub(note.claimed_ms) >= stale_ms {
         let updated = conn
             .execute(
-                "UPDATE note SET claimed_ms = ?1, id = ?2
-                 WHERE token = ?3 AND state = 'running' AND claimed_ms = ?4",
-                params![now, seed.id, token, note.claimed_ms],
+                "UPDATE note SET claimed_ms = ?1
+                 WHERE storage_key = ?2 AND state = 'running' AND claimed_ms = ?3",
+                params![now, note.id, note.claimed_ms],
             )
             .map_err(|err| err.to_string())?;
         if updated == 1 {
             return Ok(Claim::Owned(now));
         }
-        if let Some(note) = load_token(&conn, &token)? {
+        if let Some(note) = find_in_table(conn, "note", &seed.id)? {
             if note.state == "ready" {
                 return Ok(Claim::Ready(Box::new(note)));
             }
@@ -428,30 +599,34 @@ pub fn finish(
     now: u64,
     generation: u64,
 ) -> Result<bool, String> {
-    let token = token_of(id)?;
     let at = if at_ms == 0 { now } else { at_ms };
     let conn = open_account(dir, account)?;
+    let Some(note) = find_in_table(&conn, "note", id)? else {
+        return Ok(false);
+    };
     let updated = conn
         .execute(
             "UPDATE note SET state = 'ready', text = ?1, at_ms = ?2, saved_ms = ?3, claimed_ms = ?3
-             WHERE token = ?4 AND state = 'running' AND claimed_ms = ?5",
-            params![text, at, now, token, generation],
+             WHERE storage_key = ?4 AND state = 'running' AND claimed_ms = ?5",
+            params![text, at, now, note.id, generation],
         )
         .map_err(|err| err.to_string())?;
     Ok(updated == 1)
 }
 
 pub fn release(dir: &Path, account: &str, id: &str, generation: u64) -> Result<bool, String> {
-    let token = token_of(id)?;
     let path = db_path(dir, account)?;
     if !path.exists() {
         return Ok(false);
     }
     let conn = open_path(&path)?;
+    let Some(note) = find_in_table(&conn, "note", id)? else {
+        return Ok(false);
+    };
     let updated = conn
         .execute(
-            "DELETE FROM note WHERE token = ?1 AND state = 'running' AND claimed_ms = ?2",
-            params![token, generation],
+            "DELETE FROM note WHERE storage_key = ?1 AND state = 'running' AND claimed_ms = ?2",
+            params![note.id, generation],
         )
         .map_err(|err| err.to_string())?;
     Ok(updated == 1)
@@ -461,17 +636,20 @@ pub fn save_summary(
     dir: &Path,
     account: &str,
     id: &str,
+    source_text: &str,
     summary: &str,
     key: &str,
-) -> Result<(), String> {
-    let token = token_of(id)?;
+) -> Result<bool, String> {
     let conn = open_account(dir, account)?;
-    conn.execute(
-        "UPDATE note SET summary = ?1, summary_key = ?2 WHERE token = ?3 AND state = 'ready'",
-        params![summary, key, token],
+    let Some(note) = find_in_table(&conn, "note", id)? else {
+        return Ok(false);
+    };
+    let updated = conn.execute(
+        "UPDATE note SET summary = ?1, summary_key = ?2 WHERE storage_key = ?3 AND state = 'ready' AND text = ?4",
+        params![summary, key, note.id, source_text],
     )
     .map_err(|err| err.to_string())?;
-    Ok(())
+    Ok(updated == 1)
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -901,9 +1079,10 @@ fn placeholders(count: usize) -> String {
 /// for the account are kept; the legacy copies are dropped either way.
 fn take_legacy_chats(dir: &Path, account: &str, chats: &[String]) -> Result<(), String> {
     let legacy = legacy_path(dir);
-    if chats.is_empty() || !legacy.exists() {
+    if chats.is_empty() || account.contains('~') || !legacy.exists() {
         return Ok(());
     }
+    drop(open_path(&legacy)?);
     let conn = open_account(dir, account)?;
     conn.execute(
         "ATTACH DATABASE ?1 AS legacy",
@@ -959,48 +1138,29 @@ pub fn by_tokens(dir: &Path, account: &str, ids: &[String]) -> Result<Vec<Note>,
     let mut notes = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     let path = db_path(dir, account)?;
-    if path.exists() {
-        let conn = open_path(&path)?;
-        let tokens: Vec<String> = ids
-            .iter()
-            .filter_map(|id| {
-                let token = crate::todo::message_token(id);
-                if token.is_empty() {
-                    None
-                } else {
-                    Some(token)
-                }
-            })
-            .collect();
-        for chunk in tokens.chunks(200) {
-            let mut sql = select_from("note");
-            sql.push_str(" WHERE token IN (");
-            for index in 0..chunk.len() {
-                if index > 0 {
-                    sql.push(',');
-                }
-                sql.push('?');
-            }
-            sql.push(')');
-            let mut stmt = conn.prepare(&sql).map_err(|err| err.to_string())?;
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(chunk.iter()), map_note)
-                .map_err(|err| err.to_string())?;
-            for row in rows {
-                let note = row.map_err(|err| err.to_string())?;
-                seen.insert(note.token.clone());
-                notes.push(note);
-            }
-        }
-    }
+    let conn = path.exists().then(|| open_path(&path)).transpose()?;
+    let legacy = legacy_path(dir).exists();
     for id in ids {
-        let token = crate::todo::message_token(id);
-        if token.is_empty() || seen.contains(&token) {
+        if token_of(id).is_err() {
             continue;
         }
-        if let Some(note) = read(dir, account, id)? {
-            seen.insert(note.token.clone());
-            notes.push(note);
+        let found = if let Some(conn) = &conn {
+            match load_conn(conn, id) {
+                Err(err) if err == "ambiguous_message" => continue,
+                result => result?,
+            }
+        } else {
+            None
+        };
+        let note = if found.is_none() && legacy {
+            read(dir, account, id)?
+        } else {
+            found
+        };
+        if let Some(note) = note {
+            if seen.insert(note.id.clone()) {
+                notes.push(note);
+            }
         }
     }
     Ok(notes)
@@ -1096,16 +1256,80 @@ pub fn search(dir: &Path, account: &str, query: &str) -> Result<SearchResults, S
     Ok(results)
 }
 
-pub fn remove_account(dir: &Path, account: &str) {
-    let Ok(path) = db_path(dir, account) else {
-        return;
-    };
-    let _ = std::fs::remove_file(&path);
-    for suffix in ["-wal", "-shm"] {
-        let mut name = path.as_os_str().to_owned();
-        name.push(suffix);
-        let _ = std::fs::remove_file(PathBuf::from(name));
+pub fn remove_account(dir: &Path, account: &str) -> Result<(), String> {
+    remove_account_with(dir, account, |path| std::fs::remove_file(path))
+}
+
+fn remove_account_with(
+    dir: &Path,
+    account: &str,
+    mut remove: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    if !crate::todo::valid_account_id(account) {
+        return Err("bad_account".into());
     }
+    let _guard = OWNER_GATE.lock().unwrap_or_else(|err| err.into_inner());
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(format!("Could not inspect transcript files: {error}")),
+    };
+    let mut databases = Vec::new();
+    let mut sidecars = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|error| format!("Could not inspect transcript file: {error}"))?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let base = name
+            .strip_suffix("-wal")
+            .or_else(|| name.strip_suffix("-shm"))
+            .unwrap_or(name);
+        let Some(key) = base.strip_suffix(".sqlite") else {
+            continue;
+        };
+        if storage_profile(key) == Some(account) {
+            if name == base {
+                databases.push(entry.path());
+            } else {
+                sidecars.push(entry.path());
+            }
+        }
+    }
+    // Do not delete a WAL if its database could not be removed: it may contain
+    // the only copy of committed transcripts. Keep the owner until both sets
+    // are gone so another login cannot claim surviving files.
+    for group in [databases, sidecars] {
+        let mut failure = None;
+        for path in group {
+            if let Err(error) = remove(&path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    failure.get_or_insert_with(|| {
+                        format!(
+                            "Could not remove transcript file {}: {error}",
+                            path.display()
+                        )
+                    });
+                }
+            }
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+    }
+    let owner = dir.join(format!("{account}.owner.json"));
+    for path in std::iter::once(owner.clone()).chain(crate::jsonfile::sidecar_paths(&owner)) {
+        if let Err(error) = remove(&path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                return Err(format!(
+                    "Could not remove transcript owner {}: {error}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Import the shared JSON file once. A missing file still writes the marker.
@@ -1141,10 +1365,10 @@ pub fn import_legacy(dir: &Path, json_path: &Path, marker: &Path) -> Result<(), 
         let from_me = id.starts_with("true_") as i64;
         tx.execute(
             "INSERT INTO note (
-                token, id, chat, from_me, state, text, at_ms, saved_ms,
+                storage_key, token, id, chat, from_me, state, text, at_ms, saved_ms,
                 translation, translation_key, summary, summary_key, claimed_ms, media
-             ) VALUES (?1,?2,?3,?4,'ready',?5,?6,?6,?7,?8,?9,?10,?6,'voice')
-             ON CONFLICT(token) DO UPDATE SET
+             ) VALUES (?2,?1,?2,?3,?4,'ready',?5,?6,?6,?7,?8,?9,?10,?6,'voice')
+             ON CONFLICT(storage_key) DO UPDATE SET
                 text = excluded.text,
                 at_ms = excluded.at_ms,
                 saved_ms = excluded.saved_ms,
@@ -1178,6 +1402,140 @@ pub fn import_legacy(dir: &Path, json_path: &Path, marker: &Path) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_storage_keeps_legacy_data_with_its_first_login() {
+        let dir = scratch();
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        assert!(matches!(
+            claim(&dir, "default", &seed(id, 1), 1, 180_000).unwrap(),
+            Claim::Owned(1)
+        ));
+        assert!(finish(&dir, "default", id, "first login", 1, 2, 1).unwrap());
+        let first = storage_for_identity(&dir, "default", [1; 32]).unwrap();
+        let second = storage_for_identity(&dir, "default", [2; 32]).unwrap();
+        assert_eq!(first, "default");
+        assert_ne!(first, second);
+        assert_eq!(profile_of(&second).unwrap(), "default");
+        assert_eq!(identity_for_storage(&dir, &first).unwrap(), [1; 32]);
+        assert_eq!(identity_for_storage(&dir, &second).unwrap(), [2; 32]);
+        assert_eq!(load(&dir, &first, id).unwrap().unwrap().text, "first login");
+        assert!(load(&dir, &second, id).unwrap().is_none());
+        assert!(matches!(
+            claim(&dir, &second, &seed(id, 3), 3, 180_000).unwrap(),
+            Claim::Owned(3)
+        ));
+        assert!(finish(&dir, &second, id, "second login", 3, 4, 3).unwrap());
+        assert_eq!(
+            load(&dir, &second, id).unwrap().unwrap().text,
+            "second login"
+        );
+        set_auto_translate_chat(&dir, &first, "1555@c.us", Some(true), true, 10, &[]).unwrap();
+        assert!(
+            auto_translate_chat(&dir, &first, "1555@c.us")
+                .unwrap()
+                .enabled
+        );
+        assert!(
+            !auto_translate_chat(&dir, &second, "1555@c.us")
+                .unwrap()
+                .enabled
+        );
+        save_message_summary(&dir, &first, "1555@c.us", id, "private summary").unwrap();
+        assert!(message_summaries(&dir, &second, "1555@c.us", &[id.into()])
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            storage_for_identity(&dir, "default", [1; 32]).unwrap(),
+            first
+        );
+        assert!(db_path(&dir, "default~../../x").is_err());
+        let other = storage_for_identity(&dir, "acct-3", [1; 32]).unwrap();
+        assert!(matches!(
+            claim(&dir, &other, &seed(id, 1), 1, 180_000).unwrap(),
+            Claim::Owned(1)
+        ));
+        remove_account(&dir, "default").unwrap();
+        assert!(!db_path(&dir, &first).unwrap().exists());
+        assert!(!db_path(&dir, &second).unwrap().exists());
+        assert!(db_path(&dir, &other).unwrap().exists());
+        assert!(!dir.join("default.owner.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_inflight_transcription_finishes_in_its_original_login() {
+        let dir = scratch();
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let first = storage_for_identity(&dir, "default", [1; 32]).unwrap();
+        assert!(matches!(
+            claim(&dir, &first, &seed(id, 1), 1, 180_000).unwrap(),
+            Claim::Owned(1)
+        ));
+        let second = storage_for_identity(&dir, "default", [2; 32]).unwrap();
+        assert!(matches!(
+            claim(&dir, &second, &seed(id, 2), 2, 180_000).unwrap(),
+            Claim::Owned(2)
+        ));
+        assert!(finish(&dir, &second, id, "second", 2, 3, 2).unwrap());
+        assert!(finish(&dir, &first, id, "first", 1, 4, 1).unwrap());
+        assert_eq!(load(&dir, &first, id).unwrap().unwrap().text, "first");
+        assert_eq!(load(&dir, &second, id).unwrap().unwrap().text, "second");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_profile_owner_is_not_reassigned_to_another_login() {
+        let dir = scratch();
+        assert_eq!(
+            storage_for_identity(&dir, "default", [1; 32]).unwrap(),
+            "default"
+        );
+        std::fs::write(dir.join("default.owner.json"), b"broken").unwrap();
+        assert_eq!(
+            storage_for_identity(&dir, "default", [2; 32]).unwrap_err(),
+            "transcript_owner_corrupt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_account_cleanup_keeps_old_transcripts_bound_to_their_owner() {
+        let dir = scratch();
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let first = storage_for_identity(&dir, "default", [1; 32]).unwrap();
+        assert!(matches!(
+            claim(&dir, &first, &seed(id, 1), 1, 180_000).unwrap(),
+            Claim::Owned(1)
+        ));
+        assert!(finish(&dir, &first, id, "private", 1, 2, 1).unwrap());
+        let database = db_path(&dir, &first).unwrap();
+        let sidecar = dir.join(format!("default~{}.sqlite-wal", "02".repeat(32)));
+        std::fs::write(&sidecar, b"pending WAL").unwrap();
+        let error = remove_account_with(&dir, "default", |path| {
+            if path == database {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "locked",
+                ))
+            } else {
+                std::fs::remove_file(path)
+            }
+        })
+        .unwrap_err();
+        assert!(error.contains("Could not remove transcript file"));
+        assert!(error.contains(&database.display().to_string()));
+        assert!(dir.join("default.owner.json").exists());
+        assert!(sidecar.exists());
+        let second = storage_for_identity(&dir, "default", [2; 32]).unwrap();
+        assert_ne!(first, second);
+        assert!(load(&dir, &second, id).unwrap().is_none());
+        assert_eq!(load(&dir, &first, id).unwrap().unwrap().text, "private");
+        remove_account(&dir, "default").unwrap();
+        assert!(!database.exists());
+        assert!(!dir.join("default.owner.json").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -1199,6 +1557,30 @@ mod tests {
             at_ms: at,
             media: "voice",
         }
+    }
+
+    #[test]
+    fn voice_summary_is_saved_only_for_the_transcript_it_summarized() {
+        let dir = scratch();
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        assert!(matches!(
+            claim(&dir, "default", &seed(id, 1), 100, 1_000).unwrap(),
+            Claim::Owned(100)
+        ));
+        assert!(finish(&dir, "default", id, "original", 1, 101, 100).unwrap());
+        assert!(save_summary(&dir, "default", id, "original", "summary", "model").unwrap());
+        let conn = open_account(&dir, "default").unwrap();
+        conn.execute(
+            "UPDATE note SET text='replacement', summary=NULL, summary_key=NULL",
+            [],
+        )
+        .unwrap();
+        assert!(!save_summary(&dir, "default", id, "original", "stale", "model").unwrap());
+        assert_eq!(load(&dir, "default", id).unwrap().unwrap().summary, None);
+        conn.execute("DELETE FROM note", []).unwrap();
+        assert!(!save_summary(&dir, "default", id, "original", "stale", "model").unwrap());
+        drop(conn);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -1691,7 +2073,7 @@ mod tests {
     }
 
     #[test]
-    fn the_same_token_is_one_row_and_a_fresh_claim_does_not_own_it() {
+    fn identical_tokens_in_different_directions_are_distinct_notes() {
         let dir = scratch();
         let first = "false_1555@c.us_ABCDEFGHIJKLMNOP";
         let second = "true_1555@c.us_ABCDEFGHIJKLMNOP";
@@ -1700,18 +2082,180 @@ mod tests {
             Claim::Owned(_)
         ));
         finish(&dir, "default", first, "hello", 10, 2, 1).unwrap();
-        match claim(&dir, "default", &seed(second, 10), 3, 180_000).unwrap() {
-            Claim::Ready(note) => {
-                assert_eq!(note.text, "hello");
-                assert_eq!(note.token, "ABCDEFGHIJKLMNOP");
-            }
-            other => panic!("expected the stored note, got {}", claim_name(&other)),
-        }
+        assert!(matches!(
+            claim(&dir, "default", &seed(second, 10), 3, 180_000).unwrap(),
+            Claim::Owned(3)
+        ));
+        assert!(finish(&dir, "default", second, "different", 10, 4, 3).unwrap());
+        assert_eq!(load(&dir, "default", first).unwrap().unwrap().text, "hello");
+        assert_eq!(
+            load(&dir, "default", second).unwrap().unwrap().text,
+            "different"
+        );
         let conn = open_account(&dir, "default").unwrap();
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM note", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(count, 1);
+        assert_eq!(count, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn same_token_in_different_chats_and_group_participants_stays_separate() {
+        let dir = scratch();
+        let first = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let other = "false_1666@c.us_ABCDEFGHIJKLMNOP";
+        let group_a = "false_123@g.us_ABCDEFGHIJKLMNOP_456@lid";
+        let group_b = "false_123@g.us_ABCDEFGHIJKLMNOP_789@lid";
+        for (at, id) in [first, other, group_a, group_b].into_iter().enumerate() {
+            let generation = at as u64 + 1;
+            assert!(matches!(
+                claim(&dir, "default", &seed(id, generation), generation, 180_000).unwrap(),
+                Claim::Owned(_)
+            ));
+            assert!(finish(&dir, "default", id, id, generation, generation, generation).unwrap());
+        }
+        for id in [first, other, group_a, group_b] {
+            assert_eq!(load(&dir, "default", id).unwrap().unwrap().text, id);
+        }
+        assert!(save_summary(&dir, "default", first, first, "first summary", "model").unwrap());
+        assert_eq!(
+            load(&dir, "default", first)
+                .unwrap()
+                .unwrap()
+                .summary
+                .as_deref(),
+            Some("first summary")
+        );
+        assert_eq!(load(&dir, "default", other).unwrap().unwrap().summary, None);
+        let ambiguous = "false_123@g.us_ABCDEFGHIJKLMNOP";
+        assert_eq!(
+            load(&dir, "default", ambiguous).unwrap_err(),
+            "ambiguous_message"
+        );
+        assert!(claim(&dir, "default", &seed(ambiguous, 10), 10, 180_000).is_err());
+        let results = by_tokens(
+            &dir,
+            "default",
+            &[
+                first.into(),
+                other.into(),
+                group_a.into(),
+                group_b.into(),
+                ambiguous.into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(results.len(), 4);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compatible_whatsapp_id_variants_share_the_same_note() {
+        let dir = scratch();
+        let outgoing = "true_1555@c.us_ABCDEFGHIJKLMNOP_out";
+        let plain = "true_1555@c.us_ABCDEFGHIJKLMNOP";
+        assert!(matches!(
+            claim(&dir, "default", &seed(outgoing, 1), 1, 180_000).unwrap(),
+            Claim::Owned(1)
+        ));
+        assert!(finish(&dir, "default", outgoing, "outgoing", 1, 2, 1).unwrap());
+        assert_eq!(
+            load(&dir, "default", plain).unwrap().unwrap().text,
+            "outgoing"
+        );
+        assert!(matches!(
+            claim(&dir, "default", &seed(plain, 1), 3, 180_000).unwrap(),
+            Claim::Ready(_)
+        ));
+
+        let full = "false_123@g.us_BBBBBBBBBBBBBBBB_456@lid";
+        let short = "false_123@g.us_BBBBBBBBBBBBBBBB";
+        assert!(matches!(
+            claim(&dir, "default", &seed(full, 4), 4, 180_000).unwrap(),
+            Claim::Owned(4)
+        ));
+        assert!(finish(&dir, "default", full, "group", 4, 5, 4).unwrap());
+        assert_eq!(load(&dir, "default", short).unwrap().unwrap().text, "group");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_alias_claims_do_not_start_duplicate_transcriptions() {
+        let dir = scratch();
+        drop(open_account(&dir, "default").unwrap());
+        let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let handles: Vec<_> = [
+            "false_123@g.us_BBBBBBBBBBBBBBBB_456@lid",
+            "false_123@g.us_BBBBBBBBBBBBBBBB",
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, id)| {
+            let dir = dir.clone();
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                gate.wait();
+                claim(&dir, "default", &seed(id, 1), index as u64 + 1, 180_000).unwrap()
+            })
+        })
+        .collect();
+        let claims: Vec<_> = handles
+            .into_iter()
+            .map(|handle| handle.join().unwrap())
+            .collect();
+        assert_eq!(
+            claims
+                .iter()
+                .filter(|claim| matches!(claim, Claim::Owned(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            claims
+                .iter()
+                .filter(|claim| matches!(claim, Claim::Busy))
+                .count(),
+            1
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_existing_token_keyed_database_migrates_without_losing_notes() {
+        let dir = scratch();
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = db_path(&dir, "default").unwrap();
+        let old = Connection::open(&path).unwrap();
+        let schema = SCHEMA.replace(
+            "storage_key TEXT PRIMARY KEY,\n  token TEXT NOT NULL,",
+            "token TEXT PRIMARY KEY,",
+        );
+        old.execute_batch(&schema).unwrap();
+        old.execute("INSERT INTO note(token,id,chat,from_me,state,text,at_ms,saved_ms,summary) VALUES(?1,?2,?3,0,'ready','preserved',1,2,'summary')",
+            params!["ABCDEFGHIJKLMNOP", "false_1555@c.us_ABCDEFGHIJKLMNOP", "1555@c.us"]).unwrap();
+        drop(old);
+        let note = load(&dir, "default", "false_1555@c.us_ABCDEFGHIJKLMNOP")
+            .unwrap()
+            .unwrap();
+        assert_eq!(note.text, "preserved");
+        assert_eq!(note.summary.as_deref(), Some("summary"));
+        let conn = open_account(&dir, "default").unwrap();
+        assert_eq!(note_primary_key(&conn).unwrap(), "storage_key");
+        drop(conn);
+        let other = "false_1666@c.us_ABCDEFGHIJKLMNOP";
+        assert!(matches!(
+            claim(&dir, "default", &seed(other, 3), 3, 180_000).unwrap(),
+            Claim::Owned(3)
+        ));
+        assert!(finish(&dir, "default", other, "new", 3, 4, 3).unwrap());
+        assert_eq!(
+            load(&dir, "default", "false_1555@c.us_ABCDEFGHIJKLMNOP")
+                .unwrap()
+                .unwrap()
+                .text,
+            "preserved"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1893,6 +2437,30 @@ mod tests {
     }
 
     #[test]
+    fn secondary_login_cannot_adopt_shared_legacy_transcripts() {
+        let dir = scratch();
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let json = dir.join("old.json");
+        std::fs::write(
+            &json,
+            serde_json::to_vec(&serde_json::json!({
+                "items": { id: { "text": "legacy", "at": 1 } }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        import_legacy(&dir, &json, &dir.join("imported")).unwrap();
+        let first = storage_for_identity(&dir, "default", [1; 32]).unwrap();
+        let second = storage_for_identity(&dir, "default", [2; 32]).unwrap();
+        assert!(read(&dir, &second, id).unwrap().is_none());
+        assert!(by_chats(&dir, &second, &["1555@c.us".into()])
+            .unwrap()
+            .is_empty());
+        assert_eq!(read(&dir, &first, id).unwrap().unwrap().text, "legacy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn removing_an_account_removes_its_database() {
         let dir = scratch();
         let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
@@ -1900,17 +2468,9 @@ mod tests {
         finish(&dir, "acct-3", id, "t", 1, 1, 1).unwrap();
         let path = db_path(&dir, "acct-3").unwrap();
         assert!(path.exists());
-        remove_account(&dir, "acct-3");
+        remove_account(&dir, "acct-3").unwrap();
         assert!(!path.exists());
-        remove_account(&dir, "../default");
+        assert!(remove_account(&dir, "../default").is_err());
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn claim_name(claim: &Claim) -> &'static str {
-        match claim {
-            Claim::Owned(_) => "owned",
-            Claim::Ready(_) => "ready",
-            Claim::Busy => "busy",
-        }
     }
 }

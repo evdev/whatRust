@@ -1964,6 +1964,7 @@ pub async fn run_cli(
     if !help_is_known(&program, backend) {
         let help_program = program.clone();
         let help_cwd = cwd.to_path_buf();
+        let help_cancel = cancel.clone();
         let help = tauri::async_runtime::spawn_blocking(move || {
             run_capturing(
                 &help_program,
@@ -1975,8 +1976,8 @@ pub async fn run_cli(
                 },
                 String::new(),
                 &help_cwd,
-                15,
-                None,
+                Duration::from_secs(15),
+                Some(help_cancel),
             )
         })
         .await
@@ -2006,7 +2007,14 @@ pub async fn run_cli(
         if backend == CliBackend::Antigravity {
             list_antigravity_models(&program, &cwd, Some(cancel.clone()))?;
         }
-        run_capturing(&program, plan, owned_stdin, &cwd, 90, Some(cancel))
+        run_capturing(
+            &program,
+            plan,
+            owned_stdin,
+            &cwd,
+            Duration::from_secs(90),
+            Some(cancel),
+        )
     })
     .await
     .map_err(|err| err.to_string())??;
@@ -2047,7 +2055,7 @@ pub fn list_antigravity_models(
         },
         String::new(),
         cwd,
-        12,
+        Duration::from_secs(12),
         cancel,
     )
     .map_err(|err| {
@@ -2080,7 +2088,7 @@ pub fn list_antigravity_models(
 /// is sent. Older CLIs and signed-out installations return None; callers must
 /// use their conservative fallback. The process is always stopped on timeout.
 pub fn antigravity_context_size(program: &Path, model: &str) -> Option<(usize, String)> {
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::process::Stdio;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
@@ -2090,6 +2098,7 @@ pub fn antigravity_context_size(program: &Path, model: &str) -> Option<(usize, S
         .tempdir()
         .ok()?;
     let mut command = hidden_command(program);
+    contain_cli(&mut command);
     command
         .args([
             "acp",
@@ -2104,17 +2113,29 @@ pub fn antigravity_context_size(program: &Path, model: &str) -> Option<(usize, S
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     let mut child = command.spawn().ok()?;
+    #[cfg(windows)]
+    let _job = match crate::geniex::own_process(&child) {
+        Ok(job) => job,
+        Err(_) => {
+            stop_cli(&mut child);
+            return None;
+        }
+    };
     let result = (|| {
         let mut stdin = child.stdin.take()?;
         let stdout = child.stdout.take()?;
         let (tx, rx) = mpsc::sync_channel(64);
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines() {
-                let Ok(line) = line else { break };
-                if line.len() > 1_000_000 {
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let mut line = Vec::new();
+                let Ok(read) = (&mut reader).take(1_000_001).read_until(b'\n', &mut line) else {
+                    break;
+                };
+                if read == 0 || line.len() > 1_000_000 {
                     break;
                 }
-                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                if let Ok(value) = serde_json::from_slice::<Value>(&line) {
                     if tx.send(value).is_err() {
                         break;
                     }
@@ -2208,8 +2229,7 @@ pub fn antigravity_context_size(program: &Path, model: &str) -> Option<(usize, S
         }
         None
     })();
-    let _ = child.kill();
-    let _ = child.wait();
+    stop_cli(&mut child);
     result
 }
 
@@ -2254,18 +2274,50 @@ fn batch_program(program: &std::path::Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"))
 }
 
+fn contain_cli(command: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    #[cfg(not(unix))]
+    let _ = command;
+}
+
+fn stop_cli(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        // The child is placed in its own process group before exec. It has not
+        // been reaped while its pipes remain open, so its group ID cannot be reused.
+        if let Ok(pid) = i32::try_from(child.id()) {
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_capturing(
     program: &std::path::Path,
     plan: CliPlan,
     stdin_text: String,
     cwd: &std::path::Path,
-    timeout_secs: u64,
+    timeout: Duration,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<String, String> {
     use std::io::{Read, Write};
     use std::process::Stdio;
     use std::time::{Duration, Instant};
+    if cancel
+        .as_ref()
+        .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+    {
+        return Err("cancelled".into());
+    }
     let mut command = hidden_command(program);
+    contain_cli(&mut command);
     command
         .args(plan.args)
         .envs(plan.env.iter().copied())
@@ -2282,6 +2334,14 @@ fn run_capturing(
         Err(_) if batch_program(program) => return Err("cli_missing".into()),
         Err(err) => return Err(err.to_string()),
     };
+    #[cfg(windows)]
+    let _job = match crate::geniex::own_process(&child) {
+        Ok(job) => job,
+        Err(_) => {
+            stop_cli(&mut child);
+            return Err("cli_failed".into());
+        }
+    };
     let mut stdin = child.stdin.take().expect("piped CLI stdin");
     let mut stdout = child.stdout.take().expect("piped CLI stdout");
     // Drain stdout while feeding stdin so full pipes cannot stall the child
@@ -2294,25 +2354,32 @@ fn run_capturing(
         Ok::<_, std::io::Error>(buf)
     });
     let started = Instant::now();
-    let limit = Duration::from_secs(timeout_secs);
+    let limit = timeout;
     let status = loop {
         if cancel
             .as_ref()
             .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
         {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop_cli(&mut child);
             return Err("cancelled".into());
         }
-        match child.try_wait().map_err(|err| err.to_string())? {
-            Some(status) if reader.is_finished() && writer.is_finished() => break status,
-            _ if started.elapsed() > limit => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("timeout".into());
+        // Do not reap the group leader until the pipes close. Descendants may
+        // still hold them, and its PID must remain reserved for group cleanup.
+        if reader.is_finished() && writer.is_finished() {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
+                Ok(None) => {}
+                Err(err) => {
+                    stop_cli(&mut child);
+                    return Err(err.to_string());
+                }
             }
-            _ => std::thread::sleep(Duration::from_millis(30)),
         }
+        if started.elapsed() > limit {
+            stop_cli(&mut child);
+            return Err("timeout".into());
+        }
+        std::thread::sleep(Duration::from_millis(30));
     };
     let buf = reader
         .join()
@@ -2541,47 +2608,14 @@ fn capture_stdout(
     args: &[&str],
     timeout: std::time::Duration,
 ) -> Option<String> {
-    use std::io::Read;
-    use std::process::Stdio;
-    use std::time::Instant;
-    let mut child = hidden_command(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf.truncate(1_000_000);
-        buf
-    });
-    let started = Instant::now();
-    // None means the process was killed or failed to report a status. Partial
-    // output from a killed process is not a model list.
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if started.elapsed() > timeout => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(30)),
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
+    let cwd = std::env::current_dir().ok()?;
+    let plan = CliPlan {
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
+        strip_env: &[],
+        env: &[],
+        require_success: true,
     };
-    let bytes = reader.join().ok()?;
-    if !status.is_some_and(|status| status.success()) {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    let text = run_capturing(program, plan, String::new(), &cwd, timeout, None).ok()?;
     if text.trim().is_empty() {
         None
     } else {
@@ -2592,6 +2626,171 @@ fn capture_stdout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_cli_stops_descendants_and_prevents_late_work() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let ready = dir.path().join("ready");
+        let late = dir.path().join("late");
+        let plan = CliPlan {
+            args: vec![
+                "-c".into(),
+                "(sleep 1; printf late > \"$2\") & printf ready > \"$1\"; wait".into(),
+                "sh".into(),
+                ready.to_string_lossy().into_owned(),
+                late.to_string_lossy().into_owned(),
+            ],
+            strip_env: &[],
+            env: &[],
+            require_success: true,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let worker_cancel = cancel.clone();
+            let worker = scope.spawn(|| {
+                run_capturing(
+                    Path::new("/bin/sh"),
+                    plan,
+                    String::new(),
+                    dir.path(),
+                    Duration::from_secs(5),
+                    Some(worker_cancel),
+                )
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !ready.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(ready.exists(), "test command did not start");
+            cancel.store(true, Ordering::Relaxed);
+            assert_eq!(worker.join().unwrap(), Err("cancelled".into()));
+        });
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!late.exists(), "a descendant continued after cancellation");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelled_cli_is_not_started() {
+        use std::sync::{atomic::AtomicBool, Arc};
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("started");
+        let plan = CliPlan {
+            args: vec![
+                "-c".into(),
+                "printf started > \"$1\"".into(),
+                "sh".into(),
+                marker.to_string_lossy().into_owned(),
+            ],
+            strip_env: &[],
+            env: &[],
+            require_success: true,
+        };
+        let result = run_capturing(
+            Path::new("/bin/sh"),
+            plan,
+            String::new(),
+            dir.path(),
+            Duration::from_secs(5),
+            Some(Arc::new(AtomicBool::new(true))),
+        );
+        assert_eq!(result, Err("cancelled".into()));
+        assert!(!marker.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_during_cli_capability_check_stops_it_promptly() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("fake-cli");
+        std::fs::write(&program, "#!/bin/sh\nprintf ready > ready\nsleep 5\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let signal = cancel.clone();
+        let ready = dir.path().join("ready");
+        let trigger = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            while !ready.exists() && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            signal.store(true, Ordering::Relaxed);
+        });
+        let plan = CliPlan {
+            args: Vec::new(),
+            strip_env: &[],
+            env: &[],
+            require_success: true,
+        };
+        let started = std::time::Instant::now();
+        let result = tauri::async_runtime::block_on(run_cli(
+            &program,
+            CliBackend::Claude,
+            plan,
+            "text",
+            dir.path(),
+            cancel,
+        ));
+        trigger.join().unwrap();
+        assert_eq!(result, Err("cancelled".into()));
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_probe_times_out_when_a_descendant_keeps_stdout_open() {
+        let start = std::time::Instant::now();
+        let output = capture_stdout(
+            Path::new("/bin/sh"),
+            &["-c", "(sleep 5) & printf partial"],
+            Duration::from_millis(200),
+        );
+        assert!(output.is_none());
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn model_probe_caps_stdout_without_blocking_the_child() {
+        let output = capture_stdout(
+            Path::new("/bin/sh"),
+            &["-c", "head -c 1200000 /dev/zero | tr '\\000' a"],
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(output.len(), 1_000_000);
+        assert!(output.bytes().all(|byte| byte == b'a'));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn context_probe_stops_descendants_when_the_probe_exits() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let program = dir.path().join("fake-cli");
+        let marker = dir.path().join("late");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\n(sleep 1; printf late > '{}') >/dev/null 2>&1 &\nexit 0\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(antigravity_context_size(&program, "").is_none());
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(!marker.exists());
+    }
 
     fn job<'a>(provider: &'a str, key: &'a str) -> Completion<'a> {
         Completion {

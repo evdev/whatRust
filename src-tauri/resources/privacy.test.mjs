@@ -20,7 +20,7 @@ function node(tag) {
   };
 }
 
-function harness({ stored = null, documentElement = true, invoke = null } = {}) {
+function harness({ stored = null, documentElement = true, invoke = null, setTimer = () => 0, clearTimer = () => {} } = {}) {
   const listeners = {}, docListeners = {};
   const store = new Map(stored ? [['whatrust.privacy.v2', JSON.stringify(stored)]] : []);
   const html = node('html');
@@ -35,7 +35,7 @@ function harness({ stored = null, documentElement = true, invoke = null } = {}) 
   runInNewContext(source, {
     window, document,
     localStorage: { getItem: k => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, v) },
-    setTimeout: () => 0, clearTimeout() {}, console,
+    setTimeout: setTimer, clearTimeout: clearTimer, console,
   });
   return { window, document, html, listeners, docListeners, store };
 }
@@ -78,6 +78,90 @@ test('native privacy receives saved state and later changes in order', async () 
   window.__whatrustPrivacy.toggle();
   await new Promise(resolve => setTimeout(resolve, 0));
   assert.deepEqual(calls, [['set_notification_privacy', true], ['set_notification_privacy', false]]);
+});
+
+test('failed native privacy sync retries the latest setting', async () => {
+  const calls = [], timers = new Map();
+  let next = 0, failMask = true;
+  const h = harness({
+    invoke: (_command, args) => {
+      calls.push(args.masked);
+      if (args.masked && failMask) { failMask = false; return Promise.reject(new Error('temporary')); }
+      return Promise.resolve();
+    },
+    setTimer: (fn, ms) => { const id = ++next; timers.set(id, { fn, ms }); return id; },
+    clearTimer: id => timers.delete(id),
+  });
+  h.document.body = node('body'); h.docListeners.DOMContentLoaded();
+  await new Promise(resolve => setImmediate(resolve));
+  h.window.__whatrustPrivacy.toggle();
+  await new Promise(resolve => setImmediate(resolve));
+  const retry = [...timers.values()].find(timer => timer.ms === 2000);
+  assert.ok(retry);
+  retry.fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [false, true, true]);
+});
+
+test('privacy synchronization starts when the native bridge appears late', async () => {
+  const timers = new Map(), calls = [];
+  let next = 0;
+  const h = harness({ stored: { on: true },
+    setTimer: (fn, ms) => { const id = ++next; timers.set(id, { fn, ms }); return id; },
+    clearTimer: id => timers.delete(id),
+  });
+  h.document.body = node('body'); h.docListeners.DOMContentLoaded();
+  h.window.__TAURI__ = { core: { invoke: async (_command, args) => { calls.push(args.masked); } } };
+  [...timers.values()].find(timer => timer.ms === 2000).fn();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [true]);
+});
+
+test('a later successful setting cancels a retry for the previous setting', async () => {
+  const timers = new Map(), calls = [];
+  let next = 0;
+  const h = harness({
+    invoke: (_command, args) => { calls.push(args.masked); return args.masked ? Promise.reject(new Error('temporary')) : Promise.resolve(); },
+    setTimer: (fn, ms) => { const id = ++next; timers.set(id, { fn, ms }); return id; },
+    clearTimer: id => timers.delete(id),
+  });
+  h.document.body = node('body'); h.docListeners.DOMContentLoaded();
+  await new Promise(resolve => setImmediate(resolve));
+  h.window.__whatrustPrivacy.toggle();
+  await new Promise(resolve => setImmediate(resolve));
+  h.window.__whatrustPrivacy.toggle();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, [false, true, false]);
+  assert.equal([...timers.values()].some(timer => timer.ms === 2000), false);
+});
+
+test('idle blur masks notifications until activity even with all text groups off', async () => {
+  const timers = new Map(), calls = [];
+  let next = 0;
+  const h = harness({ stored: { on: true, notif: true, idle: { on: true, secs: 5 },
+    g: { chat: { on: false }, preview: { on: false }, names: { on: false }, avatars: { on: false } } },
+    invoke: async (_command, args) => { calls.push(args.masked); },
+    setTimer: (fn, ms) => { const id = ++next; timers.set(id, { fn, ms }); return id; },
+    clearTimer: id => timers.delete(id),
+  });
+  h.document.body = node('body'); h.docListeners.DOMContentLoaded();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.window.__whatrustPrivacy.masksNotifications(), false);
+  const [id, idle] = [...timers.entries()].find(([, timer]) => timer.ms === 5000);
+  timers.delete(id); idle.fn();
+  await new Promise(resolve => setImmediate(resolve));
+  const masked = h.window.__whatrustPrivacy.mask('Alice', { body: 'private', icon: 'photo' });
+  assert.equal(masked.title, 'WhatsApp');
+  assert.equal(masked.options.body, 'New message');
+  assert.equal(masked.options.icon, undefined);
+  assert.equal(h.window.__whatrustPrivacy.masksNotifications(), true);
+  h.window.__whatrustPrivacy.onActivity();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(h.window.__whatrustPrivacy.masksNotifications(), false);
+  assert.deepEqual(calls, [false, true, false]);
+  h.document.hidden = true; h.docListeners.visibilitychange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(calls.at(-1), true, 'hiding the app also enables native redaction');
 });
 
 test('the video pop-out uses gallery blur and honors the idle blur override', () => {

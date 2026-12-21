@@ -18,6 +18,38 @@ test('rejects unsupported inputs before reading or instantiating PDF.js', async 
     async arrayBuffer() { return new Uint8Array([1, 2, 3, 4, 5]).buffer; } }), /Invalid PDF/);
 });
 
+test('a timed-out preview releases the queue even if cleanup hangs', async () => {
+  const timers = [], flush = () => new Promise(resolve => setImmediate(resolve));
+  let resolvePage, viewports = 0;
+  const window = { __wrSchedulePdfJs: () => ({
+    getDocument: () => ({
+      promise: Promise.resolve({ getPage: () => new Promise(resolve => { resolvePage = resolve; }) }),
+      destroy: () => new Promise(() => {}),
+    }),
+  }) };
+  vm.runInNewContext(source, {
+    window, Uint8Array,
+    setTimeout(fn, ms) { const timer = { fn, ms, cleared: false }; timers.push(timer); return timer; },
+    clearTimeout(timer) { if (timer) timer.cleared = true; },
+  });
+  const file = { size: 5, async arrayBuffer() { return new TextEncoder().encode('%PDF-').buffer; } };
+  const preview = window.__wrSchedulePdfPreview(file);
+  const rejected = assert.rejects(preview, /timed out/);
+  await flush();
+  assert.equal(typeof resolvePage, 'function');
+  timers.find(timer => timer.ms === 12000 && !timer.cleared).fn();
+  await flush();
+  const cleanup = timers.find(timer => timer.ms === 1000 && !timer.cleared);
+  assert.ok(cleanup);
+  cleanup.fn();
+  await rejected;
+  resolvePage({ getViewport() { viewports++; } });
+  await flush();
+  assert.equal(viewports, 0, 'late page responses cannot start rendering');
+  await assert.rejects(window.__wrSchedulePdfPreview({ size: 5,
+    async arrayBuffer() { return new Uint8Array([1, 2, 3, 4, 5]).buffer; } }), /Invalid PDF/);
+});
+
 function fixture() {
   const content = '1 0 0 rg 20 20 200 300 re f\n';
   const objects = [

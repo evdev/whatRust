@@ -15,6 +15,36 @@ mod windows;
 #[cfg(any(target_os = "macos", windows))]
 mod worker;
 
+#[cfg(any(windows, test))]
+fn media_manager_retry_due(
+    last_failure: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    last_failure.is_none_or(|failed| {
+        now.saturating_duration_since(failed) >= std::time::Duration::from_secs(15)
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn media_manager_retries_after_a_transient_failure() {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    assert!(media_manager_retry_due(None, now));
+    assert!(!media_manager_retry_due(
+        Some(now),
+        now + Duration::from_secs(14)
+    ));
+    assert!(media_manager_retry_due(
+        Some(now),
+        now + Duration::from_secs(15)
+    ));
+    assert!(!media_manager_retry_due(
+        Some(now),
+        now - Duration::from_secs(1)
+    ));
+}
+
 /// Accept only lifecycle signals from known WhatsApp and local media views.
 /// The page never supplies a player identity or a system transport command.
 #[tauri::command]
@@ -45,6 +75,8 @@ pub(crate) fn media_interruption_event(
     if id == "view" && event != "abandon" {
         return Err("invalid media event".into());
     }
+    #[cfg(any(target_os = "macos", windows))]
+    let cancel_epoch = worker::cancel_epoch();
     if !crate::settings::load(&app).pause_external_media {
         cancel_pending();
         return Ok(());
@@ -59,13 +91,12 @@ pub(crate) fn media_interruption_event(
             view: label.to_owned(),
             id,
         };
-        let signal = match event.as_str() {
-            "begin" => worker::Event::Begin(source),
-            "end" => worker::Event::End(source),
-            "pause" => worker::Event::PauseVoice(source),
-            _ => worker::Event::AbandonView(source.view),
+        match event.as_str() {
+            "begin" => worker::send_begin(source, cancel_epoch),
+            "end" => worker::send(worker::Event::End(source)),
+            "pause" => worker::send(worker::Event::PauseVoice(source)),
+            _ => worker::send(worker::Event::AbandonView(source.view)),
         };
-        worker::send(signal);
     }
     Ok(())
 }

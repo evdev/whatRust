@@ -68,6 +68,16 @@ pub fn sidecar_paths(path: &Path) -> Vec<PathBuf> {
 /// Atomically replace `path` with `contents`, keeping the previous valid
 /// contents as `<name>.bak`.
 pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    write_atomic_checked(path, contents, |json| {
+        serde_json::from_slice::<serde::de::IgnoredAny>(json).is_ok()
+    })
+}
+
+fn write_atomic_checked(
+    path: &Path,
+    contents: &[u8],
+    valid_backup: impl FnOnce(&[u8]) -> bool,
+) -> std::io::Result<()> {
     let tmp = sibling(path, ".tmp");
     let result = (|| {
         let mut f = std::fs::File::create(&tmp)?;
@@ -78,7 +88,7 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         // main file never overwrites the last good copy.
         if let Ok(old) = std::fs::read(path) {
             let json = old.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&old);
-            if serde_json::from_slice::<serde::de::IgnoredAny>(json).is_ok() {
+            if valid_backup(json) {
                 let _ = std::fs::write(backup_path(path), old);
             }
         }
@@ -90,10 +100,10 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     result
 }
 
-pub fn save<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+pub fn save<T: Serialize + DeserializeOwned>(path: &Path, value: &T) -> std::io::Result<()> {
     let json = serde_json::to_vec_pretty(value)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    write_atomic(path, &json)
+    write_atomic_checked(path, &json, |old| serde_json::from_slice::<T>(old).is_ok())
 }
 
 /// Keep a copy of an unreadable file next to it (once), so a later save of
@@ -162,6 +172,17 @@ mod tests {
         std::fs::write(&p, b"").unwrap();
         save(&p, &V { n: 3 }).unwrap();
         assert_eq!(read::<V>(&p), Loaded::Ok(V { n: 3 }));
+        assert_eq!(parse::<V>(&backup_path(&p)), Some(V { n: 1 }));
+    }
+
+    #[test]
+    fn wrong_schema_does_not_replace_a_usable_backup() {
+        let p = scratch("wrong-schema");
+        save(&p, &V { n: 1 }).unwrap();
+        save(&p, &V { n: 2 }).unwrap();
+        std::fs::write(&p, br#"{"n":"wrong type"}"#).unwrap();
+        assert_eq!(read::<V>(&p), Loaded::Recovered(V { n: 1 }));
+        save(&p, &V { n: 3 }).unwrap();
         assert_eq!(parse::<V>(&backup_path(&p)), Some(V { n: 1 }));
     }
 

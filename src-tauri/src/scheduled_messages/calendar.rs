@@ -165,6 +165,23 @@ mod tests {
     }
 
     #[test]
+    fn resolves_half_hour_and_skipped_day_transitions() {
+        let weekly = rule(Unit::Week);
+        let calendar =
+            Calendar::new("2026-09-27T02:15", "Australia/Lord_Howe", Some(&weekly)).unwrap();
+        assert_eq!(calendar.due(0), Some(utc("2026-09-26T15:45:00Z")));
+        assert_eq!(calendar.due(1), Some(utc("2026-10-03T15:45:00Z")));
+        assert_eq!(calendar.due(2), Some(utc("2026-10-10T15:15:00Z")));
+
+        let daily = rule(Unit::Day);
+        let calendar = Calendar::new("2011-12-29T10:00", "Pacific/Apia", Some(&daily)).unwrap();
+        assert_eq!(calendar.due(0), Some(utc("2011-12-29T20:00:00Z")));
+        assert_eq!(calendar.due(1), Some(utc("2011-12-30T20:00:00Z")));
+        assert_eq!(calendar.due(2), calendar.due(1));
+        assert_eq!(calendar.latest_due(0, utc("2011-12-30T20:00:00Z")), Some(2));
+    }
+
+    #[test]
     fn includes_end_date_and_finds_latest_custom_occurrence() {
         let repeat = Repeat {
             unit: Unit::Year,

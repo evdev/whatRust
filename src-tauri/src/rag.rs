@@ -13,7 +13,10 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 use tauri::AppHandle;
 
@@ -180,6 +183,7 @@ pub async fn prepare(
     settings: &Settings,
     docs: &[Doc],
     queries: &[String],
+    cancel: Arc<AtomicBool>,
 ) -> Vectors {
     let app = app.clone();
     let settings = settings.clone();
@@ -187,7 +191,7 @@ pub async fn prepare(
     let queries = queries.to_vec();
     let count = queries.len();
     match tauri::async_runtime::spawn_blocking(move || {
-        prepare_sync(&app, &settings, &docs, &queries)
+        prepare_sync(&app, &settings, &docs, &queries, &cancel)
     })
     .await
     {
@@ -196,7 +200,16 @@ pub async fn prepare(
     }
 }
 
-fn prepare_sync(app: &AppHandle, settings: &Settings, docs: &[Doc], queries: &[String]) -> Vectors {
+fn prepare_sync(
+    app: &AppHandle,
+    settings: &Settings,
+    docs: &[Doc],
+    queries: &[String],
+    cancel: &AtomicBool,
+) -> Vectors {
+    if cancel.load(Ordering::Relaxed) {
+        return Vectors::none(queries.len());
+    }
     let Some(model) = embed_model(settings) else {
         return Vectors::none(queries.len());
     };
@@ -228,9 +241,13 @@ fn prepare_sync(app: &AppHandle, settings: &Settings, docs: &[Doc], queries: &[S
             &pending,
             "RETRIEVAL_DOCUMENT",
             dim,
+            cancel,
         )
         .unwrap_or_default()
     };
+    if cancel.load(Ordering::Relaxed) {
+        return Vectors::none(queries.len());
+    }
     let (doc_vectors, query_dim) = {
         let _gate = cache_gate().lock().unwrap_or_else(|err| err.into_inner());
         let mut cache = load_cache(&path, model);
@@ -272,7 +289,10 @@ fn prepare_sync(app: &AppHandle, settings: &Settings, docs: &[Doc], queries: &[S
         };
         (doc_vectors, query_dim)
     };
-    let queries_out = embed_queries(&settings.ai_provider, &key, queries, query_dim);
+    if cancel.load(Ordering::Relaxed) {
+        return Vectors::none(queries.len());
+    }
+    let queries_out = embed_queries(&settings.ai_provider, &key, queries, query_dim, cancel);
     Vectors {
         docs: doc_vectors,
         queries: queries_out,
@@ -325,6 +345,7 @@ fn embed_queries(
     key: &str,
     queries: &[String],
     dim: usize,
+    cancel: &AtomicBool,
 ) -> Vec<Option<Vec<f32>>> {
     let wanted: Vec<String> = queries
         .iter()
@@ -334,7 +355,7 @@ fn embed_queries(
     let embedded = if wanted.is_empty() {
         Vec::new()
     } else {
-        fetch_embeddings(provider, key, &wanted, "RETRIEVAL_QUERY", dim).unwrap_or_default()
+        fetch_embeddings(provider, key, &wanted, "RETRIEVAL_QUERY", dim, cancel).unwrap_or_default()
     };
     let mut cursor = 0usize;
     queries
@@ -356,12 +377,30 @@ fn fetch_embeddings(
     texts: &[String],
     task: &str,
     dim: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<Vec<f32>>, &'static str> {
+    fetch_embedding_batches(texts, dim, cancel, |batch| {
+        let outbound = embed_request(provider, key, batch, task, dim)?;
+        let body = post_embed(outbound)?;
+        parse_embeddings(provider, &body)
+    })
+}
+
+fn fetch_embedding_batches(
+    texts: &[String],
+    dim: usize,
+    cancel: &AtomicBool,
+    mut fetch: impl FnMut(&[String]) -> Result<Vec<Vec<f32>>, &'static str>,
 ) -> Result<Vec<Vec<f32>>, &'static str> {
     let mut out = Vec::with_capacity(texts.len());
     for batch in texts.chunks(BATCH) {
-        let outbound = embed_request(provider, key, batch, task, dim)?;
-        let body = post_embed(outbound)?;
-        let parsed = parse_embeddings(provider, &body)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled");
+        }
+        let parsed = fetch(batch)?;
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled");
+        }
         if parsed.len() != batch.len() || parsed.iter().any(|vector| vector.len() != dim) {
             let got = parsed.first().map(Vec::len).unwrap_or(0);
             crate::dlog::log(&format!("stand-in: embed dim {got} expected {dim}"));
@@ -756,6 +795,27 @@ fn cosine(left: &[f32], right: &[f32]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancelling_an_embedding_batch_prevents_later_batches() {
+        let cancel = AtomicBool::new(false);
+        let texts = vec!["message".to_owned(); BATCH + 1];
+        let mut calls = 0;
+        let result = fetch_embedding_batches(&texts, MIN_DIM, &cancel, |batch| {
+            calls += 1;
+            cancel.store(true, Ordering::Relaxed);
+            Ok(vec![vec![1.0; MIN_DIM]; batch.len()])
+        });
+        assert_eq!(result.unwrap_err(), "cancelled");
+        assert_eq!(calls, 1);
+        let mut calls = 0;
+        let result = fetch_embedding_batches(&texts, MIN_DIM, &cancel, |_| {
+            calls += 1;
+            Ok(Vec::new())
+        });
+        assert_eq!(result.unwrap_err(), "cancelled");
+        assert_eq!(calls, 0);
+    }
 
     fn doc(id: &str, text: &str) -> Doc {
         Doc {

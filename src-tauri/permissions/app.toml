@@ -10,11 +10,11 @@ commands.allow = [
   "search_transcripts",
   "auto_translate_state", "auto_translate_chats", "auto_translate_cursor", "auto_translate_set", "auto_translate_message",
   "chat_summary_consent", "chat_summary_token_count", "summarize_chat", "chat_summary_save", "chat_summaries", "chat_summary_delete",
-  "todo_list", "todo_add", "todo_star_state", "todo_update", "todo_toggle_done", "todo_delete",
+  "todo_list", "todo_bind_identity", "todo_add", "todo_star_state", "todo_update", "todo_toggle_done", "todo_delete",
   "todo_snooze", "todo_dismiss_alarm", "todo_clear_done",
-  "autoreply_state", "autoreply_set_chat", "autoreply_set_access", "autoreply_set_reply_mode", "autoreply_get_chat_doc",
+  "autoreply_state", "autoreply_bind_identity", "autoreply_suspend", "autoreply_set_chat", "autoreply_set_access", "autoreply_set_reply_mode", "autoreply_get_chat_doc",
   "autoreply_save_chat_doc", "autoreply_reset_chat_doc", "autoreply_open_chat_doc",
-  "autoreply_turn", "autoreply_record_sent", "autoreply_record_outside_hours", "autoreply_pause_self"
+  "autoreply_turn", "autoreply_send_state", "autoreply_record_sent", "autoreply_record_outside_hours", "autoreply_pause_self"
 ]
 
 [[permission]]

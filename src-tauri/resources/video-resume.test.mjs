@@ -152,3 +152,46 @@ test("expired records are removed on startup and a seek to the start clears prog
   h.emit("pause");
   assert.equal(h.data()[key("111@c.us", idA)], undefined);
 });
+
+test("saved positions restore once a delayed duration becomes available", () => {
+  const stored = { [key("111@c.us", idA)]: { time: 42, updated: 100 * day } };
+  const h = setup({ stored });
+  h.video.duration = NaN;
+  h.open(idA, "blob:late");
+  assert.equal(h.video.currentTime, 0);
+  h.video.duration = 120;
+  h.emit("durationchange");
+  assert.equal(h.video.currentTime, 42);
+  assert.equal(h.video.paused, true);
+  h.play();
+  h.position(60);
+  h.emit("canplay");
+  assert.equal(h.video.currentTime, 60, "later metadata does not seek a second time");
+});
+
+test("manual playback before duration is known is not interrupted by a late restore", () => {
+  const stored = { [key("111@c.us", idA)]: { time: 42, updated: 100 * day } };
+  const h = setup({ stored });
+  h.video.duration = NaN;
+  h.open(idA, "blob:late");
+  h.play();
+  h.position(4);
+  h.video.duration = 120;
+  h.emit("durationchange");
+  assert.equal(h.video.currentTime, 4);
+  assert.equal(h.video.paused, false);
+});
+
+test("a reused player switches messages on loaded data even without emptied", () => {
+  const stored = { [key("111@c.us", idB)]: { time: 23, updated: 100 * day } };
+  const h = setup({ stored });
+  h.open(idA, "blob:a");
+  h.play();
+  h.position(40);
+  h.video.__reactFiber$test.memoizedProps.msg.id._serialized = idB;
+  h.video.currentSrc = "blob:b";
+  h.video.currentTime = 0;
+  h.emit("loadeddata");
+  assert.equal(h.video.currentTime, 23);
+  assert.equal(h.data()[key("111@c.us", idA)].time, 40);
+});

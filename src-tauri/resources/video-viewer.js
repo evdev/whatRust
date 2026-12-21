@@ -19,12 +19,16 @@
   function fitVideo() {
     if (!active) return;
     const { player, box, fit } = active;
+    if (active.waitingForMetadata) {
+      clearSize(fit);
+      return;
+    }
     const video = player.querySelector("video");
     let width = video?.videoWidth;
     let height = video?.videoHeight;
     // WhatsApp writes a pixel-sized box with the ratio before metadata arrives.
     // After a source swap, wait for its new metadata so we don't reuse that ratio.
-    if (!(width && height) && !active.waitingForMetadata) {
+    if (!(width && height)) {
       width = box.style.width.endsWith("px") ? parseFloat(box.style.width) : 0;
       height = box.style.height.endsWith("px") ? parseFloat(box.style.height) : 0;
     }

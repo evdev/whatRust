@@ -131,11 +131,12 @@ fn path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join(FILE))
 }
 
-fn read(path: &std::path::Path) -> Rules {
+fn read(path: &std::path::Path) -> Result<Rules, String> {
     match jsonfile::read(path) {
-        jsonfile::Loaded::Ok(rules) => rules,
+        jsonfile::Loaded::Ok(rules) => Ok(rules),
+        jsonfile::Loaded::Missing => Ok(Rules::new()),
         // A previous backup might contain an enabled rule the user since disabled.
-        _ => Rules::new(),
+        _ => Err("Could not read media cleanup schedules; the saved files were preserved.".into()),
     }
 }
 
@@ -144,7 +145,7 @@ fn check_settings(window: &Webview, app: &AppHandle, id: &str) -> Result<(), Str
         return Err("forbidden".into());
     }
     lock::require_unlocked(app)?;
-    if !accounts::load(app)
+    if !accounts::load_checked(app)?
         .accounts
         .iter()
         .any(|account| account.id == id)
@@ -198,9 +199,10 @@ pub(crate) async fn get_media_cleanup(
     id: String,
 ) -> Result<ScheduleStatus, String> {
     check_settings(&window, &app, &id)?;
+    let generation = lock::unlocked_generation(&app)?;
     let rule = {
         let _guard = RULES.lock().unwrap_or_else(|e| e.into_inner());
-        read(&path(&app)?).remove(&id)
+        read(&path(&app)?)?.remove(&id)
     };
     let mut account_available = false;
     let mut needs_rebind = false;
@@ -212,7 +214,7 @@ pub(crate) async fn get_media_cleanup(
                     needs_rebind = rule.identity != Some(fingerprint(&identity));
                 }
             }
-            lock::require_unlocked(&app)?;
+            lock::require_generation(&app, generation)?;
         }
         rule.schedule
     } else {
@@ -233,6 +235,7 @@ pub(crate) async fn set_media_cleanup(
     options: Options,
 ) -> Result<Schedule, String> {
     check_settings(&window, &app, &id)?;
+    let generation = lock::unlocked_generation(&app)?;
     let options = options.validated()?;
     let view = account_view(&app, &id);
     let identity = if options.enabled {
@@ -245,10 +248,14 @@ pub(crate) async fn set_media_cleanup(
     } else {
         None
     };
+    // Account removal and the final save must be serialized: a rule may not
+    // be recreated for a profile that disappeared while identity was read.
+    let _profile_guard = accounts::lock_mutations();
     check_settings(&window, &app, &id)?;
+    lock::require_generation(&app, generation)?;
     let _guard = RULES.lock().unwrap_or_else(|e| e.into_inner());
     let path = path(&app)?;
-    let mut rules = read(&path);
+    let mut rules = read(&path)?;
     let old = rules.get(&id);
     let identity = identity.or_else(|| old.and_then(|rule| rule.identity));
     let rule = Rule::replace(old, options, identity, now());
@@ -259,6 +266,22 @@ pub(crate) async fn set_media_cleanup(
         let _ = view.eval("window.__wrCancelMediaCleanup?.()");
     }
     Ok(schedule)
+}
+
+fn remove_rule(path: &std::path::Path, id: &str) -> Result<(), String> {
+    let mut rules = read(path)?;
+    if rules.remove(id).is_some() {
+        jsonfile::save(path, &rules).map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+pub(crate) fn remove_account(app: &AppHandle, id: &str) -> Result<(), String> {
+    let _guard = RULES.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(view) = account_view(app, id) {
+        let _ = view.eval("window.__wrCancelMediaCleanup?.()");
+    }
+    path(app).and_then(|path| remove_rule(&path, id))
 }
 
 fn now() -> i64 {
@@ -273,6 +296,35 @@ enum Progress {
     Paused,
 }
 
+fn dispatch_allowed(
+    accounts: &accounts::AccountsFile,
+    id: &str,
+    latest: &Rule,
+    expected: &Rule,
+    now: i64,
+) -> bool {
+    accounts.accounts.iter().any(|account| account.id == id)
+        && latest.revision == expected.revision
+        && latest.identity == expected.identity
+        && latest.schedule.options == expected.schedule.options
+        && latest.due(now)
+}
+
+fn checked_dispatch_allowed(
+    accounts: Result<accounts::AccountsFile, String>,
+    rules: Result<Rules, String>,
+    id: &str,
+    expected: &Rule,
+    now: i64,
+) -> bool {
+    match (accounts, rules) {
+        (Ok(accounts), Ok(rules)) => rules
+            .get(id)
+            .is_some_and(|latest| dispatch_allowed(&accounts, id, latest, expected, now)),
+        _ => false,
+    }
+}
+
 // Queue authorization and cancellation in the same order as changes to the rule.
 fn dispatch_if_due(
     path: &std::path::Path,
@@ -282,12 +334,13 @@ fn dispatch_if_due(
     script: String,
 ) -> Option<EvalResult> {
     let _guard = RULES.lock().unwrap_or_else(|e| e.into_inner());
-    let due = read(path).get(id).is_some_and(|latest| {
-        latest.revision == rule.revision
-            && latest.identity == rule.identity
-            && latest.schedule.options == rule.schedule.options
-            && latest.due(now())
-    });
+    let due = checked_dispatch_allowed(
+        accounts::load_checked(view.app_handle()),
+        read(path),
+        id,
+        rule,
+        now(),
+    );
     if due {
         dispatch(view, script)
     } else {
@@ -296,13 +349,18 @@ fn dispatch_if_due(
 }
 
 async fn run(app: &AppHandle, path: &std::path::Path, id: &str, rule: &Rule) {
+    let Ok(generation) = lock::unlocked_generation(app) else {
+        return;
+    };
     let Some(view) = account_view(app, id) else {
         return;
     };
     let Some(identity) = account_identity(&view).await else {
         return;
     };
-    if rule.identity != Some(fingerprint(&identity)) || !lock::is_unlocked(app) {
+    if rule.identity != Some(fingerprint(&identity))
+        || lock::require_generation(app, generation).is_err()
+    {
         return;
     }
     let token = format!("{id}-{}-{}", rule.revision, now());
@@ -325,7 +383,8 @@ async fn run(app: &AppHandle, path: &std::path::Path, id: &str, rule: &Rule) {
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(600);
     while tokio::time::Instant::now() < deadline {
-        if integration::remote(&view).is_err() || !lock::is_unlocked(app) {
+        if integration::remote(&view).is_err() || lock::require_generation(app, generation).is_err()
+        {
             break;
         }
         let status = dispatch_if_due(
@@ -338,8 +397,11 @@ async fn run(app: &AppHandle, path: &std::path::Path, id: &str, rule: &Rule) {
         match reply(status).await {
             Some(Progress::Running) => tokio::time::sleep(Duration::from_secs(2)).await,
             Some(Progress::Done { removed, failed }) => {
+                if lock::require_generation(app, generation).is_err() {
+                    break;
+                }
                 let _guard = RULES.lock().unwrap_or_else(|e| e.into_inner());
-                let mut rules = read(path);
+                let Ok(mut rules) = read(path) else { return };
                 if let Some(latest) = rules
                     .get_mut(id)
                     .filter(|latest| latest.revision == rule.revision)
@@ -371,7 +433,10 @@ pub(crate) fn start(app: AppHandle) {
                 let _guard = RULES.lock().unwrap_or_else(|e| e.into_inner());
                 read(&path)
             };
-            let accounts = accounts::load(&app);
+            let Ok(rules) = rules else { continue };
+            let Ok(accounts) = accounts::load_checked(&app) else {
+                continue;
+            };
             for (id, rule) in rules {
                 if rule.due(now()) && accounts.accounts.iter().any(|account| account.id == id) {
                     run(&app, &path, &id, &rule).await;
@@ -418,5 +483,101 @@ mod tests {
         rule.record(WEEK_MS + 10, 2, 1);
         assert_eq!(rule.schedule.next_run_ms, Some(WEEK_MS + 10 + RETRY_MS));
         assert_eq!(rule.schedule.last_run.unwrap().removed, 2);
+    }
+
+    #[test]
+    fn removing_a_profile_forgets_only_its_cleanup_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media-cleanup.json");
+        let mut rules = Rules::new();
+        rules.insert(
+            "acct-1".into(),
+            Rule::replace(None, enabled(), Some(fingerprint("first")), 1),
+        );
+        rules.insert(
+            "acct-2".into(),
+            Rule::replace(None, enabled(), Some(fingerprint("second")), 1),
+        );
+        jsonfile::save(&path, &rules).unwrap();
+        remove_rule(&path, "acct-1").unwrap();
+        let remaining = read(&path).unwrap();
+        assert!(!remaining.contains_key("acct-1"));
+        assert_eq!(remaining["acct-2"].identity, Some(fingerprint("second")));
+        remove_rule(&path, "acct-1").unwrap();
+        assert_eq!(read(&path).unwrap().len(), 1);
+
+        // The old backup may contain the removed rule; a damaged main file
+        // must never silently restore that enabled cleanup schedule.
+        std::fs::write(&path, "broken").unwrap();
+        assert!(read(&path).is_err());
+    }
+
+    #[test]
+    fn removed_profile_cannot_dispatch_even_if_rule_removal_failed() {
+        let mut accounts = accounts::AccountsFile::default();
+        let account = accounts::add(&mut accounts, "Second");
+        let rule = Rule::replace(None, enabled(), Some(fingerprint("first")), 1);
+        assert!(dispatch_allowed(
+            &accounts,
+            &account.id,
+            &rule,
+            &rule,
+            WEEK_MS + 1
+        ));
+        accounts::remove(&mut accounts, &account.id).unwrap();
+        assert!(!dispatch_allowed(
+            &accounts,
+            &account.id,
+            &rule,
+            &rule,
+            WEEK_MS + 1
+        ));
+    }
+
+    #[test]
+    fn unreadable_accounts_or_rules_cannot_authorize_cleanup() {
+        let accounts = accounts::AccountsFile::default();
+        let rule = Rule::replace(None, enabled(), Some(fingerprint("first")), 1);
+        let mut rules = Rules::new();
+        rules.insert("default".into(), rule.clone());
+        assert!(checked_dispatch_allowed(
+            Ok(accounts.clone()),
+            Ok(rules.clone()),
+            "default",
+            &rule,
+            WEEK_MS + 1
+        ));
+        assert!(!checked_dispatch_allowed(
+            Err("corrupt".into()),
+            Ok(rules),
+            "default",
+            &rule,
+            WEEK_MS + 1
+        ));
+        assert!(!checked_dispatch_allowed(
+            Ok(accounts),
+            Err("corrupt".into()),
+            "default",
+            &rule,
+            WEEK_MS + 1
+        ));
+    }
+
+    #[test]
+    fn corrupt_rules_are_not_replaced_during_account_removal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media-cleanup.json");
+        let mut rules = Rules::new();
+        rules.insert(
+            "default".into(),
+            Rule::replace(None, enabled(), Some(fingerprint("first")), 1),
+        );
+        jsonfile::save(&path, &rules).unwrap();
+        jsonfile::save(&path, &rules).unwrap();
+        let backup = std::fs::read(jsonfile::backup_path(&path)).unwrap();
+        std::fs::write(&path, b"corrupt").unwrap();
+        assert!(remove_rule(&path, "default").is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
+        assert_eq!(std::fs::read(jsonfile::backup_path(&path)).unwrap(), backup);
     }
 }

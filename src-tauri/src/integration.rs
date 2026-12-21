@@ -237,7 +237,7 @@ pub async fn open_media_storage(window: Webview, app: AppHandle, id: String) -> 
     local(&window, &app)?;
     let (label, name) = {
         let _guard = accounts::lock_mutations();
-        let account = accounts::load(&app)
+        let account = accounts::load_checked(&app)?
             .accounts
             .into_iter()
             .find(|account| account.id == id)
@@ -316,7 +316,7 @@ pub async fn attach_account(window: Webview, app: AppHandle, id: String) -> Resu
 pub fn reorder_accounts(window: Webview, app: AppHandle, ids: Vec<String>) -> Result<(), String> {
     local(&window, &app)?;
     let _g = accounts::lock_mutations();
-    let mut f = accounts::load(&app);
+    let mut f = accounts::load_checked(&app)?;
     accounts::reorder(&mut f, &ids)?;
     accounts::save(&app, &f).map_err(|e| e.to_string())?;
     broadcast(&app);

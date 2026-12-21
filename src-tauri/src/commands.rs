@@ -242,7 +242,7 @@ pub fn get_settings(window: tauri::Webview, app: tauri::AppHandle) -> Result<Set
         } else {
             Default::default()
         },
-        settings: crate::settings::load(&app),
+        settings: crate::settings::load_checked(&app)?,
         platform: std::env::consts::OS,
         geniex_transcription: cfg!(all(windows, target_arch = "aarch64")),
         #[cfg(windows)]
@@ -280,7 +280,7 @@ pub fn set_settings(
     lock::require_unlocked(&app)?;
     let requested_hermes = settings.standin_hermes_url.clone();
     let mut settings = settings.sanitized();
-    let stored = crate::settings::load(&app);
+    let stored = crate::settings::load_checked(&app)?;
     if settings.mention_accounts.is_none() {
         settings.mention_accounts = stored.mention_accounts.clone();
     }
@@ -305,7 +305,7 @@ pub fn set_settings(
     // Recorded from the chat after the notice, cleared by clear_chat_summary_consent.
     crate::settings::preserve_chat_summary_consent(&mut settings, &stored);
     crate::proxy::validate(&mut settings)?;
-    crate::settings::save(&app, &settings).map_err(|e| e.to_string())?;
+    crate::settings::save_form(&app, &mut settings).map_err(|e| e.to_string())?;
     let mut warning = crate::settings::apply(&app, &settings);
     if !requested_hermes.trim().is_empty() && settings.standin_hermes_url.is_empty() {
         let msg = tr("That address is not on this network.").into_owned();
@@ -337,10 +337,53 @@ struct BackupAccount {
     id: String,
     name: String,
     order: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    notifications: Option<bool>,
+}
+impl From<&accounts::Account> for BackupAccount {
+    fn from(account: &accounts::Account) -> Self {
+        Self {
+            id: account.id.clone(),
+            name: account.name.clone(),
+            order: account.order,
+            notifications: Some(account.notifications),
+        }
+    }
 }
 const BACKUP_APP: &str = "whatRust";
 const BACKUP_MAX_BYTES: u64 = 1 << 20;
 const ACCOUNT_NAME_MAX: usize = 64;
+
+fn restore_account_choice(
+    result: tauri_plugin_dialog::MessageDialogResult,
+    create_label: &str,
+    merge_label: &str,
+) -> Option<bool> {
+    use tauri_plugin_dialog::MessageDialogResult;
+    match result {
+        MessageDialogResult::Custom(value) if value == create_label => Some(false),
+        MessageDialogResult::Custom(value) if value == merge_label => Some(true),
+        // The first action creates accounts; the second updates matching IDs.
+        MessageDialogResult::Yes => Some(false),
+        MessageDialogResult::No => Some(true),
+        _ => None,
+    }
+}
+
+fn read_backup_bytes(reader: impl std::io::Read) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(BACKUP_MAX_BYTES + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= BACKUP_MAX_BYTES).then_some(bytes))
+}
+
+fn backup_settings(settings: &Settings) -> Result<serde_json::Value, String> {
+    let mut value = serde_json::to_value(settings).map_err(|error| error.to_string())?;
+    if let Some(object) = value.as_object_mut() {
+        object.remove("chat_summary_consent");
+    }
+    Ok(value)
+}
 
 /// Save settings + account list to a JSON file the user picks. `false` = cancelled.
 #[tauri::command]
@@ -349,22 +392,7 @@ pub async fn export_backup(window: tauri::Webview, app: tauri::AppHandle) -> Res
         return Err("forbidden".into());
     }
     lock::require_unlocked(&app)?;
-    let f = accounts::load(&app);
-    let backup = Backup {
-        app: BACKUP_APP.into(),
-        format: 1,
-        settings: serde_json::to_value(crate::settings::load(&app)).map_err(|e| e.to_string())?,
-        accounts: f
-            .accounts
-            .iter()
-            .map(|a| BackupAccount {
-                id: a.id.clone(),
-                name: a.name.clone(),
-                order: a.order,
-            })
-            .collect(),
-        startup_account: f.startup_account.clone(),
-    };
+    let generation = lock::unlocked_generation(&app)?;
     use tauri_plugin_dialog::DialogExt;
     let Some(path) = app
         .dialog()
@@ -377,20 +405,36 @@ pub async fn export_backup(window: tauri::Webview, app: tauri::AppHandle) -> Res
     else {
         return Ok(false);
     };
-    lock::require_unlocked(&app)?;
+    lock::require_generation(&app, generation)?;
+    // Take the account list and per-account settings together after the picker
+    // closes, so account changes made while it was open are reflected.
+    let backup = {
+        let _guard = accounts::lock_mutations();
+        lock::require_generation(&app, generation)?;
+        let accounts = accounts::load_checked(&app)?;
+        Backup {
+            app: BACKUP_APP.into(),
+            format: 1,
+            settings: backup_settings(&crate::settings::load_checked(&app)?)?,
+            accounts: accounts.accounts.iter().map(BackupAccount::from).collect(),
+            startup_account: accounts.startup_account.clone(),
+        }
+    };
     let path = path.into_path().map_err(|e| e.to_string())?;
     let json = serde_json::to_vec_pretty(&backup).map_err(|e| e.to_string())?;
+    lock::require_generation(&app, generation)?;
     std::fs::write(path, json).map_err(|e| e.to_string())?;
     Ok(true)
 }
 
 /// Apply a backup to `stored` settings and `f`: returns the settings to save and
-/// how many accounts were added. Existing accounts (same id) are renamed and
-/// reordered; others are added with a fresh profile (they need a QR login).
+/// how many accounts were added. Matching IDs are merged only when the user
+/// chose that explicitly; newly added profiles need a QR login.
 fn merge_backup(
     backup: Backup,
     stored: &Settings,
     f: &mut accounts::AccountsFile,
+    merge_matching_ids: bool,
 ) -> Result<(Settings, usize), String> {
     if backup.app != BACKUP_APP || backup.format != 1 {
         return Err(tr("Este arquivo não é um backup do whatRust.").into());
@@ -403,6 +447,7 @@ fn merge_backup(
     let local = serde_json::to_value(stored).map_err(|e| e.to_string())?;
     // Old and upstream backups have no fork-specific fields: retain local values.
     const FORK_FIELDS: &[&str] = &[
+        "pause_external_media",
         "mention_alert",
         "mention_alert_sound",
         "mention_alert_popup",
@@ -463,6 +508,9 @@ fn merge_backup(
     let mut settings: Settings = serde_json::from_value(raw)
         .map_err(|_| tr("Este arquivo não é um backup do whatRust.").into_owned())?;
     settings = settings.sanitized();
+    // Approval to send chat contents is granted and revoked locally, never by
+    // restoring a file from this or another installation.
+    crate::settings::preserve_chat_summary_consent(&mut settings, stored);
     // Sound files are local assets; never use a filename from another machine.
     settings.mention_alert_sound_file = stored.mention_alert_sound_file.clone();
     // Machine-specific: keep this computer's icon and download folder.
@@ -485,13 +533,16 @@ fn merge_backup(
         if id_map.contains_key(&source_id) {
             continue;
         }
-        let id = if existing_ids.contains(&a.id) {
+        let id = if merge_matching_ids && existing_ids.contains(&a.id) {
             accounts::rename(f, &a.id, &name)?;
             a.id
         } else {
             added += 1;
             accounts::add(f, &name).id
         };
+        if let Some(notifications) = a.notifications {
+            accounts::set_notifications(f, &id, notifications)?;
+        }
         id_map.insert(source_id, id.clone());
         if !order.contains(&id) {
             order.push(id);
@@ -536,12 +587,36 @@ fn merge_backup(
     accounts::reorder(f, &order)?;
     if let Some(id) = backup
         .startup_account
-        .and_then(|id| id_map.get(&id).cloned().or(Some(id)))
+        .and_then(|id| id_map.get(&id).cloned())
         .filter(|id| f.accounts.iter().any(|a| &a.id == id))
     {
         accounts::set_startup_account(f, &id)?;
     }
     Ok((settings, added))
+}
+
+// Roll back the account list if the subsequent settings save fails. Preserve the
+// consumed sequence numbers so a future account cannot reuse a restored ID.
+fn save_restored_state(
+    previous: &accounts::AccountsFile,
+    restored: &accounts::AccountsFile,
+    mut save_accounts: impl FnMut(&accounts::AccountsFile) -> Result<(), String>,
+    save_settings: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    save_accounts(restored)?;
+    if let Err(error) = save_settings() {
+        let mut rollback = previous.clone();
+        rollback.next_seq = rollback.next_seq.max(restored.next_seq);
+        // The first rollback leaves the failed restore in accounts.json.bak.
+        // Save the rolled-back state again so recovery cannot resurrect it.
+        return match save_accounts(&rollback).and_then(|()| save_accounts(&rollback)) {
+            Ok(()) => Err(error),
+            Err(rollback_error) => Err(format!(
+                "{error}; account rollback failed: {rollback_error}"
+            )),
+        };
+    }
+    Ok(())
 }
 
 /// Restore a backup file the user picks. Returns `None` if cancelled, else the
@@ -555,6 +630,7 @@ pub async fn import_backup(
         return Err("forbidden".into());
     }
     lock::require_unlocked(&app)?;
+    let generation = lock::unlocked_generation(&app)?;
     use tauri_plugin_dialog::DialogExt;
     let Some(path) = app
         .dialog()
@@ -566,33 +642,130 @@ pub async fn import_backup(
     else {
         return Ok(None);
     };
-    lock::require_unlocked(&app)?;
+    lock::require_generation(&app, generation)?;
     let path = path.into_path().map_err(|e| e.to_string())?;
     let not_backup = || tr("Este arquivo não é um backup do whatRust.").into_owned();
-    if std::fs::metadata(&path).map_err(|e| e.to_string())?.len() > BACKUP_MAX_BYTES {
+    let file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let bytes = read_backup_bytes(file)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(not_backup)?;
+    let backup: Backup = serde_json::from_slice(&bytes).map_err(|_| not_backup())?;
+    if backup.app != BACKUP_APP || backup.format != 1 || !backup.settings.is_object() {
         return Err(not_backup());
     }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-    let backup: Backup = serde_json::from_slice(&bytes).map_err(|_| not_backup())?;
+    let local = accounts::load_checked(&app)?;
+    let collisions: Vec<_> = backup
+        .accounts
+        .iter()
+        .filter_map(|source| {
+            if source.name.trim().is_empty() {
+                return None;
+            }
+            local
+                .accounts
+                .iter()
+                .find(|account| account.id == source.id)
+                .map(|account| (source, account))
+        })
+        .collect();
+    let merge_matching_ids = if !collisions.is_empty() {
+        use tauri_plugin_dialog::MessageDialogButtons;
+        let display_name = |name: &str| {
+            name.trim()
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(ACCOUNT_NAME_MAX)
+                .collect::<String>()
+        };
+        let pairs = collisions
+            .iter()
+            .take(10)
+            .map(|(source, local)| {
+                format!(
+                    "{} → {}",
+                    display_name(&source.name),
+                    display_name(&local.name)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let omitted = collisions.len().saturating_sub(10);
+        let suffix = if omitted > 0 {
+            format!("\n… (+{omitted})")
+        } else {
+            String::new()
+        };
+        let message = format!("{}\n\n{}\n{pairs}{suffix}",
+            tr("Os identificadores de algumas contas do backup já existem neste computador, mas podem pertencer a contas diferentes. Crie contas separadas para entrar novamente ou atualize as contas com identificadores iguais."),
+            tr("Backup → este computador:"));
+        let create = tr("Criar contas separadas").into_owned();
+        let merge = tr("Atualizar contas iguais").into_owned();
+        let cancel = tr("Cancelar restauração").into_owned();
+        let choice = app
+            .dialog()
+            .message(message)
+            .title(tr("Restaurar backup do whatRust"))
+            .parent(&window.window())
+            .buttons(MessageDialogButtons::YesNoCancelCustom(
+                create.clone(),
+                merge.clone(),
+                cancel,
+            ))
+            .blocking_show_with_result();
+        lock::require_generation(&app, generation)?;
+        let Some(merge) = restore_account_choice(choice, &create, &merge) else {
+            return Ok(None);
+        };
+        merge
+    } else {
+        false
+    };
     let _guard = accounts::lock_mutations();
-    let mut f = accounts::load(&app);
-    let stored = crate::settings::load(&app);
-    let (mut settings, added) = merge_backup(backup, &stored, &mut f)?;
-    crate::settings::reconcile_mention_files(&app, &mut settings, &stored);
-    if added > 0 {
-        crate::window::ensure_isolation_supported()?;
+    lock::require_generation(&app, generation)?;
+    let mut f = accounts::load_checked(&app)?;
+    if !collisions.is_empty() && f != local {
+        return Err(
+            tr("As contas mudaram durante a restauração. Escolha o backup novamente.").into(),
+        );
     }
-    crate::proxy::validate(&mut settings)?;
-    accounts::save(&app, &f).map_err(|e| e.to_string())?;
-    crate::settings::save(&app, &settings).map_err(|e| e.to_string())?;
+    let previous = f.clone();
+    // Complete legacy migration before taking the settings write lock.
+    let _ = crate::settings::load(&app);
+    let added = crate::settings::restore_transaction(&app, |stored, save_settings| {
+        let (mut settings, added) = merge_backup(backup, stored, &mut f, merge_matching_ids)?;
+        crate::settings::reconcile_mention_files(&app, &mut settings, stored);
+        if added > 0 {
+            crate::window::ensure_isolation_supported()?;
+        }
+        crate::proxy::validate(&mut settings)?;
+        lock::require_generation(&app, generation)?;
+        save_restored_state(
+            &previous,
+            &f,
+            |accounts| accounts::save(&app, accounts).map_err(|error| error.to_string()),
+            || save_settings(&settings),
+        )?;
+        Ok(added)
+    })?;
     // Window, menu and shortcut changes belong on the UI thread (set_settings
     // runs there as a sync command); this command is async for the dialog.
     let ui = app.clone();
     app.run_on_main_thread(move || {
+        // Another settings or account change can land before this callback runs.
+        let settings = crate::settings::load(&ui);
+        let muted_accounts: Vec<_> = accounts::load(&ui)
+            .accounts
+            .into_iter()
+            .filter(|account| !account.notifications)
+            .map(|account| accounts::window_label(&account.id))
+            .collect();
         crate::settings::apply(&ui, &settings);
         crate::voice::push_prefs(&ui, &settings);
         crate::autoreply::push_prefs(&ui, &settings);
         crate::mention::push_prefs(&ui, &settings);
+        for label in &muted_accounts {
+            crate::mention::drop_account(&ui, label);
+        }
         crate::window::push_device_icons(&ui, settings.show_message_device);
         crate::window::push_message_actions(&ui, settings.message_actions);
         crate::integration::broadcast(&ui);
@@ -721,6 +894,7 @@ pub async fn pick_notification_sound(
         return Err("forbidden".into());
     }
     lock::require_unlocked(&app)?;
+    let generation = lock::unlocked_generation(&app)?;
     use tauri_plugin_dialog::DialogExt;
     let mut dialog = app
         .dialog()
@@ -738,6 +912,7 @@ pub async fn pick_notification_sound(
     let Some(picked) = dialog.set_parent(&window.window()).blocking_pick_file() else {
         return Ok(None);
     };
+    lock::require_generation(&app, generation)?;
     let path = picked.into_path().map_err(|e| e.to_string())?;
     if !crate::sound::usable(&path) {
         return Err(tr("Esse arquivo de som não pode ser usado.").into());
@@ -745,6 +920,16 @@ pub async fn pick_notification_sound(
     let path = path.to_string_lossy().into_owned();
     crate::sound::play(&path);
     Ok(Some(path))
+}
+
+static APP_ICON_CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn apply_current_app_icon(app: &tauri::AppHandle) {
+    let ui = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let custom = crate::settings::load(&ui).custom_icon;
+        crate::appicon::apply(&ui, custom, true);
+    });
 }
 
 /// Pick a PNG, validate it, keep a copy and use it as the app icon.
@@ -758,6 +943,7 @@ pub async fn choose_app_icon(
         return Err("forbidden".into());
     }
     lock::require_unlocked(&app)?;
+    let generation = lock::unlocked_generation(&app)?;
     use tauri_plugin_dialog::DialogExt;
     let Some(picked) = app
         .dialog()
@@ -770,17 +956,14 @@ pub async fn choose_app_icon(
         return Ok(false);
     };
     let path = picked.into_path().map_err(|e| e.to_string())?;
-    // Refuse before reading a huge file into memory.
-    let len = std::fs::metadata(&path).map_err(|e| e.to_string())?.len();
-    if len > crate::appicon::MAX_BYTES as u64 {
-        return Err(tr("A imagem tem mais de 5 MB.").into_owned());
-    }
-    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let bytes = crate::appicon::read_icon_file(&path)?;
+    let guard = lock::guard(&APP_ICON_CHANGE);
+    lock::require_generation(&app, generation)?;
+    crate::settings::load_checked(&app)?;
     crate::appicon::set_custom(&app, &bytes)?;
-    let mut s = crate::settings::load(&app);
-    s.custom_icon = true;
-    crate::settings::save(&app, &s).map_err(|e| e.to_string())?;
-    crate::appicon::apply(&app, true, true);
+    crate::settings::set_custom_icon(&app, true).map_err(|e| e.to_string())?;
+    drop(guard);
+    apply_current_app_icon(&app);
     Ok(true)
 }
 
@@ -798,7 +981,11 @@ pub fn set_account_photo(
     }
     lock::require_unlocked(&app)?;
     let _guard = accounts::lock_mutations();
-    if !accounts::load(&app).accounts.iter().any(|a| a.id == id) {
+    if !accounts::load_checked(&app)?
+        .accounts
+        .iter()
+        .any(|a| a.id == id)
+    {
         return Err("unknown account".into());
     }
     crate::accountphoto::set(&app, &id, &png)?;
@@ -816,6 +1003,14 @@ pub fn remove_account_photo(
         return Err("forbidden".into());
     }
     lock::require_unlocked(&app)?;
+    let _guard = accounts::lock_mutations();
+    if !accounts::load_checked(&app)?
+        .accounts
+        .iter()
+        .any(|a| a.id == id)
+    {
+        return Err("unknown account".into());
+    }
     crate::accountphoto::clear(&app, &id);
     crate::appicon::apply_account(&app, &id);
     Ok(())
@@ -852,11 +1047,12 @@ pub fn reset_app_icon(window: tauri::Webview, app: tauri::AppHandle) -> Result<(
         return Err("forbidden".into());
     }
     lock::require_unlocked(&app)?;
-    let mut s = crate::settings::load(&app);
-    s.custom_icon = false;
-    crate::settings::save(&app, &s).map_err(|e| e.to_string())?;
-    crate::appicon::apply(&app, false, true);
+    let guard = lock::guard(&APP_ICON_CHANGE);
+    lock::require_unlocked(&app)?;
+    crate::settings::set_custom_icon(&app, false).map_err(|e| e.to_string())?;
     crate::appicon::clear_custom(&app);
+    drop(guard);
+    apply_current_app_icon(&app);
     Ok(())
 }
 
@@ -872,6 +1068,7 @@ pub async fn choose_mention_sound(
         return Err("forbidden".into());
     }
     lock::require_unlocked(&app)?;
+    let generation = lock::unlocked_generation(&app)?;
     if !crate::mention_sound::is_account_id(&account_id) {
         return Err(trf("Conta não encontrada: {0}", &[&account_id]));
     }
@@ -888,16 +1085,29 @@ pub async fn choose_mention_sound(
     };
     let path = picked.into_path().map_err(|err| err.to_string())?;
     let (ext, bytes) = crate::mention_sound::validate_picked(&path)?;
-    let name = crate::mention_sound::stored_name(&account_id, &ext)
-        .ok_or_else(|| tr("O arquivo não é um áudio aceito.").to_string())?;
-    crate::mention_sound::install(&app, &account_id, &name, &bytes)?;
-    let mut settings = crate::settings::load(&app);
-    let map = settings
-        .mention_accounts
-        .get_or_insert_with(Default::default);
-    let prefs = map.entry(account_id).or_default();
-    prefs.sound_file = Some(name.clone());
-    crate::settings::save(&app, &settings).map_err(|err| err.to_string())?;
+    // The picker can stay open while the account is removed or the app locks.
+    let _account_guard = accounts::lock_mutations();
+    lock::require_generation(&app, generation)?;
+    if !accounts::load_checked(&app)?
+        .accounts
+        .iter()
+        .any(|account| account.id == account_id)
+    {
+        return Err(trf("Conta não encontrada: {0}", &[&account_id]));
+    }
+    // Migrate the shared legacy sound before installing the chosen file, so
+    // migration cannot overwrite the user's new selection.
+    let settings = crate::settings::load_checked(&app)?;
+    if crate::settings::mention_migration_pending(&app, &settings) {
+        return Err(
+            tr("Não foi possível atualizar as preferências de alerta. Tente novamente.")
+                .into_owned(),
+        );
+    }
+    let name = crate::mention_sound::install_chosen(&app, &account_id, &ext, &bytes, |name| {
+        crate::settings::set_mention_sound(&app, &account_id, Some(name))
+            .map_err(|err| err.to_string())
+    })?;
     Ok(Some(name))
 }
 
@@ -914,16 +1124,26 @@ pub fn reset_mention_sound(
     if !crate::mention_sound::is_account_id(&account_id) {
         return Err(trf("Conta não encontrada: {0}", &[&account_id]));
     }
-    crate::mention_sound::clear_account(&app, &account_id);
-    let mut settings = crate::settings::load(&app);
-    if let Some(prefs) = settings
-        .mention_accounts
-        .as_mut()
-        .and_then(|map| map.get_mut(&account_id))
+    // Serialize resets with account removal and sound selection.
+    let _account_guard = accounts::lock_mutations();
+    lock::require_unlocked(&app)?;
+    if !accounts::load_checked(&app)?
+        .accounts
+        .iter()
+        .any(|account| account.id == account_id)
     {
-        prefs.sound_file = None;
+        return Err(trf("Conta não encontrada: {0}", &[&account_id]));
     }
-    crate::settings::save(&app, &settings).map_err(|err| err.to_string())?;
+    // Trigger legacy migration before updating the current account.
+    let settings = crate::settings::load_checked(&app)?;
+    if crate::settings::mention_migration_pending(&app, &settings) {
+        return Err(
+            tr("Não foi possível atualizar as preferências de alerta. Tente novamente.")
+                .into_owned(),
+        );
+    }
+    crate::settings::set_mention_sound(&app, &account_id, None).map_err(|err| err.to_string())?;
+    crate::mention_sound::clear_account(&app, &account_id);
     Ok(())
 }
 
@@ -977,8 +1197,8 @@ pub struct AccountView {
     pub notifications: bool,
 }
 
-fn account_views(app: &tauri::AppHandle) -> Vec<AccountView> {
-    let f = accounts::load(app);
+fn account_views(app: &tauri::AppHandle) -> Result<Vec<AccountView>, String> {
+    let f = accounts::load_checked(app)?;
     let map = app.state::<UnreadMap>();
     let map = crate::lock::guard(&map);
     let mut views: Vec<AccountView> = f
@@ -1000,7 +1220,7 @@ fn account_views(app: &tauri::AppHandle) -> Vec<AccountView> {
         })
         .collect();
     views.sort_by_key(|v| v.order);
-    views
+    Ok(views)
 }
 
 /// Small account list for the WhatsApp-window switcher. Remote windows may only
@@ -1019,7 +1239,7 @@ pub fn switcher_accounts(
 ) -> Result<Vec<SwitcherAccount>, String> {
     crate::integration::remote(&window)?;
     lock::require_unlocked(&app)?;
-    Ok(account_views(&app)
+    Ok(account_views(&app)?
         .into_iter()
         .map(|account| SwitcherAccount {
             id: account.id,
@@ -1056,12 +1276,7 @@ pub fn zoom_step(
     let action = crate::settings::ZoomAction::parse(&action).ok_or("bad action")?;
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _g = lock::guard(&SERIAL);
-    let mut s = crate::settings::load(&app);
-    let zoom = crate::settings::step_zoom(s.zoom, action);
-    if zoom != s.zoom {
-        s.zoom = zoom;
-        crate::settings::save(&app, &s).map_err(|e| e.to_string())?;
-    }
+    let zoom = crate::settings::step_zoom_saved(&app, action).map_err(|e| e.to_string())?;
     crate::window::apply_zoom_all(&app, zoom);
     Ok(zoom)
 }
@@ -1075,7 +1290,7 @@ pub async fn switch_account(
     crate::integration::remote(&window)?;
     lock::require_unlocked(&app)?;
     let _guard = accounts::lock_mutations();
-    let f = accounts::load(&app);
+    let f = accounts::load_checked(&app)?;
     let Some(acct) = f.accounts.iter().find(|a| a.id == id) else {
         return Err(tr("Conta não encontrada").into());
     };
@@ -1103,7 +1318,7 @@ pub fn list_accounts(
         return Err("forbidden".into());
     }
     lock::require_unlocked(&app)?;
-    Ok(account_views(&app))
+    account_views(&app)
 }
 
 #[tauri::command]
@@ -1117,7 +1332,7 @@ pub fn set_default_account(
     }
     lock::require_unlocked(&app)?;
     let _guard = accounts::lock_mutations();
-    let mut f = accounts::load(&app);
+    let mut f = accounts::load_checked(&app)?;
     accounts::set_startup_account(&mut f, &id)?;
     accounts::save(&app, &f).map_err(|e| e.to_string())
 }
@@ -1143,18 +1358,20 @@ pub async fn add_account(
     let _guard = accounts::lock_mutations();
     // Migrate the mention alert before this account exists, so a new account
     // does not inherit another account's types or sound file.
-    let _ = crate::settings::load(&app);
-    let mut f = accounts::load(&app);
+    let settings = crate::settings::load_checked(&app)?;
+    if crate::settings::mention_migration_pending(&app, &settings) {
+        return Err(
+            tr("Não foi possível atualizar as preferências de alerta. Tente novamente.")
+                .into_owned(),
+        );
+    }
+    let mut f = accounts::load_checked(&app)?;
     let acct = accounts::add(&mut f, name);
     accounts::save(&app, &f).map_err(|e| e.to_string())?;
-    {
-        let mut mention_settings = crate::settings::load(&app);
-        crate::settings::insert_mention_account(&mut mention_settings, &acct.id);
-        if let Err(err) = crate::settings::save(&app, &mention_settings) {
-            f.accounts.retain(|a| a.id != acct.id);
-            let _ = accounts::save(&app, &f);
-            return Err(err.to_string());
-        }
+    if let Err(err) = crate::settings::update_mention_account(&app, &acct.id, true) {
+        f.accounts.retain(|a| a.id != acct.id);
+        let _ = accounts::save(&app, &f);
+        return Err(err.to_string());
     }
 
     // In menu-bar-only mode the window is created hidden and presented as a
@@ -1170,9 +1387,7 @@ pub async fn add_account(
                 &[&e, &rollback],
             )
         })?;
-        let mut mention_settings = crate::settings::load(&app);
-        crate::settings::remove_mention_account(&mut mention_settings, &acct.id);
-        let _ = crate::settings::save(&app, &mention_settings);
+        let _ = crate::settings::update_mention_account(&app, &acct.id, false);
         return Err(e.to_string());
     }
     if crate::sessions::enabled() {
@@ -1205,6 +1420,23 @@ pub async fn add_account(
     })
 }
 
+// Complete local cleanup even when closing a removed account's view fails.
+fn complete_account_removal(
+    cleanup: impl FnOnce() -> Result<(), String>,
+    close: impl FnOnce() -> Result<(), String>,
+    finish: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let errors: Vec<_> = [cleanup().err(), close().err(), finish().err()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
+    }
+}
+
 #[tauri::command]
 pub async fn remove_account(
     window: tauri::Webview,
@@ -1217,53 +1449,79 @@ pub async fn remove_account(
     lock::require_unlocked(&app)?;
 
     let _guard = accounts::lock_mutations();
-    let mut f = accounts::load(&app);
+    crate::settings::load_checked(&app)?;
+    let mut f = accounts::load_checked(&app)?;
     let removed = accounts::remove(&mut f, &id)?;
     accounts::save(&app, &f).map_err(|e| e.to_string())?;
 
-    // Clean up new-feature data once the account record has been removed,
-    // even if closing its webview reports an error.
-    crate::chat_summary::delete_account(&app, &removed.id);
-    crate::bookmarks::delete_account(&app, &removed.id);
-    crate::autoreply::delete_account(&app, &removed.id);
-    crate::scheduled_messages::remove_account(&app, &removed.id);
-
-    // Close the window if open. `close()` on a WebviewWindow only detaches the
-    // view, and close-to-tray would hide it instead, so the WebKit process
-    // stayed alive after the account was removed. Destroy the window.
     let removed_label = accounts::window_label(&removed.id);
     let had_view = app.get_webview(&removed_label).is_some();
-    if let Some(view) = app.get_webview(&removed_label) {
-        let _ = view.clear_all_browsing_data();
-        #[cfg(windows)]
-        crate::sessions::remove_view(&app, &removed.id).map_err(|e| e.to_string())?;
-        #[cfg(not(windows))]
-        {
-            if crate::sessions::enabled() {
-                crate::sessions::remove_view(&app, &removed.id).map_err(|e| e.to_string())?;
+    let cleanup_error = complete_account_removal(
+        || {
+            let summary_cleanup = crate::chat_summary::delete_account(&app, &removed.id);
+            let bookmark_cleanup = crate::bookmarks::delete_account(&app, &removed.id);
+            let standin_cleanup = crate::autoreply::delete_account(&app, &removed.id);
+            let schedule_cleanup = crate::scheduled_messages::remove_account(&app, &removed.id);
+            let media_cleanup = crate::media_cleanup::remove_account(&app, &removed.id);
+            let todo_cleanup = crate::todo::delete_account(&app, &removed.id);
+            let attention_cleanup = crate::attention::delete_account(&app, &removed.id);
+            let transcript_cleanup = crate::voice::delete_account(&app, &removed.id);
+            crate::mention::drop_account(&app, &removed_label);
+            crate::mention_sound::clear_account(&app, &removed.id);
+            crate::accountphoto::clear(&app, &removed.id);
+            let errors: Vec<_> = [
+                summary_cleanup,
+                bookmark_cleanup,
+                standin_cleanup,
+                schedule_cleanup,
+                media_cleanup,
+                todo_cleanup,
+                attention_cleanup,
+                transcript_cleanup,
+            ]
+            .into_iter()
+            .filter_map(Result::err)
+            .collect();
+            if errors.is_empty() {
+                Ok(())
             } else {
-                crate::window::release_account_webview(&app, &removed_label);
+                Err(errors.join("; "))
             }
-        }
-    }
-    // Drop the per-account unread count.
-    {
-        let state = app.state::<UnreadMap>();
-        let mut map = crate::lock::guard(&state);
-        map.remove(&removed.id);
-    }
-    accounts::delete_profile(&app, &removed.id);
-    crate::todo::delete_account(&app, &removed.id);
-    crate::attention::delete_account(&app, &removed.id);
-    crate::voice::delete_account(&app, &removed.id);
-    crate::mention::drop_account(&app, &removed_label);
-    crate::mention_sound::clear_account(&app, &removed.id);
-    {
-        let mut mention_settings = crate::settings::load(&app);
-        crate::settings::remove_mention_account(&mut mention_settings, &removed.id);
-        crate::settings::save(&app, &mention_settings).map_err(|err| err.to_string())?;
-    }
-    crate::accountphoto::clear(&app, &removed.id);
+        },
+        || {
+            if let Some(view) = app.get_webview(&removed_label) {
+                let _ = view.clear_all_browsing_data();
+                #[cfg(windows)]
+                crate::sessions::remove_view(&app, &removed.id)
+                    .map_err(|error| error.to_string())?;
+                #[cfg(not(windows))]
+                {
+                    if crate::sessions::enabled() {
+                        crate::sessions::remove_view(&app, &removed.id)
+                            .map_err(|error| error.to_string())?;
+                    } else {
+                        crate::window::release_account_webview(&app, &removed_label);
+                    }
+                }
+            }
+            Ok(())
+        },
+        || {
+            let state = app.state::<UnreadMap>();
+            crate::lock::guard(&state).remove(&removed.id);
+            let profile_cleanup = accounts::delete_profile(&app, &removed.id);
+            let _ = crate::settings::load(&app);
+            let settings_cleanup =
+                crate::settings::update_mention_account(&app, &removed.id, false)
+                    .map_err(|error| error.to_string());
+            match (profile_cleanup, settings_cleanup) {
+                (Err(first), Err(second)) => Err(format!("{first}; {second}")),
+                (Err(error), _) | (_, Err(error)) => Err(error),
+                _ => Ok(()),
+            }
+        },
+    )
+    .err();
 
     // If the removed account was the active one, point at a surviving account
     // so toggle/show don't target a window that no longer exists. (On Windows
@@ -1300,7 +1558,10 @@ pub async fn remove_account(
     crate::tray::update_badge(&app, total);
     crate::tray::rebuild_menu(&app);
     crate::integration::broadcast(&app);
-    Ok(())
+    match cleanup_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 /// Per-account notifications switch (issues #118, #103). Off: no OS
@@ -1318,10 +1579,10 @@ pub async fn set_account_notifications(
     }
     lock::require_unlocked(&app)?;
     let _guard = accounts::lock_mutations();
-    let mut f = accounts::load(&app);
+    let settings = crate::settings::load_checked(&app)?;
+    let mut f = accounts::load_checked(&app)?;
     accounts::set_notifications(&mut f, &id, on)?;
     accounts::save(&app, &f).map_err(|e| e.to_string())?;
-    let settings = crate::settings::load(&app);
     crate::window::apply_notification_sound(&app, settings.notification_sound);
     crate::mention::push_prefs(&app, &settings);
     if !on {
@@ -1348,7 +1609,7 @@ pub async fn rename_account(
     }
 
     let _guard = accounts::lock_mutations();
-    let mut f = accounts::load(&app);
+    let mut f = accounts::load_checked(&app)?;
     accounts::rename(&mut f, &id, name)?;
     accounts::save(&app, &f).map_err(|e| e.to_string())?;
 
@@ -1379,7 +1640,7 @@ pub async fn open_account(
     }
     lock::require_unlocked(&app)?;
     let _guard = accounts::lock_mutations();
-    let f = accounts::load(&app);
+    let f = accounts::load_checked(&app)?;
     let Some(acct) = f.accounts.iter().find(|a| a.id == id) else {
         return Err(trf("Conta não encontrada: {0}", &[&id]));
     };
@@ -1673,8 +1934,116 @@ pub fn reset_app_lock(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn failed_backup_settings_save_restores_accounts_without_reusing_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        let previous = crate::accounts::AccountsFile::default();
+        crate::jsonfile::save(&path, &previous).unwrap();
+        let mut restored = previous.clone();
+        crate::accounts::rename(&mut restored, "default", "Restored name").unwrap();
+        crate::accounts::add(&mut restored, "Restored account");
+        let result = super::save_restored_state(
+            &previous,
+            &restored,
+            |accounts| crate::jsonfile::save(&path, accounts).map_err(|error| error.to_string()),
+            || Err("settings write failed".into()),
+        );
+        assert_eq!(result, Err("settings write failed".into()));
+        let crate::jsonfile::Loaded::Ok(actual) =
+            crate::jsonfile::read::<crate::accounts::AccountsFile>(&path)
+        else {
+            panic!("accounts were not readable after rollback");
+        };
+        assert_eq!(actual.accounts, previous.accounts);
+        assert_eq!(actual.startup_account, previous.startup_account);
+        assert_eq!(actual.next_seq, restored.next_seq);
+        std::fs::write(&path, b"damaged").unwrap();
+        let crate::jsonfile::Loaded::Recovered(recovered) =
+            crate::jsonfile::read::<crate::accounts::AccountsFile>(&path)
+        else {
+            panic!("accounts backup was not recoverable after rollback");
+        };
+        assert_eq!(recovered.accounts, previous.accounts);
+        assert_eq!(recovered.next_seq, restored.next_seq);
+    }
+
+    #[test]
+    fn failed_backup_rollback_reports_both_errors() {
+        let previous = crate::accounts::AccountsFile::default();
+        let mut writes = 0;
+        let result = super::save_restored_state(
+            &previous,
+            &previous,
+            |_| {
+                writes += 1;
+                if writes == 2 {
+                    Err("rollback error".into())
+                } else {
+                    Ok(())
+                }
+            },
+            || Err("settings error".into()),
+        );
+        let error = result.unwrap_err();
+        assert!(error.contains("settings error"));
+        assert!(error.contains("rollback error"));
+    }
+
+    #[test]
+    fn account_cleanup_continues_when_the_view_cannot_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("account-data");
+        let profile = dir.path().join("account-profile");
+        std::fs::write(&data, b"private data").unwrap();
+        std::fs::write(&profile, b"profile data").unwrap();
+        let result = super::complete_account_removal(
+            || std::fs::remove_file(&data).map_err(|error| error.to_string()),
+            || Err("view close failed".into()),
+            || {
+                std::fs::remove_file(&profile).unwrap();
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err("view close failed".into()));
+        assert!(!data.exists());
+        assert!(!profile.exists());
+    }
+
+    #[test]
+    fn account_cleanup_error_does_not_skip_closing_or_final_cleanup() {
+        let closed = std::cell::Cell::new(false);
+        let finished = std::cell::Cell::new(false);
+        let result = super::complete_account_removal(
+            || Err("transcript cleanup failed".into()),
+            || {
+                closed.set(true);
+                Ok(())
+            },
+            || {
+                finished.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(result, Err("transcript cleanup failed".into()));
+        assert!(closed.get() && finished.get());
+    }
+
+    #[test]
+    fn account_removal_reports_all_cleanup_failures() {
+        let result = super::complete_account_removal(
+            || Err("data failed".into()),
+            || Err("view failed".into()),
+            || Err("settings failed".into()),
+        );
+        assert_eq!(
+            result,
+            Err("data failed; view failed; settings failed".into())
+        );
+    }
+
     use super::is_remote_label;
-    use super::{merge_backup, Backup, BackupAccount, BACKUP_APP};
+    use super::{backup_settings, merge_backup, Backup, BackupAccount, BACKUP_APP};
     use crate::accounts;
     use crate::settings::Settings;
 
@@ -1699,21 +2068,24 @@ mod tests {
                     id: "acct-9".into(),
                     name: "Work".into(),
                     order: 0,
+                    notifications: None,
                 },
                 BackupAccount {
                     id: "default".into(),
                     name: "  Home  ".into(),
                     order: 1,
+                    notifications: None,
                 },
                 BackupAccount {
                     id: "x".into(),
                     name: "   ".into(),
                     order: 2,
+                    notifications: None,
                 },
             ],
             startup_account: Some("default".into()),
         };
-        let (s, added) = merge_backup(backup, &stored, &mut f).unwrap();
+        let (s, added) = merge_backup(backup, &stored, &mut f, true).unwrap();
         assert_eq!(added, 1);
         assert_eq!(s.zoom, 0.9);
         assert_eq!(s.download_dir.as_deref(), Some("D:/here"));
@@ -1725,11 +2097,205 @@ mod tests {
     }
 
     #[test]
+    fn backup_restores_account_notification_switches_and_accepts_older_files() {
+        let mut f = accounts::AccountsFile::default();
+        f.accounts[0].notifications = false;
+        let exported = serde_json::to_value(BackupAccount::from(&f.accounts[0])).unwrap();
+        assert_eq!(exported["notifications"], false);
+        let backup: Backup = serde_json::from_value(serde_json::json!({
+            "app": "whatRust", "format": 1, "settings": {},
+            "accounts": [
+                {"id": "default", "name": "Existing", "order": 0, "notifications": true},
+                {"id": "acct-99", "name": "New", "order": 1, "notifications": false}
+            ], "startup_account": null
+        }))
+        .unwrap();
+        let (_, added) = merge_backup(backup, &Settings::default(), &mut f, true).unwrap();
+        assert_eq!(added, 1);
+        assert!(
+            f.accounts
+                .iter()
+                .find(|a| a.name == "Existing")
+                .unwrap()
+                .notifications
+        );
+        assert!(
+            !f.accounts
+                .iter()
+                .find(|a| a.name == "New")
+                .unwrap()
+                .notifications
+        );
+
+        let older: Backup = serde_json::from_value(serde_json::json!({
+            "app": "whatRust", "format": 1, "settings": {},
+            "accounts": [{"id": "default", "name": "Existing", "order": 0}], "startup_account": null
+        }))
+        .unwrap();
+        f.accounts
+            .iter_mut()
+            .find(|a| a.id == "default")
+            .unwrap()
+            .notifications = false;
+        merge_backup(older, &Settings::default(), &mut f, true).unwrap();
+        assert!(
+            !f.accounts
+                .iter()
+                .find(|a| a.id == "default")
+                .unwrap()
+                .notifications
+        );
+    }
+
+    #[test]
+    fn backup_can_create_separate_profiles_for_colliding_local_ids() {
+        let mut f = accounts::AccountsFile::default();
+        f.accounts[0].name = "Local".into();
+        f.accounts[0].notifications = false;
+        let mut prefs = std::collections::HashMap::new();
+        prefs.insert(
+            "default".into(),
+            crate::settings::MentionAccountPrefs {
+                mentions: true,
+                ..Default::default()
+            },
+        );
+        let stored = Settings {
+            mention_accounts: Some(prefs),
+            ..Default::default()
+        };
+        let backup: Backup = serde_json::from_value(serde_json::json!({
+            "app": "whatRust", "format": 1,
+            "settings": {"mention_accounts": {"default": {"direct": true}}},
+            "accounts": [{"id": "default", "name": "Imported", "order": 0, "notifications": true}],
+            "startup_account": "default"
+        }))
+        .unwrap();
+        let (settings, added) = merge_backup(backup, &stored, &mut f, false).unwrap();
+        assert_eq!(added, 1);
+        let local = f.accounts.iter().find(|a| a.id == "default").unwrap();
+        assert_eq!(local.name, "Local");
+        assert!(!local.notifications);
+        let imported = f.accounts.iter().find(|a| a.name == "Imported").unwrap();
+        assert_ne!(imported.id, local.id);
+        assert!(imported.notifications);
+        assert_eq!(f.startup_account.as_deref(), Some(imported.id.as_str()));
+        let prefs = settings.mention_accounts.unwrap();
+        assert!(prefs["default"].mentions);
+        assert!(prefs[&imported.id].direct);
+    }
+
+    #[test]
+    fn restore_account_dialog_maps_both_choices_and_cancel() {
+        use tauri_plugin_dialog::MessageDialogResult as Result;
+        let choose = |result| super::restore_account_choice(result, "Create", "Update");
+        assert_eq!(choose(Result::Custom("Create".into())), Some(false));
+        assert_eq!(choose(Result::Custom("Update".into())), Some(true));
+        assert_eq!(choose(Result::Yes), Some(false));
+        assert_eq!(choose(Result::No), Some(true));
+        assert_eq!(choose(Result::Custom("Cancel".into())), None);
+        assert_eq!(choose(Result::Cancel), None);
+    }
+
+    #[test]
+    fn backup_startup_account_must_belong_to_the_restored_list() {
+        let mut f = accounts::AccountsFile::default();
+        let local = accounts::add(&mut f, "Local");
+        f.startup_account = Some(local.id.clone());
+        let backup: Backup = serde_json::from_value(serde_json::json!({
+            "app": "whatRust", "format": 1, "settings": {},
+            "accounts": [{"id": "acct-99", "name": "Imported", "order": 0}],
+            "startup_account": "default"
+        }))
+        .unwrap();
+        merge_backup(backup, &Settings::default(), &mut f, false).unwrap();
+        assert_eq!(f.startup_account.as_deref(), Some(local.id.as_str()));
+    }
+
+    #[test]
+    fn backup_input_is_bounded_even_when_the_source_grows() {
+        let limit = super::BACKUP_MAX_BYTES as usize;
+        let exact = vec![b'x'; limit];
+        assert_eq!(
+            super::read_backup_bytes(exact.as_slice())
+                .unwrap()
+                .unwrap()
+                .len(),
+            limit
+        );
+        let mut larger = std::io::Cursor::new(vec![b'x'; limit + 100]);
+        assert!(super::read_backup_bytes(&mut larger).unwrap().is_none());
+        assert_eq!(larger.position(), super::BACKUP_MAX_BYTES + 1);
+    }
+
+    #[test]
+    fn backup_neither_exports_nor_changes_chat_summary_approval() {
+        let approved = Settings {
+            chat_summary_consent: true,
+            zoom: 0.9,
+            ..Settings::default()
+        };
+        let exported = backup_settings(&approved).unwrap();
+        assert!(exported.get("chat_summary_consent").is_none());
+        assert_eq!(exported["zoom"], 0.9);
+
+        for (local, from_file) in [(false, true), (true, false)] {
+            let backup: Backup = serde_json::from_value(serde_json::json!({
+                "app": "whatRust", "format": 1,
+                "settings": {"chat_summary_consent": from_file},
+                "accounts": [], "startup_account": null
+            }))
+            .unwrap();
+            let stored = Settings {
+                chat_summary_consent: local,
+                ..Settings::default()
+            };
+            let mut accounts = accounts::AccountsFile::default();
+            let (restored, _) = merge_backup(backup, &stored, &mut accounts, true).unwrap();
+            assert_eq!(restored.chat_summary_consent, local);
+        }
+    }
+
+    #[test]
+    fn backup_merges_local_only_values_from_the_commit_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = Settings {
+            download_dir: Some("/old".into()),
+            ..Settings::default()
+        };
+        crate::jsonfile::save(&path, &old).unwrap();
+        let latest = Settings {
+            download_dir: Some("/new".into()),
+            custom_icon: true,
+            voice_transcribe: true,
+            ..old
+        };
+        crate::jsonfile::save(&path, &latest).unwrap();
+        let backup: Backup = serde_json::from_value(serde_json::json!({
+            "app":"whatRust", "format":1, "settings":{"zoom":0.9},
+            "accounts":[], "startup_account":null
+        }))
+        .unwrap();
+        let mut accounts = accounts::AccountsFile::default();
+        crate::settings::restore_transaction_at(&path, |stored, save| {
+            let (restored, _) = merge_backup(backup, stored, &mut accounts, false)?;
+            save(&restored)
+        })
+        .unwrap();
+        let saved: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved.download_dir.as_deref(), Some("/new"));
+        assert!(saved.custom_icon && saved.voice_transcribe);
+        assert_eq!(saved.zoom, 0.9);
+    }
+
+    #[test]
     fn backup_preserves_missing_fork_settings_and_remaps_account_preferences() {
         let mut f = accounts::AccountsFile::default();
         let stored = Settings {
             voice_transcribe: false,
             standin_enabled: true,
+            pause_external_media: false,
             ..Settings::default()
         };
         let backup: Backup = serde_json::from_value(serde_json::json!({
@@ -1737,18 +2303,20 @@ mod tests {
             "accounts": [], "startup_account": null
         }))
         .unwrap();
-        let (restored, _) = merge_backup(backup, &stored, &mut f).unwrap();
+        let (restored, _) = merge_backup(backup, &stored, &mut f, true).unwrap();
         assert!(!restored.voice_transcribe);
         assert!(restored.standin_enabled);
+        assert!(!restored.pause_external_media);
         assert_eq!(restored.zoom, 0.9);
         let backup: Backup = serde_json::from_value(serde_json::json!({
             "app": "whatRust", "format": 1,
-            "settings": {"voice_transcribe": true, "mention_accounts": {"acct-99": {"mentions": true, "sound_file": "mention-alert.acct-99.mp3"}}},
+            "settings": {"voice_transcribe": true, "pause_external_media": true, "mention_accounts": {"acct-99": {"mentions": true, "sound_file": "mention-alert.acct-99.mp3"}}},
             "accounts": [{"id": "acct-99", "name": "Work", "order": 0}], "startup_account": "acct-99"
         })).unwrap();
-        let (restored, added) = merge_backup(backup, &stored, &mut f).unwrap();
+        let (restored, added) = merge_backup(backup, &stored, &mut f, true).unwrap();
         assert_eq!(added, 1);
         assert!(restored.voice_transcribe);
+        assert!(restored.pause_external_media);
         let id = f
             .accounts
             .iter()
@@ -1774,7 +2342,7 @@ mod tests {
                 {"id": "acct-99", "name": "Duplicate", "order": 2}
             ], "startup_account": "acct-1"
         })).unwrap();
-        let (restored, added) = merge_backup(backup, &Settings::default(), &mut f).unwrap();
+        let (restored, added) = merge_backup(backup, &Settings::default(), &mut f, true).unwrap();
         assert_eq!(added, 2);
         let first = f.accounts.iter().find(|a| a.name == "First").unwrap();
         let second = f.accounts.iter().find(|a| a.name == "Second").unwrap();
@@ -1806,7 +2374,7 @@ mod tests {
             "accounts": [{"id": "default", "name": "Home", "order": 0}], "startup_account": null
         }))
         .unwrap();
-        let (restored, _) = merge_backup(backup, &stored, &mut f).unwrap();
+        let (restored, _) = merge_backup(backup, &stored, &mut f, true).unwrap();
         assert_eq!(restored.mention_accounts, Some(prefs));
     }
 
@@ -1820,7 +2388,7 @@ mod tests {
             accounts: vec![],
             startup_account: None,
         };
-        assert!(merge_backup(backup, &Settings::default(), &mut f).is_err());
+        assert!(merge_backup(backup, &Settings::default(), &mut f, true).is_err());
     }
 
     #[test]
@@ -1996,10 +2564,8 @@ mod tests {
                     start = None;
                 }
                 b',' if depth == 0 => start = None,
-                _ if depth == 0 && !byte.is_ascii_whitespace() => {
-                    if start.is_none() {
-                        start = Some(i);
-                    }
+                _ if depth == 0 && !byte.is_ascii_whitespace() && start.is_none() => {
+                    start = Some(i);
                 }
                 _ => {}
             }

@@ -8,11 +8,10 @@ use super::{Coordinator, Effect, Generation, Player, Source};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Debug)]
 pub(super) enum Event {
-    Begin(Source),
     End(Source),
     PauseVoice(Source),
     Transfer(Source, Source),
@@ -23,6 +22,7 @@ pub(super) enum Event {
 
 enum Message {
     Event(Event),
+    Begin(Source, u64),
     Snapshot(Generation),
     #[cfg(target_os = "macos")]
     BrowserSnapshot(Generation, Vec<Player>),
@@ -33,29 +33,18 @@ enum Message {
 
 static SENDER: OnceLock<Sender<Message>> = OnceLock::new();
 static CANCEL_EPOCH: AtomicU64 = AtomicU64::new(0);
+// Serialize epoch changes with enqueueing so a new begin cannot overtake a cancel.
+static EVENT_GATE: Mutex<()> = Mutex::new(());
 // A begin can arrive while the worker is blocked in a platform call. Track it
 // before enqueueing so an older resume does not race ahead of the new source.
 static PENDING_BEGINS: AtomicU64 = AtomicU64::new(0);
 
-pub(super) fn send(event: Event) {
-    if matches!(event, Event::Cancel) {
-        CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
-    }
-    if matches!(
-        event,
-        Event::Cancel
-            | Event::AbandonView(_)
-            | Event::ClosePopup(_)
-            | Event::End(_)
-            | Event::PauseVoice(_)
-            | Event::Transfer(_, _)
-    ) {
-        if let Some(sender) = SENDER.get() {
-            let _ = sender.send(Message::Event(event));
-        }
-        return;
-    }
-    let sender = SENDER.get_or_init(|| {
+pub(super) fn cancel_epoch() -> u64 {
+    CANCEL_EPOCH.load(Ordering::SeqCst)
+}
+
+fn sender() -> &'static Sender<Message> {
+    SENDER.get_or_init(|| {
         let (tx, rx) = mpsc::channel();
         let worker_tx = tx.clone();
         std::thread::Builder::new()
@@ -63,19 +52,54 @@ pub(super) fn send(event: Event) {
             .spawn(move || run(rx, worker_tx))
             .expect("failed to start media interruption worker");
         tx
-    });
+    })
+}
+
+pub(super) fn send_begin(source: Source, epoch: u64) {
+    let _gate = EVENT_GATE.lock().unwrap_or_else(|err| err.into_inner());
+    if epoch != cancel_epoch() || super::SHUTTING_DOWN.load(Ordering::Relaxed) {
+        return;
+    }
     PENDING_BEGINS.fetch_add(1, Ordering::SeqCst);
-    if sender.send(Message::Event(event)).is_err() {
+    if sender().send(Message::Begin(source, epoch)).is_err() {
         PENDING_BEGINS.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
+pub(super) fn send(event: Event) {
+    if matches!(event, Event::Cancel) {
+        let _gate = EVENT_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
+        if let Some(sender) = SENDER.get() {
+            let _ = sender.send(Message::Event(event));
+        }
+    } else if let Some(sender) = SENDER.get() {
+        let _ = sender.send(Message::Event(event));
+    }
+}
+
+fn begin_if_current(
+    coordinator: &mut Coordinator,
+    source: Source,
+    captured: u64,
+    current: u64,
+) -> Option<Effect> {
+    (captured == current)
+        .then(|| coordinator.begin(source))
+        .flatten()
+}
+
 /// Wait for temporary platform mutes to be released before the app exits.
 pub(super) fn shutdown() {
-    CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
-    let Some(sender) = SENDER.get() else { return };
     let (done, receiver) = mpsc::channel();
-    if sender.send(Message::Shutdown(done)).is_ok() {
+    let sent = {
+        let _gate = EVENT_GATE.lock().unwrap_or_else(|err| err.into_inner());
+        CANCEL_EPOCH.fetch_add(1, Ordering::SeqCst);
+        SENDER
+            .get()
+            .is_some_and(|sender| sender.send(Message::Shutdown(done)).is_ok())
+    };
+    if sent {
         let _ = receiver.recv_timeout(std::time::Duration::from_secs(10));
     }
 }
@@ -193,11 +217,18 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                 let _ = done.send(());
                 break;
             }
-            Message::Event(Event::Begin(source)) => {
-                if let Some(effect) = coordinator.begin(source) {
+            Message::Begin(source, captured) => {
+                if let Some(effect) =
+                    begin_if_current(&mut coordinator, source, captured, cancel_epoch())
+                {
                     schedule(&sender, vec![effect]);
                 }
                 PENDING_BEGINS.fetch_sub(1, Ordering::SeqCst);
+                if coordinator.current.is_none() && PENDING_BEGINS.load(Ordering::SeqCst) == 0 {
+                    for message in deferred.drain(..) {
+                        let _ = sender.send(message);
+                    }
+                }
             }
             Message::Event(Event::Transfer(previous, next)) => {
                 coordinator.replace(&previous, next);
@@ -253,7 +284,7 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                 }
             }
             Message::Snapshot(generation) => {
-                if !coordinator.active(generation) {
+                if !coordinator.active(generation) || cancel_epoch() != applied_cancel_epoch {
                     schedule(&sender, coordinator.snapshot(generation, Vec::new()));
                     continue;
                 }
@@ -444,6 +475,28 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn cancelled_playback_events_cannot_start_a_new_interruption() {
+        let mut coordinator = Coordinator::default();
+        let source = Source {
+            view: "wa-default".into(),
+            id: "voice".into(),
+        };
+        assert!(begin_if_current(&mut coordinator, source.clone(), 1, 2).is_none());
+        assert!(coordinator.current.is_none());
+        assert!(matches!(
+            begin_if_current(&mut coordinator, source.clone(), 2, 2),
+            Some(Effect::SnapshotAndPause(_))
+        ));
+        let stale_video = Source {
+            view: "wa-other".into(),
+            id: "video".into(),
+        };
+        assert!(begin_if_current(&mut coordinator, stale_video.clone(), 2, 3).is_none());
+        assert!(coordinator.contains(&source));
+        assert!(!coordinator.contains(&stale_video));
+    }
+
+    #[test]
     fn pending_pause_is_owned_but_does_not_suppress_mute_fallback() {
         let result = platform::CommandResult {
             pid: 42,
@@ -515,7 +568,7 @@ mod tests {
             }
         }
 
-        send(Event::Begin(source.clone()));
+        send_begin(source.clone(), cancel_epoch());
         await_state(&mut observer, &target, &title, "Paused");
         send(Event::End(source));
         await_state(&mut observer, &target, &title, "Playing");

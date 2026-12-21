@@ -111,16 +111,41 @@ pub(crate) fn cleanup(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(any(windows, target_os = "macos"))]
+fn preview_is_current(window: &tauri::Webview, token: &str) -> bool {
+    if token.is_empty() || token.len() > 100 {
+        return false;
+    }
+    let Ok(token) = serde_json::to_string(token) else {
+        return false;
+    };
+    let script = format!("window.__wrCalendarPreviewCurrent?.({token}) === true");
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    if window
+        .eval_with_callback(script, move |value| {
+            let _ = tx.try_send(value);
+        })
+        .is_err()
+    {
+        return false;
+    }
+    rx.recv_timeout(std::time::Duration::from_secs(2))
+        .ok()
+        .and_then(|value| serde_json::from_str::<bool>(&value).ok())
+        .unwrap_or(false)
+}
+
 #[tauri::command(async)]
 pub fn calendar_event(
     app: tauri::AppHandle,
     window: tauri::Webview,
     draft: Draft,
     save: bool,
+    preview_token: String,
 ) -> Result<bool, String> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
-        let _ = (app, window, draft, save);
+        let _ = (app, window, draft, save, preview_token);
         Err("unavailable".into())
     }
     #[cfg(any(windows, target_os = "macos"))]
@@ -128,11 +153,21 @@ pub fn calendar_event(
         use std::io::Write;
         use tauri_plugin_dialog::DialogExt;
 
+        let generation = crate::lock::unlocked_generation(&app).map_err(|_| "unavailable")?;
         let check = || {
-            crate::lock::require_unlocked(&app).map_err(|_| "unavailable")?;
-            if !window.label().starts_with("wa-") || !crate::settings::load(&app).message_actions {
+            crate::lock::require_generation(&app, generation).map_err(|_| "unavailable")?;
+            crate::integration::remote(&window).map_err(|_| "unavailable")?;
+            let id = crate::accounts::id_from_label(window.label()).ok_or("unavailable")?;
+            if !crate::accounts::load(&app)
+                .accounts
+                .iter()
+                .any(|account| account.id == id)
+                || !crate::settings::load(&app).message_actions
+                || !preview_is_current(&window, &preview_token)
+            {
                 return Err("unavailable");
             }
+            crate::lock::require_generation(&app, generation).map_err(|_| "unavailable")?;
             Ok(())
         };
         check()?;

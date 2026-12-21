@@ -205,15 +205,13 @@ fn concat_samples(data: &[u8], track: &AudioTrack) -> Result<Vec<u8>, ExtractErr
 }
 
 fn samples_in_chunk(runs: &[SampleRun], chunk_no: u32) -> Result<u32, ExtractError> {
-    let mut chosen = None;
-    for run in runs {
-        if run.first_chunk <= chunk_no {
-            chosen = Some(run);
-        } else {
-            break;
-        }
-    }
-    let run = chosen.ok_or(ExtractError::BadAudio)?;
+    // parse_stsc sorts these runs. Searching from the beginning for every
+    // chunk makes a file with many run boundaries take quadratic time.
+    let index = runs.partition_point(|run| run.first_chunk <= chunk_no);
+    let run = index
+        .checked_sub(1)
+        .and_then(|index| runs.get(index))
+        .ok_or(ExtractError::BadAudio)?;
     if run.first_chunk == 0 || run.samples_per_chunk == 0 {
         return Err(ExtractError::BadAudio);
     }
@@ -937,5 +935,24 @@ mod tests {
         let fixed = prepared_sample_entry(&entry);
         assert_eq!(&fixed[0..4], &(fixed.len() as u32).to_be_bytes());
         assert_eq!(&fixed[14..16], &[0, 1]);
+    }
+
+    #[test]
+    fn chunk_lookup_handles_many_run_boundaries() {
+        let runs: Vec<_> = (1..=50_000)
+            .map(|chunk| SampleRun {
+                first_chunk: chunk,
+                samples_per_chunk: if chunk % 2 == 0 { 2 } else { 1 },
+                description: 1,
+            })
+            .collect();
+        assert_eq!(samples_in_chunk(&runs, 0), Err(ExtractError::BadAudio));
+        for chunk in 1..=50_000 {
+            assert_eq!(
+                samples_in_chunk(&runs, chunk),
+                Ok(if chunk % 2 == 0 { 2 } else { 1 })
+            );
+        }
+        assert_eq!(samples_in_chunk(&runs, 50_001), Ok(2));
     }
 }

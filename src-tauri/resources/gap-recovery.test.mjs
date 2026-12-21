@@ -8,6 +8,10 @@ import fs from "node:fs";
 import vm from "node:vm";
 
 const source = fs.readFileSync(new URL("./gap-recovery.js", import.meta.url), "utf8");
+function launch(root) {
+  if (!root.__wrScheduleIdentity) root.__wrScheduleIdentity = () => "111@c.us";
+  vm.runInNewContext(source, root, { filename: "gap-recovery.js" });
+}
 
 function load() {
   const sandbox = { __WHATRUST_GAP_TEST: true, Object, Number, String, Date };
@@ -294,15 +298,667 @@ test("the sweep waits for history to finish arriving, then stops", () => {
   const api = load();
   const limits = api.LIMITS;
   const start = 1_000_000;
-  assert.equal(api.catchupReady(0, start, 5, 5, false, limits), false);
+  assert.equal(api.catchupReady(0, start, start, false, limits), false);
   // Too soon, even when the list has not moved.
-  assert.equal(api.catchupReady(start, start + limits.stableMs - 1, 5, 5, false, limits), false);
-  assert.equal(api.catchupReady(start, start + limits.stableMs, 5, 5, false, limits), true);
-  // The list moved: history is still being written.
-  assert.equal(api.catchupReady(start, start + limits.stableMs, 6, 5, false, limits), false);
-  // A pass that left conversations unread is not settled before the window ends.
-  assert.equal(api.catchupReady(start, start + limits.stableMs, 5, 5, true, limits), false);
-  assert.equal(api.catchupReady(start, start + limits.catchupMs, 6, 5, true, limits), true);
+  assert.equal(api.catchupReady(start, start + limits.stableMs - 1, start, false, limits), false);
+  assert.equal(api.catchupReady(start, start + limits.stableMs, start, false, limits), true);
+  // A recent list change starts a fresh quiet period.
+  assert.equal(api.catchupReady(start, start + limits.stableMs, start + limits.stableMs - 1, false, limits), false);
+  assert.equal(api.catchupReady(start, start + limits.stableMs, 0, false, limits), false);
+  // A pass that left conversations unread must complete even after the window.
+  assert.equal(api.catchupReady(start, start + limits.stableMs, start, true, limits), false);
+  assert.equal(api.catchupReady(start, start + limits.catchupMs, start + limits.catchupMs, true, limits), false);
+  assert.equal(api.catchupReady(start, start + limits.catchupMs, start + limits.catchupMs, false, limits), true);
+});
+
+test("recovery revisits a chat as history arrives and waits for a full quiet period", async () => {
+  let now = WATERMARK + 5000;
+  class ClockDate extends Date { static now() { return now; } }
+  let latest = WATERMARK, other = 0, messages = [], reads = 0;
+  const reports = [], storage = new Map();
+  const root = {
+    location: { origin: "https://web.whatsapp.com" },
+    Date: ClockDate, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval() {}, addEventListener() {},
+    __TAURI__: { core: { invoke: async (command, args) => { if (command === "gap_recovery_report") reports.push(args); } } },
+    WPP: {
+      conn: { isOnline: () => true, isMainReady: () => true }, on() {},
+      chat: {
+        list: async () => [{ id: "111@c.us", t: latest, formattedTitle: "Ana" },
+          ...(other ? [{ id: "222@c.us", t: other, formattedTitle: "Bo" }] : [])],
+        getMessages: async id => { reads++; return id === "111@c.us" ? messages : [msg(other, "Bo")]; },
+      },
+    },
+  };
+  root.window = root; root.globalThis = root;
+  launch(root);
+  await new Promise(resolve => setImmediate(resolve));
+  root.__wrGapMark();
+  latest = WATERMARK + 1000; messages = [msg(latest, "Ana")];
+  await root.__wrGapSweep();
+  now += 16_000;
+  latest = WATERMARK + 2000; messages = [msg(latest, "Ana"), msg(WATERMARK + 1000, "Ana")];
+  await root.__wrGapSweep();
+  assert.equal(reads, 2, "a second pass reads the same chat after more history arrives");
+  now += 31_000;
+  other = WATERMARK + 1500;
+  await root.__wrGapSweep();
+  assert.equal(reports.length, 0, "a change during catch-up restarts the quiet period");
+  now += 15_000;
+  await root.__wrGapSweep();
+  assert.equal(reports.length, 0, "a different chat changing without a new overall maximum also restarts the quiet period");
+  now += 30_000;
+  await root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].identity, "111@c.us");
+  assert.equal(reports[0].chats[0].count, 2, "the summary includes the later message");
+  assert.equal(root.__wrGapInspect().pending, false);
+});
+
+test("repeated sweeps page through every chat before revisiting the first", async () => {
+  class ClockDate extends Date { static now() { return WATERMARK + 5000; } }
+  let list = [{ id: "old@c.us", t: WATERMARK }];
+  const reads = [], storage = new Map();
+  const root = {
+    location: { origin: "https://web.whatsapp.com" }, Date: ClockDate, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval() {}, addEventListener() {},
+    __TAURI__: { core: { invoke: async () => {} } },
+    WPP: {
+      conn: { isOnline: () => true, isMainReady: () => true }, on() {},
+      chat: { list: async () => list, getMessages: async id => { reads.push(id); return [msg(WATERMARK + 1000, id)]; } },
+    },
+  };
+  root.window = root; root.globalThis = root;
+  launch(root);
+  await new Promise(resolve => setImmediate(resolve));
+  root.__wrGapMark();
+  list = Array.from({ length: 41 }, (_, i) => ({ id: `${i}@c.us`, t: WATERMARK + 1000 }));
+  await root.__wrGapSweep();
+  assert.equal(reads.length, 40);
+  await root.__wrGapSweep();
+  assert.equal(new Set(reads).size, 41, "the last chat is visited before any repeats");
+  assert.equal(reads.length, 41);
+  await root.__wrGapSweep();
+  assert.equal(reads.length, 81, "a new pass starts after the full list has been visited");
+});
+
+test("slow reads do not let the catch-up deadline skip remaining chats", async () => {
+  let now = WATERMARK + 5000;
+  class ClockDate extends Date { static now() { return now; } }
+  let list = [{ id: "old@c.us", t: WATERMARK }];
+  const reads = [], reports = [], storage = new Map();
+  const root = {
+    location: { origin: "https://web.whatsapp.com" }, Date: ClockDate, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval() {}, addEventListener() {},
+    __TAURI__: { core: { invoke: async (command, args) => { if (command === "gap_recovery_report") reports.push(args); } } },
+    WPP: {
+      conn: { isOnline: () => true, isMainReady: () => true }, on() {},
+      chat: { list: async () => list, getMessages: async id => { reads.push(id); now += 4000; return [msg(WATERMARK + 1000, id)]; } },
+    },
+  };
+  root.window = root; root.globalThis = root;
+  launch(root);
+  await new Promise(resolve => setImmediate(resolve));
+  root.__wrGapMark();
+  list = Array.from({ length: 41 }, (_, i) => ({ id: `${i}@c.us`, t: WATERMARK + 1000 }));
+  await root.__wrGapSweep();
+  assert.equal(reads.length, 40);
+  assert.equal(root.__wrGapInspect().pending, true);
+  assert.equal(reports.length, 0, "the first truncated pass must not report or advance the watermark");
+  await root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(new Set(reads).size, 41);
+  assert.equal(reports.length, 1);
+  assert.equal(reports[0].chats.length, 41, "the report includes the final chat");
+});
+
+test("failed reads do not starve later chats or close a truncated sweep", async () => {
+  let now = WATERMARK + 5000;
+  class ClockDate extends Date { static now() { return now; } }
+  let list = [{ id: "old@c.us", t: WATERMARK }];
+  const reads = [], storage = new Map(), reports = [];
+  const root = {
+    location: { origin: "https://web.whatsapp.com" }, Date: ClockDate, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval() {}, addEventListener() {},
+    __TAURI__: { core: { invoke: async (command, args) => { if (command === "gap_recovery_report") reports.push(args); } } },
+    WPP: {
+      conn: { isOnline: () => true, isMainReady: () => true }, on() {},
+      chat: { list: async () => list, getMessages: async id => {
+        reads.push(id);
+        if (id !== "40@c.us") throw new Error("unavailable");
+        return [msg(WATERMARK + 1000, id)];
+      } },
+    },
+  };
+  root.window = root; root.globalThis = root;
+  launch(root);
+  await new Promise(resolve => setImmediate(resolve));
+  root.__wrGapMark();
+  list = Array.from({ length: 41 }, (_, i) => ({ id: `${i}@c.us`, t: WATERMARK + 1000 }));
+  now += 121_000;
+  await root.__wrGapSweep();
+  await root.__wrGapSweep();
+  assert.ok(reads.includes("40@c.us"));
+  assert.equal(root.__wrGapInspect().pending, true);
+  assert.equal(reports.length, 0);
+});
+
+function reconnectFixture(storage = new Map(), start = WATERMARK + 5000, identity = null) {
+  let now = start, online = true, latest = WATERMARK, unread = 0, messages = [], read;
+  class ClockDate extends Date { static now() { return now; } }
+  const reports = [];
+  let report = async args => { reports.push(args); };
+  const root = {
+    location: { origin: "https://web.whatsapp.com" }, Date: ClockDate, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval() {}, addEventListener() {},
+    __TAURI__: { core: { invoke: async (command, args) => { if (command === "gap_recovery_report") await report(args); } } },
+    WPP: {
+      conn: { isOnline: () => online, isMainReady: () => true }, on() {},
+      chat: {
+        list: async () => [{ id: "111@c.us", t: latest, unreadCount: unread, formattedTitle: "Ana" }],
+        getMessages: () => read ? read() : Promise.resolve(messages),
+      },
+    },
+  };
+  if (identity) root.__wrScheduleIdentity = identity;
+  root.window = root; root.globalThis = root;
+  launch(root);
+  return { root, reports, storage, advance: ms => { now += ms; }, time: () => now,
+    online: value => { online = value; }, unread: value => { unread = value; }, history: (at, rows) => { latest = at; messages = rows; },
+    read: fn => { read = fn; }, report: fn => { report = fn; } };
+}
+
+test("a login change on the same connection isolates pending recovery and saved baselines", async () => {
+  let identity = "111@c.us", release;
+  const f = reconnectFixture(new Map(), WATERMARK + 5000, () => identity);
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  f.read(() => new Promise(resolve => { release = resolve; }));
+  const oldSweep = f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  identity = "222@c.us";
+  release([msg(WATERMARK + 1000, "Ana")]);
+  await oldSweep;
+  assert.equal(f.reports.length, 0);
+  assert.equal(f.root.__wrGapInspect().pending, false);
+  assert.equal(f.root.__wrGapInspect().watermark, 0);
+  assert.equal(JSON.parse(f.storage.get("__wr_gap:111@c.us")).pending, true);
+
+  identity = "111@c.us";
+  f.read(() => Promise.resolve([msg(WATERMARK + 1000, "Ana")]));
+  await f.root.__wrGapSweep();
+  assert.equal(f.root.__wrGapInspect().pending, true);
+  assert.equal(f.root.__wrGapInspect().floor, WATERMARK);
+  f.advance(46_000);
+  await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 1);
+  assert.equal(f.reports[0].chats[0].count, 1);
+});
+
+test("recovery waits for a verified login and does not reuse an unscoped legacy baseline", async () => {
+  let identity = "";
+  const storage = new Map([["__wr_gap", JSON.stringify({ watermark: WATERMARK, floor: WATERMARK, pending: true, gapStart: WATERMARK + 1 })]]);
+  const f = reconnectFixture(storage, WATERMARK + 5000, () => identity);
+  await new Promise(resolve => setImmediate(resolve));
+  await f.root.__wrGapSweep();
+  assert.equal(f.reports.length, 0);
+  identity = "222@c.us";
+  await f.root.__wrGapSweep();
+  assert.equal(f.root.__wrGapInspect().pending, false);
+  assert.equal(f.root.__wrGapInspect().watermark, 0);
+  assert.equal(f.reports.length, 0);
+});
+
+test("a temporary authentication loss preserves the same login's pending gap", async () => {
+  let identity = "111@c.us";
+  const f = reconnectFixture(new Map(), WATERMARK + 5000, () => identity);
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  identity = "";
+  await f.root.__wrGapSweep();
+  assert.equal(f.root.__wrGapInspect().pending, true);
+  identity = "111@c.us";
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  await f.root.__wrGapSweep();
+  f.advance(46_000);
+  await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 1);
+  assert.equal(f.root.__wrGapInspect().pending, false);
+});
+
+test("a late report from an old login cannot update the new login's recovery state", async () => {
+  let identity = "111@c.us", finishReport;
+  const f = reconnectFixture(new Map(), WATERMARK + 5000, () => identity);
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  f.report(args => { f.reports.push(args); return new Promise(resolve => { finishReport = resolve; }); });
+  await f.root.__wrGapSweep();
+  f.advance(46_000);
+  await f.root.__wrGapSweep();
+  assert.equal(f.reports.length, 1);
+  identity = "222@c.us";
+  await f.root.__wrGapSweep();
+  finishReport();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.root.__wrGapInspect().pending, false);
+  assert.equal(f.root.__wrGapInspect().watermark, 0);
+  assert.equal(JSON.parse(f.storage.get("__wr_gap:111@c.us")).pending, true);
+});
+
+test("failed and malformed chat reads keep the gap open until history can be read", async () => {
+  for (const failedRead of [() => Promise.reject(new Error("unavailable")), () => Promise.resolve(null)]) {
+    const f = reconnectFixture();
+    await new Promise(resolve => setImmediate(resolve));
+    f.root.__wrGapMark();
+    f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+    f.read(failedRead);
+    await f.root.__wrGapSweep();
+    f.advance(121_000);
+    await f.root.__wrGapSweep();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.root.__wrGapInspect().pending, true);
+    assert.equal(f.reports.length, 0);
+
+    f.read(() => Promise.resolve([msg(WATERMARK + 1000, "Ana")]));
+    await f.root.__wrGapSweep();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(f.reports.length, 1);
+    assert.equal(f.reports[0].chats[0].count, 1);
+    assert.equal(f.root.__wrGapInspect().pending, false);
+  }
+});
+
+test("a second disconnect invalidates an in-flight history sweep and restarts catch-up", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  let finishRead;
+  f.read(() => new Promise(resolve => { finishRead = resolve; }));
+  const oldSweep = f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  f.advance(130_000); f.online(false); f.root.__wrGapMark();
+  finishRead([msg(WATERMARK + 1000, "Ana")]);
+  await oldSweep;
+  assert.equal(f.root.__wrGapInspect().pending, true, "the obsolete sweep cannot close the gap");
+  assert.equal(f.root.__wrGapInspect().floor, WATERMARK, "the original recovery floor is preserved");
+  assert.equal(f.reports.length, 0);
+  f.online(true); f.read(null);
+  f.history(WATERMARK + 2000, [msg(WATERMARK + 2000, "Ana"), msg(WATERMARK + 1000, "Ana")]);
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 1);
+  assert.equal(f.reports[0].chats[0].count, 2);
+});
+
+test("a disconnect while a report is in flight retains a new gap", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  let finishReport;
+  f.report(args => { f.reports.push(args); return new Promise(resolve => { finishReport = resolve; }); });
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  assert.equal(f.reports.length, 1);
+  f.advance(1000); f.online(false); f.root.__wrGapMark();
+  const secondDrop = f.time();
+  finishReport(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.root.__wrGapInspect().pending, true, "the old report cannot clear the new outage");
+  assert.equal(f.root.__wrGapInspect().floor, WATERMARK);
+  assert.equal(f.root.__wrGapInspect().gapStart, secondDrop, "the next report gets a distinct scope");
+  f.online(true);
+  f.report(async args => { f.reports.push(args); });
+  f.history(WATERMARK + 2000, [msg(WATERMARK + 2000, "Ana"), msg(WATERMARK + 1000, "Ana")]);
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 2);
+  assert.equal(f.reports[1].chats[0].count, 1, "the first report's message is not counted again");
+  assert.notEqual(f.reports[0].scope, f.reports[1].scope);
+  assert.equal(f.root.__wrGapInspect().pending, false);
+});
+
+test("overlapping recovery remembers reported IDs across a reload and retains older late history", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  const first = { id: { _serialized: "false_111@c.us_FIRST_333@c.us" }, t: WATERMARK + 2000, notifyName: "Ana" };
+  f.history(WATERMARK + 2000, [first]);
+  let finishReport;
+  f.report(args => { f.reports.push(args); return new Promise(resolve => { finishReport = resolve; }); });
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  f.advance(1000); f.online(false); f.root.__wrGapMark();
+  finishReport(); await new Promise(resolve => setImmediate(resolve));
+  const restored = reconnectFixture(f.storage, f.time());
+  const firstAlias = { ...first, id: { _serialized: "false_111@c.us_FIRST" } };
+  const late = { id: { _serialized: "false_111@c.us_LATE" }, t: WATERMARK + 1000, notifyName: "Ana" };
+  restored.history(WATERMARK + 2000, [firstAlias, late]);
+  await restored.root.__wrGapSweep();
+  restored.advance(46_000); await restored.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(restored.reports.length, 1);
+  assert.equal(restored.reports[0].chats[0].count, 1, "the already-reported alias is excluded but older late history remains");
+  assert.deepEqual(JSON.parse(f.storage.get("__wr_gap:111@c.us")).reported, {}, "reported IDs are cleared when recovery finishes");
+});
+
+test("overlapping provisional reports count only new unread growth", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.unread(2); f.history(WATERMARK + 1000, []);
+  let finishReport;
+  f.report(args => { f.reports.push(args); return new Promise(resolve => { finishReport = resolve; }); });
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  await f.root.__wrGapSweep();
+  assert.equal(f.reports[0].chats[0].count, 2);
+  f.advance(1000); f.online(false); f.root.__wrGapMark();
+  finishReport(); await new Promise(resolve => setImmediate(resolve));
+  f.online(true); f.unread(3);
+  f.report(async args => { f.reports.push(args); });
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 2);
+  assert.equal(f.reports[1].chats[0].count, 1, "the prior unread count is a baseline for the next report");
+});
+
+test("a failed overlapping report does not mark its messages as already reported", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  let rejectReport;
+  f.report(args => { f.reports.push(args); return new Promise((resolve, reject) => { rejectReport = reject; }); });
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  f.online(false); f.root.__wrGapMark();
+  rejectReport(new Error("temporary failure"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(JSON.parse(f.storage.get("__wr_gap:111@c.us")).reported, {});
+  f.online(true);
+  f.report(async args => { f.reports.push(args); });
+  f.history(WATERMARK + 2000, [msg(WATERMARK + 2000, "Ana"), msg(WATERMARK + 1000, "Ana")]);
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 2);
+  assert.equal(f.reports[1].chats[0].count, 2, "both messages remain in the successful report");
+});
+
+test("repeated report failures keep the recovery pending until a later success", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  f.report(async args => { f.reports.push(args); throw new Error("temporary IPC failure"); });
+  await f.root.__wrGapSweep();
+  f.advance(46_000);
+  await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  for (let i = 0; i < 3; i++) {
+    f.advance(70_000);
+    await f.root.__wrGapSweep();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  assert.equal(f.reports.length, 4);
+  assert.equal(f.root.__wrGapInspect().pending, true);
+  assert.equal(f.root.__wrGapInspect().floor, WATERMARK);
+
+  f.report(async args => { f.reports.push(args); });
+  f.advance(70_000);
+  await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 5);
+  assert.equal(f.reports.at(-1).chats[0].count, 1);
+  assert.equal(f.root.__wrGapInspect().pending, false);
+});
+
+test("a report waits until native code has recorded the same login", async () => {
+  let recorded = "222@c.us";
+  const f = reconnectFixture(new Map(), WATERMARK + 5000, () => "111@c.us");
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  f.report(async args => {
+    f.reports.push(args);
+    if (args.identity !== recorded) throw new Error("identity_changed");
+  });
+  await f.root.__wrGapSweep();
+  f.advance(46_000);
+  await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 1);
+  assert.equal(f.reports[0].identity, "111@c.us");
+  assert.equal(f.root.__wrGapInspect().pending, true);
+
+  recorded = "111@c.us";
+  f.advance(5_000);
+  await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 2);
+  assert.equal(f.root.__wrGapInspect().pending, false);
+});
+
+test("recovery stays pending while native notification submission is unfinished", async () => {
+  const f = reconnectFixture();
+  let complete;
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  f.report(args => { f.reports.push(args); return new Promise(resolve => { complete = resolve; }); });
+  await f.root.__wrGapSweep();
+  f.advance(46_000);
+  await f.root.__wrGapSweep();
+  assert.equal(f.reports.length, 1);
+  assert.equal(f.root.__wrGapInspect().pending, true);
+  complete();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.root.__wrGapInspect().pending, false);
+});
+
+test("a late healthy chat-list snapshot cannot replace a newer unread baseline", async () => {
+  class ClockDate extends Date { static now() { return WATERMARK + 5000; } }
+  const storage = new Map(), pendingLists = [];
+  let interval, reads = 0;
+  const root = {
+    location: { origin: "https://web.whatsapp.com" }, Date: ClockDate, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval: fn => { interval = fn; }, addEventListener() {},
+    __TAURI__: { core: { invoke: async () => {} } },
+    WPP: {
+      conn: { isOnline: () => true, isMainReady: () => true }, on() {},
+      chat: { list: () => ++reads === 1 ? Promise.resolve([{ id: "111@c.us", t: WATERMARK }])
+        : new Promise(resolve => pendingLists.push(resolve)) },
+    },
+  };
+  root.window = root; root.globalThis = root;
+  launch(root);
+  await new Promise(resolve => setImmediate(resolve));
+  interval(); interval();
+  pendingLists[1]([{ id: "111@c.us", t: WATERMARK + 2000, unreadCount: 3 }]);
+  await new Promise(resolve => setImmediate(resolve));
+  pendingLists[0]([{ id: "111@c.us", t: WATERMARK + 1000, unreadCount: 1 }]);
+  await new Promise(resolve => setImmediate(resolve));
+  const saved = JSON.parse(storage.get("__wr_gap:111@c.us"));
+  assert.equal(saved.watermark, WATERMARK + 2000);
+  assert.equal(saved.unread["111@c.us"], 3, "the old response must not lower the unread baseline");
+});
+
+test("a healthy snapshot from a replaced connection cannot establish a baseline", async () => {
+  let finish, interval;
+  const storage = new Map();
+  const root = {
+    location: { origin: "https://web.whatsapp.com" }, Date, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval: fn => { interval = fn; }, addEventListener() {},
+    __TAURI__: { core: { invoke: async () => {} } },
+    WPP: { conn: { isOnline: () => true, isMainReady: () => true }, on() {},
+      chat: { list: () => new Promise(resolve => { finish = resolve; }) } },
+  };
+  root.window = root; root.globalThis = root;
+  launch(root);
+  root.WPP = { conn: { isOnline: () => true, isMainReady: () => true }, on() {},
+    chat: { list: async () => [{ id: "111@c.us", t: WATERMARK }] } };
+  finish([{ id: "111@c.us", t: WATERMARK + 5000, unreadCount: 8 }]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.__wrGapInspect().watermark, 0);
+  interval(); await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.__wrGapInspect().watermark, WATERMARK);
+});
+
+test("connection replacement starts a gap and ignores old connection events", async () => {
+  let interval;
+  const oldEvents = {}, nextEvents = {}, storage = new Map();
+  class ClockDate extends Date { static now() { return WATERMARK + 5000; } }
+  const makeWpp = events => ({ conn: { isOnline: () => true, isMainReady: () => true },
+    on(name, fn) { (events[name] ||= []).push(fn); },
+    chat: { list: async () => [{ id: "111@c.us", t: WATERMARK }] } });
+  const root = { location: { origin: "https://web.whatsapp.com" }, Date: ClockDate, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval: fn => { interval = fn; }, addEventListener() {},
+    __TAURI__: { core: { invoke: async () => {} } }, WPP: makeWpp(oldEvents),
+  };
+  root.window = root; root.globalThis = root;
+  launch(root);
+  await new Promise(resolve => setImmediate(resolve));
+  root.WPP = makeWpp(nextEvents);
+  interval();
+  assert.equal(root.__wrGapInspect().pending, true);
+  assert.equal(root.__wrGapInspect().floor, WATERMARK);
+  oldEvents['chat.new_message'][0]({ id: 'false_111@c.us_OLD', t: WATERMARK + 2000 });
+  assert.equal(root.__wrGapInspect().watermark, WATERMARK, "an old event cannot advance the watermark");
+  nextEvents['chat.new_message'][0]({ id: 'false_111@c.us_NEW', t: WATERMARK + 1000 });
+  assert.equal(root.__wrGapInspect().watermark, WATERMARK + 1000);
+  interval();
+  assert.equal(nextEvents['chat.new_message'].length, 1);
+});
+
+test("an in-flight sweep from a replaced connection cannot report or close the gap", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  let finishRead;
+  f.read(() => new Promise(resolve => { finishRead = resolve; }));
+  const old = f.root.__wrGapSweep();
+  await Promise.resolve(); await Promise.resolve();
+  const previous = f.root.WPP;
+  f.root.WPP = { ...previous, chat: { ...previous.chat, getMessages: async () => [msg(WATERMARK + 1000, "Ana")] } };
+  f.advance(130_000);
+  finishRead([msg(WATERMARK + 1000, "Ana")]);
+  await old;
+  assert.equal(f.reports.length, 0);
+  assert.equal(f.root.__wrGapInspect().pending, true);
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 1, "the replacement can complete recovery");
+});
+
+test("a report finishing after a connection swap keeps the new gap pending", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 1000, [msg(WATERMARK + 1000, "Ana")]);
+  let finishReport;
+  f.report(() => new Promise(resolve => { finishReport = resolve; }));
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  const previous = f.root.WPP;
+  f.root.WPP = { ...previous, chat: { ...previous.chat } };
+  finishReport();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.root.__wrGapInspect().pending, true);
+  assert.equal(f.root.__wrGapInspect().floor, WATERMARK);
+});
+
+test("invalid chat lists neither erase a healthy baseline nor close a pending recovery", async () => {
+  let now = WATERMARK + 5000;
+  let list = [{ id: "111@c.us", t: WATERMARK, unreadCount: 2 }];
+  let interval;
+  class ClockDate extends Date { static now() { return now; } }
+  const storage = new Map(), reports = [];
+  const root = {
+    location: { origin: "https://web.whatsapp.com" }, Date: ClockDate, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: () => 1, clearTimeout() {}, setInterval: fn => { interval = fn; }, addEventListener() {},
+    __TAURI__: { core: { invoke: async (command, args) => { if (command === "gap_recovery_report") reports.push(args); } } },
+    WPP: {
+      conn: { isOnline: () => true, isMainReady: () => true }, on() {},
+      chat: { list: async () => list, getMessages: async () => [msg(WATERMARK + 1000, "Ana")] },
+    },
+  };
+  root.window = root; root.globalThis = root;
+  launch(root);
+  await new Promise(resolve => setImmediate(resolve));
+  list = null;
+  interval();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(JSON.parse(storage.get("__wr_gap:111@c.us")).unread["111@c.us"], 2);
+  root.__wrGapMark();
+  await root.__wrGapSweep();
+  now += 125_000;
+  await root.__wrGapSweep();
+  assert.equal(root.__wrGapInspect().pending, true, "invalid lists cannot close the gap after the deadline");
+  assert.equal(reports.length, 0);
+  list = [{ id: "111@c.us", t: WATERMARK + 1000, unreadCount: 3 }];
+  await root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reports.length, 1, "a valid later snapshot is recovered");
+  assert.equal(root.__wrGapInspect().pending, false);
+});
+
+test("a stalled chat-list request times out and a later sweep can recover", async () => {
+  let now = WATERMARK + 5000, resolveStalled;
+  class ClockDate extends Date { static now() { return now; } }
+  const storage = new Map(), reports = [], timers = [];
+  let list = () => Promise.resolve([{ id: "111@c.us", t: WATERMARK }]);
+  const root = {
+    location: { origin: "https://web.whatsapp.com" }, Date: ClockDate, Object, Number, String, Promise,
+    localStorage: { getItem: key => storage.get(key), setItem: (key, value) => storage.set(key, value) },
+    setTimeout: (fn, ms) => { const timer = { fn, ms, cleared: false }; timers.push(timer); return timer; },
+    clearTimeout: timer => { timer.cleared = true; }, setInterval() {}, addEventListener() {},
+    __TAURI__: { core: { invoke: async (command, args) => { if (command === "gap_recovery_report") reports.push(args); } } },
+    WPP: {
+      conn: { isOnline: () => true, isMainReady: () => true }, on() {},
+      chat: { list: () => list(), getMessages: async () => [msg(WATERMARK + 1000, "Ana")] },
+    },
+  };
+  root.window = root; root.globalThis = root;
+  launch(root);
+  await new Promise(resolve => setImmediate(resolve));
+  root.__wrGapMark();
+  list = () => new Promise(resolve => { resolveStalled = resolve; });
+  const pending = root.__wrGapSweep();
+  const deadline = timers.find(timer => !timer.cleared && timer.ms === 4000);
+  assert.ok(deadline);
+  deadline.fn();
+  await pending;
+  assert.equal(root.__wrGapInspect().pending, true);
+  resolveStalled([]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(root.__wrGapInspect().pending, true, "the late result cannot close the gap");
+  list = () => Promise.resolve([{ id: "111@c.us", t: WATERMARK + 1000 }]);
+  now += 125_000;
+  await root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reports.length, 1);
+  assert.equal(root.__wrGapInspect().pending, false);
 });
 
 test("messages already read replace a count taken from the unread badge", () => {

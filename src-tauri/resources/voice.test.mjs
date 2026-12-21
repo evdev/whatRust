@@ -245,6 +245,20 @@ assert(
   captured && captured.id === id && captured.summary === "- buy milk\n- call Sam" && captured.transcript === "olá",
   "Add to To-Do sends the summary and the voice note"
 );
+let currentVoiceIdentity = "111@c.us";
+globalThis.__wrMediaAccountIdentity = () => currentVoiceIdentity;
+const scopedRow = new El("div");
+scopedRow.setAttribute("data-id", id);
+api.renderBox(scopedRow, { id, status: "ready", text: "hello", summary: "- follow up" }, { translate: false });
+const scopedAdd = scopedRow.querySelector("[data-wr-voice]").children.find(child => child.tagName === "button");
+captured = null;
+scopedAdd.listeners.click.forEach(fn => fn({ stopPropagation() {} }));
+assert(captured && captured.summary === "- follow up", "a current voice card can add its summary");
+captured = null;
+currentVoiceIdentity = "222@c.us";
+scopedAdd.listeners.click.forEach(fn => fn({ stopPropagation() {} }));
+assert(!captured, "a stale voice card cannot add a summary after an account switch");
+delete globalThis.__wrMediaAccountIdentity;
 api.renderBox(row, { id, status: "ready", text: "olá", summary: "" }, { translate: true });
 assert(
   !row.querySelector("[data-wr-voice]").children.some((child) => child.textContent === "Add to To-Do"),
@@ -343,6 +357,7 @@ const savedId = "false_123@c.us_SAVED";
 const newId = "false_456@c.us_NEW";
 const sentId = "true_456@c.us_SENT";
 let finishSummary;
+let incomingMonitor;
 const summaryResult = new Promise(resolve => { finishSummary = resolve; });
 const live = {
   location: { origin: "https://web.whatsapp.com" },
@@ -357,7 +372,7 @@ const live = {
     if (cmd === "transcribe_voice") return { id: newId, status: "ready", text: "new" };
     if (cmd === "summarize_voice") return summaryResult;
   } } },
-  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
+  setInterval: (fn, ms) => { if (ms === 5000) incomingMonitor = fn; return 1; }, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {},
   Blob, Uint8Array, TextEncoder, Promise,
 };
 live.window = live;
@@ -389,6 +404,18 @@ assert(firstSummary === secondSummary, "repeated requests share the same voice s
 assert(calls.filter(([cmd]) => cmd === "summarize_voice").length === 1, "only one summary request reaches the backend");
 finishSummary({ summary: "saved point" });
 assert(await firstSummary === "saved point", "the live voice summary returns its result");
+const oldVoiceListener = listeners["chat.new_message"], firstWpp = live.WPP;
+const replacementListeners = {}, registrationCount = [];
+live.WPP = { ...firstWpp, on(event, fn) { registrationCount.push(event); replacementListeners[event] = fn; } };
+incomingMonitor();
+incomingMonitor();
+const replacementId = "false_456@c.us_NEWCONNECTION";
+replacementListeners["chat.new_message"]({ id: replacementId, type: "ptt" });
+oldVoiceListener({ id: "false_456@c.us_OLDCONNECTION", type: "ptt" });
+for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
+assert(registrationCount.length === 1, "a replacement WhatsApp object receives one live voice listener");
+assert(calls.some(([cmd, noteId]) => cmd === "voice_lookup" && noteId === replacementId), "new connection voice notes are processed");
+assert(!calls.some(([cmd, noteId]) => cmd === "voice_lookup" && noteId === "false_456@c.us_OLDCONNECTION"), "events from the old connection are ignored");
 let replacementTimers = 0;
 live.setTimeout = () => { replacementTimers++; return 1; };
 live.__whatrustVoicePrefs({ enabled: true, replace_original: true });
@@ -457,6 +484,113 @@ pendingDownloads["false_123@c.us_BUSY1"](new Blob(["audio"]));
 for (let n = 0; n < 8; n++) await new Promise(resolve => setImmediate(resolve));
 assert(queuedDownloads.filter(id => id === queuedTarget).length === 1, "repeated retry clicks download the note only once");
 assert(queuedLive.__whatrustAudioSmoke.view(queuedTarget).text === "recognized", "the queued retry displays its new transcript");
+
+// A pending download must not cross a disabled/re-enabled setting or a session change.
+const interruptedListeners = {}, interruptedDownloads = {}, interruptedCalls = [];
+let interruptedIdentity = "111@c.us";
+const interruptedLive = {
+  location: { origin: "https://web.whatsapp.com" },
+  __WHATRUST_AUDIO_SMOKE: true,
+  document: { createElement: tag => new El(tag), querySelectorAll: () => [] },
+  __wrMediaAccountIdentity: () => interruptedIdentity,
+  WPP: { isReady: true, on: (event, fn) => { interruptedListeners[event] = fn; }, chat: {
+    getMessageById: async () => null,
+    downloadMedia: id => new Promise(resolve => { interruptedDownloads[id] = resolve; }),
+  } },
+  __TAURI__: { core: { invoke: async (cmd, args) => {
+    interruptedCalls.push(cmd);
+    if (cmd === "voice_prefs") return { enabled: true, video: true };
+    if (cmd === "voice_lookup") return { id: args.id, status: "missing" };
+    return { status: "ready", text: "transcribed" };
+  } } },
+  setInterval: () => 1, clearInterval() {}, setTimeout: () => 1, clearTimeout() {},
+  Blob, Uint8Array, TextEncoder, Promise,
+};
+interruptedLive.window = interruptedLive;
+runInNewContext(source, interruptedLive);
+await new Promise(resolve => setImmediate(resolve));
+const interruptedVoice = "false_123@c.us_INTERRUPTEDVOICE";
+const secondInterruptedVoice = "false_123@c.us_INTERRUPTEDSECOND";
+const queuedInterruptedVoice = "false_123@c.us_INTERRUPTEDQUEUED";
+const interruptedVideo = "false_123@c.us_INTERRUPTEDVIDEO";
+interruptedListeners["chat.new_message"]({ id: interruptedVoice, type: "ptt" });
+interruptedListeners["chat.new_message"]({ id: secondInterruptedVoice, type: "ptt" });
+interruptedListeners["chat.new_message"]({ id: queuedInterruptedVoice, type: "ptt" });
+interruptedLive.__whatrustVideoTranscribe(interruptedVideo);
+for (let n = 0; n < 4; n++) await new Promise(resolve => setImmediate(resolve));
+assert(!interruptedDownloads[queuedInterruptedVoice], "the third voice waits for a queue slot");
+interruptedLive.__whatrustVoicePrefs({ enabled: false, video: false });
+interruptedLive.__whatrustVoicePrefs({ enabled: true, video: true });
+interruptedDownloads[interruptedVoice](new Blob(["old voice"]));
+interruptedDownloads[secondInterruptedVoice](new Blob(["old voice 2"]));
+interruptedDownloads[interruptedVideo](new Blob(["old video"]));
+for (let n = 0; n < 5; n++) await new Promise(resolve => setImmediate(resolve));
+assert(!interruptedCalls.includes("transcribe_voice") && !interruptedCalls.includes("transcribe_video"), "downloads begun before disabling are not submitted after re-enabling");
+assert(!interruptedDownloads[queuedInterruptedVoice], "a voice queued before disabling does not start under the replacement settings");
+const changedIdentityVoice = "false_123@c.us_CHANGEDIDENTITY";
+interruptedListeners["chat.new_message"]({ id: changedIdentityVoice, type: "ptt" });
+for (let n = 0; n < 4; n++) await new Promise(resolve => setImmediate(resolve));
+interruptedIdentity = "222@c.us";
+interruptedDownloads[changedIdentityVoice](new Blob(["old account"]));
+for (let n = 0; n < 5; n++) await new Promise(resolve => setImmediate(resolve));
+assert(!interruptedCalls.includes("transcribe_voice"), "an old account's download is not submitted after identity changes");
+const currentIdentityVoice = "false_123@c.us_CURRENTIDENTITY";
+interruptedListeners["chat.new_message"]({ id: currentIdentityVoice, type: "ptt" });
+for (let n = 0; n < 4; n++) await new Promise(resolve => setImmediate(resolve));
+interruptedDownloads[currentIdentityVoice](new Blob(["new account"]));
+for (let n = 0; n < 5; n++) await new Promise(resolve => setImmediate(resolve));
+assert(interruptedCalls.includes("transcribe_voice"), "a new account can still submit its own voice note");
+interruptedLive.WPP.chat.downloadMedia = () => { throw new Error("download unavailable"); };
+const failedVoice = "false_123@c.us_SYNCFAILVOICE";
+const failedVideo = "false_123@c.us_SYNCFAILVIDEO";
+interruptedListeners["chat.new_message"]({ id: failedVoice, type: "ptt" });
+interruptedLive.__whatrustVideoTranscribe(failedVideo);
+for (let n = 0; n < 5; n++) await new Promise(resolve => setImmediate(resolve));
+assert(interruptedLive.__whatrustAudioSmoke.view(failedVoice)?.status === "error", "a synchronous voice download failure exits the loading state");
+assert(interruptedLive.__whatrustAudioSmoke.view(failedVideo)?.status === "error", "a synchronous video download failure exits the loading state");
+const lookupScopeId = "false_123@c.us_LOOKUPSCOPE";
+const lookupResolves = [];
+interruptedLive.__TAURI__.core.invoke = (cmd, args) => {
+  if (cmd === "voice_lookup" && args.id === lookupScopeId) return new Promise(resolve => lookupResolves.push(resolve));
+  return Promise.resolve(null);
+};
+interruptedListeners["chat.new_message"]({ id: lookupScopeId, type: "ptt" });
+await new Promise(resolve => setImmediate(resolve));
+interruptedIdentity = "333@c.us";
+interruptedListeners["chat.new_message"]({ id: lookupScopeId, type: "ptt" });
+await new Promise(resolve => setImmediate(resolve));
+assert(lookupResolves.length === 2, "a new account does not reuse an old account's pending lookup");
+lookupResolves[0]({ id: lookupScopeId, status: "ready", text: "old account" });
+await new Promise(resolve => setImmediate(resolve));
+assert(!interruptedLive.__whatrustAudioSmoke.view(lookupScopeId), "an old lookup cannot populate the new account's cache");
+lookupResolves[1]({ id: lookupScopeId, status: "ready", text: "new account" });
+await new Promise(resolve => setImmediate(resolve));
+assert(interruptedLive.__whatrustAudioSmoke.view(lookupScopeId).text === "new account", "the new account can show its own transcript");
+const summaryResolves = [];
+interruptedLive.__TAURI__.core.invoke = (cmd, args) => {
+  if (cmd === "summarize_voice") return new Promise(resolve => summaryResolves.push(resolve));
+  if (cmd === "voice_lookup") return Promise.resolve({ id: args.id, status: "ready", text: "current transcript" });
+  return Promise.resolve(null);
+};
+const staleSummary = interruptedLive.__whatrustVoiceSummarize(lookupScopeId);
+const staleSummaryRejection = staleSummary.catch(error => error);
+interruptedIdentity = "444@c.us";
+interruptedListeners["chat.new_message"]({ id: lookupScopeId, type: "ptt" });
+await new Promise(resolve => setImmediate(resolve));
+const currentSummary = interruptedLive.__whatrustVoiceSummarize(lookupScopeId);
+assert(summaryResolves.length === 2, "summary requests are scoped to the account");
+summaryResolves[0]({ summary: "old summary" });
+assert((await staleSummaryRejection).message === "account_unavailable", "a stale summary is rejected");
+assert(interruptedLive.__whatrustVoiceSummarize(lookupScopeId) === currentSummary, "old summary cleanup cannot remove the new request");
+summaryResolves[1]({ summary: "new summary" });
+assert(await currentSummary === "new summary", "the current account receives its own summary");
+let releaseOldTranscript;
+interruptedLive.__TAURI__.core.invoke = cmd => cmd === "voice_transcript_text" ? new Promise(resolve => { releaseOldTranscript = resolve; }) : Promise.resolve(null);
+const staleTranscript = interruptedLive.__whatrustVoiceTranscript(lookupScopeId);
+const staleTranscriptRejection = staleTranscript.catch(error => error);
+interruptedIdentity = "555@c.us";
+releaseOldTranscript("old transcript");
+assert((await staleTranscriptRejection).message === "account_unavailable", "a saved transcript cannot cross accounts");
 
 // A stored voice note can be shown in replacement mode without enabling the
 // transcription watcher or invoking the provider-backed voice lookup.
@@ -583,6 +717,36 @@ finishSavedVoice({ id: lateVoiceId, status: "ready", text: "hola" });
 await new Promise(resolve => setImmediate(resolve));
 assert(storedCalls.filter(cmd => cmd === "voice_saved_view").length === readsBefore + 1, "recycled views share one saved voice read");
 assert(latestVoiceRow.querySelector("[data-wr-voice]") && !firstVoiceRow.querySelector("[data-wr-voice]"), "the saved voice read paints the most recent row");
+let storedIdentity = "111@c.us";
+storedLive.__wrMediaAccountIdentity = () => storedIdentity;
+const scopedVoiceId = "false_123@c.us_SCOPEDSTORED";
+const scopedVoiceRow = new El("div");
+scopedVoiceRow.setAttribute("data-id", scopedVoiceId);
+const scopedReads = [];
+readStoredVoice = () => new Promise(resolve => scopedReads.push(resolve));
+storedLive.__whatrustShowStoredVoice(scopedVoiceId, scopedVoiceRow, true);
+storedIdentity = "222@c.us";
+storedLive.__whatrustShowStoredVoice(scopedVoiceId, scopedVoiceRow, true);
+assert(scopedReads.length === 2, "saved reads are separated by account");
+scopedReads[0]({ id: scopedVoiceId, status: "ready", text: "old account" });
+await new Promise(resolve => setImmediate(resolve));
+assert(!scopedVoiceRow.querySelector("[data-wr-voice]"), "a saved transcript from the old account cannot paint after switching");
+scopedReads[1]({ id: scopedVoiceId, status: "ready", text: "new account" });
+await new Promise(resolve => setImmediate(resolve));
+assert(scopedVoiceRow.querySelector("[data-wr-voice]"), "the new account's saved transcript can paint");
+const lockedReadId = "false_123@c.us_LOCKEDSTORED";
+const lockedReadRow = new El("div");
+lockedReadRow.setAttribute("data-id", lockedReadId);
+let releaseLockedRead;
+readStoredVoice = () => new Promise(resolve => { releaseLockedRead = resolve; });
+storedLive.__whatrustShowStoredVoice(lockedReadId, lockedReadRow, true);
+storedLive.__whatrustLocked = true;
+storedLive.__whatrustVoicePrefs({ enabled: false });
+storedLive.__whatrustLocked = false;
+storedLive.__whatrustVoicePrefs({ enabled: false });
+releaseLockedRead({ id: lockedReadId, status: "ready", text: "before lock" });
+await new Promise(resolve => setImmediate(resolve));
+assert(!lockedReadRow.querySelector("[data-wr-voice]"), "a saved read from before locking cannot paint after unlock");
 
 // Simulate an upgrade relaunch where registration, settings IPC, and the DOM
 // observer each fail once. A retry must recover without a second app restart.
@@ -680,6 +844,30 @@ stalledListeners["chat.new_message"]({ id: "false_456@c.us_DISABLED", type: "ptt
 await new Promise((resolve) => setImmediate(resolve));
 assert(stalledRequests === 2, "a stalled preferences request is retried");
 assert(!stalledCalls.includes("voice_lookup"), "a late response cannot re-enable transcription after settings say it is disabled");
+
+let finishPrefs, oldIncoming, reconnectMonitor;
+const beforePrefsCalls = [];
+const beforePrefs = {
+  location: { origin: "https://web.whatsapp.com" },
+  WPP: { isReady: true, on(_event, fn) { oldIncoming = fn; }, chat: {
+    getMessageById: async () => null, downloadMedia: async () => new Blob(["audio"]),
+  } },
+  __TAURI__: { core: { invoke(cmd) {
+    beforePrefsCalls.push(cmd);
+    if (cmd === "voice_prefs") return new Promise(resolve => { finishPrefs = resolve; });
+    return Promise.resolve({ status: "missing" });
+  } } },
+  setInterval(fn, ms) { if (ms === 5000) reconnectMonitor = fn; return 1; }, clearInterval() {},
+  setTimeout: () => 1, clearTimeout() {}, Blob, Uint8Array, TextEncoder, Promise,
+};
+beforePrefs.window = beforePrefs;
+runInNewContext(source, beforePrefs);
+oldIncoming({ id: "false_456@c.us_BEFOREPREFS", type: "ptt" });
+beforePrefs.WPP = { ...beforePrefs.WPP, on() {} };
+reconnectMonitor();
+finishPrefs({ enabled: true });
+for (let n = 0; n < 3; n++) await new Promise(resolve => setImmediate(resolve));
+assert(!beforePrefsCalls.includes("voice_lookup"), "queued events from a replaced connection are not transcribed when preferences load");
 // A lookup can fail while WhatsApp is still hydrating the selected message.
 // The menu request should retry rather than wait indefinitely.
 let retryClock = 0;

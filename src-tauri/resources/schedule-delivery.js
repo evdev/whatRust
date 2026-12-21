@@ -7,9 +7,12 @@
   var root = typeof window !== "undefined" ? window : globalThis;
   if (!root.__WHATRUST_TEST && (!root.location || root.location.origin !== "https://web.whatsapp.com")) return;
   if (root.__wrScheduleDeliver) return;
-  var session = root.crypto.randomUUID();
-  var started = false, locked = root.__whatrustLocked !== false, alive = true, busy = false;
-  var reporting = false, reportAgain = false, authBlocked = false;
+  var sessionBase = root.crypto.randomUUID(), session = sessionBase, sessionRevision = 0;
+  var connection = root.WPP || null, connectionModel = read(function () { return root.WPP.conn; }) || null, connectionSeen = !!connection;
+  var subscriptions = new WeakMap();
+  var locked = root.__whatrustLocked !== false, alive = true, busy = false;
+  var reporting = false, reportAgain = false, reportRetry = null, authBlocked = false, blockedAuthConnection = null;
+  var observedState = null, readinessLosses = 0, reportedLosses = 0;
   var used = new Set(), lastReport = "", epoch = 0;
   var CHUNK = 256 * 1024, MAX_FILE = 100 * 1024 * 1024, TOKEN_CAP = 1024;
   function invoke(cmd, args) { return root.__TAURI__.core.invoke(cmd, args); }
@@ -17,7 +20,7 @@
     if (!value) return "";
     return typeof value === "string" ? value : value._serialized || String(value);
   }
-  var observedSocket = null, observedStream = null, diagnostics = new Set(), lastDiagnostic = "";
+  var observedModelConnection = null, observedSocket = null, observedStream = null, diagnostics = new Set(), lastDiagnostic = "";
   function read(fn) { try { return fn(); } catch (_) { return undefined; } }
   function socketValue(value, enumName, name) {
     var enums = read(function () { return root.WPP.whatsapp.enums[enumName]; });
@@ -32,14 +35,35 @@
       var sock = socket(), value = sock && sock.state;
       if (socketValue(value, "SOCKET_STATE", "UNPAIRED") || socketValue(value, "SOCKET_STATE", "UNPAIRED_IDLE")) return null;
       // Always the phone WID; never switch to LID when it later becomes known.
-      var id = wid(root.WPP.conn.getMyUserWid());
-      var m = /^(\d+)(?::\d+)?@(c\.us|s\.whatsapp\.net)$/.exec(id);
-      return m ? m[1] + "@c.us" : null;
+      for (var method of ["getMyUserWid", "getMyUserId"]) {
+        var id = wid(read(function () { return root.WPP.conn[method](); }));
+        var m = /^(\d+)(?::\d+)?@(c\.us|s\.whatsapp\.net)$/.exec(id);
+        if (m) return m[1] + "@c.us";
+      }
+      return null;
     } catch (_) { return null; }
   }
+  root.__wrScheduleIdentity = identity;
   function state() {
+    var currentConnection = root.WPP || null;
+    var currentModel = read(function () { return root.WPP.conn; }) || null;
+    if (connection !== currentConnection || connectionModel !== currentModel) {
+      connection = currentConnection;
+      connectionModel = currentModel;
+      epoch++;
+      if (connectionSeen) session = sessionBase + "-" + (++sessionRevision);
+      if (currentConnection) connectionSeen = true;
+    }
     var nowLocked = root.__whatrustLocked !== false;
     if (locked !== nowLocked) { locked = nowLocked; epoch++; }
+    // A newly created connection may already be authenticated before its
+    // listeners are attached. Keep the logout latch for the old model (even
+    // if the WPP wrapper is replaced), but do not carry it to a distinct one.
+    var authConnection = currentModel;
+    if (authBlocked && blockedAuthConnection && authConnection && authConnection !== blockedAuthConnection) {
+      authBlocked = false;
+      blockedAuthConnection = null;
+    }
     var id = identity(), stream = streamData(), sock = socket();
     var socketState = read(function () { return sock.state; });
     var socketStream = read(function () { return sock.stream; });
@@ -74,54 +98,94 @@
     try { Promise.resolve(invoke("dlog", { msg: "scheduler readiness: " + lastDiagnostic })).catch(function () {}); } catch (_) {}
   }
   function observeModels() {
-    var sock = socket(), stream = read(function () { return root.WPP.whatsapp.Stream; });
-    function changed() { epoch++; report(); }
+    var wpp = root.WPP, sock = socket(), stream = read(function () { return root.WPP.whatsapp.Stream; });
+    if (observedModelConnection !== wpp) {
+      observedModelConnection = wpp;
+      observedSocket = null;
+      observedStream = null;
+    }
+    function changed(model, current) { return function () {
+      if (root.WPP !== wpp || current() !== model) return;
+      epoch++; report();
+    }; }
     if (sock && sock !== observedSocket && typeof sock.on === "function") {
       observedSocket = sock;
-      sock.on("change:state", changed); sock.on("change:stream", changed);
+      var socketChanged = changed(sock, socket);
+      sock.on("change:state", socketChanged); sock.on("change:stream", socketChanged);
     }
     if (stream && stream !== observedStream && typeof stream.on === "function") {
       observedStream = stream;
-      stream.on("change:mode", changed); stream.on("change:info", changed);
+      var streamChanged = changed(stream, function () { return read(function () { return root.WPP.whatsapp.Stream; }); });
+      stream.on("change:mode", streamChanged); stream.on("change:info", streamChanged);
     }
   }
   async function report(force) {
-    if (reporting) { reportAgain = reportAgain || force === true; return; }
     observeModels();
-    var s = state(), key = JSON.stringify(s);
+    var current = state(), currentKey = JSON.stringify(current);
+    if (observedState && (current.identity !== observedState.identity || current.session_id !== observedState.session_id) &&
+        typeof root.__wrScheduleScopeChanged === "function") {
+      try { root.__wrScheduleScopeChanged(); } catch (_) {}
+    }
+    if (observedState && observedState.ready &&
+        (!current.ready || current.identity !== observedState.identity || current.session_id !== observedState.session_id)) readinessLosses++;
+    observedState = current;
     diagnose();
-    if (key === lastReport && force !== true) return;
+    if (reporting) { reportAgain = reportAgain || force === true; return; }
+    // Preserve a loss of readiness even if the connection returns while an
+    // earlier report is in flight. Rust must reset its ready-since time
+    // before it can authorize another automatic delivery.
+    var loss = readinessLosses;
+    var s = loss !== reportedLosses && current.ready ?
+      { session_id: current.session_id, identity: current.identity, ready: false } : current;
+    var key = JSON.stringify(s);
+    if (key === lastReport && loss === reportedLosses && force !== true) return;
+    if (reportRetry !== null) { clearTimeout(reportRetry); reportRetry = null; }
     reporting = true;
     lastReport = key;
+    var succeeded = false;
     try {
       await invoke("schedule_report", s);
+      succeeded = true;
+      if (!s.ready) reportedLosses = loss;
       if (typeof root.__wrScheduleChanged === "function") root.__wrScheduleChanged();
-    } catch (_) { if (lastReport === key) lastReport = ""; }
+    } catch (_) {
+      if (lastReport === key) lastReport = "";
+      // A transient IPC failure must not leave Rust with a stale connection
+      // state indefinitely when WhatsApp has no further events to report.
+      if (alive && reportRetry === null) reportRetry = setTimeout(function () {
+        reportRetry = null; report();
+      }, 2000);
+    }
     finally {
       reporting = false;
       var again = reportAgain; reportAgain = false;
-      if (again || JSON.stringify(state()) !== key) report(again);
+      if (again || JSON.stringify(state()) !== currentKey ||
+          (succeeded && (readinessLosses !== reportedLosses || key !== currentKey))) report(again);
     }
   }
   root.__wrScheduleDeliveryRefresh = function (force) {
-    if (!started) root.__wrScheduleDeliveryStart();
+    root.__wrScheduleDeliveryStart();
     return report(force === true);
   };
   root.__wrScheduleDeliveryStart = function () {
-    if (started || !root.WPP || typeof root.WPP.on !== "function") return;
-    started = true;
+    if (!alive || !root.WPP || typeof root.WPP.on !== "function") return;
     var w = root.WPP;
+    var registered = subscriptions.get(w);
+    if (!registered) { registered = new Set(); subscriptions.set(w, registered); }
     ["conn.authenticated", "conn.main_ready", "conn.online", "conn.logout", "conn.require_auth", "conn.stream_mode_changed", "conn.stream_info_changed"].forEach(function (event) {
-      w.on(event, function () {
-        if (event === "conn.logout" || event === "conn.require_auth") authBlocked = true;
-        if (event === "conn.authenticated") authBlocked = false;
+      if (registered.has(event)) return;
+      try { w.on(event, function () {
+        if (root.WPP !== w) return;
+        if (event === "conn.logout" || event === "conn.require_auth") { authBlocked = true; blockedAuthConnection = w.conn || null; }
+        if (event === "conn.authenticated") { authBlocked = false; blockedAuthConnection = null; }
         epoch++; report();
-      });
+      }); registered.add(event); } catch (_) {}
     });
     // Register before the immediate snapshot: these callbacks observe future
     // loader events only. Rebind models as exports become available.
     ["onInjected", "onReady", "onFullReady"].forEach(function (name) {
-      if (typeof w[name] === "function") w[name](function () { epoch++; report(); });
+      if (typeof w[name] !== "function" || registered.has(name)) return;
+      try { w[name](function () { if (root.WPP === w) { epoch++; report(); } }); registered.add(name); } catch (_) {}
     });
     report();
   };
@@ -221,6 +285,7 @@
       if (!allowed(job, generation)) return;
       messageId = wid(await bounded(root.WPP.chat.generateMessageID(chat)));
       if (!keyMatches(messageId, chat)) { messageId = null; outcome = "rejected"; return; }
+      if (!allowed(job, generation)) { messageId = null; return; }
       await bounded(invoke("schedule_delivery_prepare", { token: job.token, message_id: messageId }));
       if (!allowed(job, generation)) return;
       var opts = { messageId: messageId, createChat: false, markIsRead: false, waitForAck: true };
@@ -238,13 +303,18 @@
         sending = root.WPP.chat.sendFileMessage(chat, file, opts);
       }
       var result = await bounded(sending, job.kind === "file" ? 9 * 60 * 1000 : 60000);
-      outcome = evidence(result, messageId);
+      outcome = allowed(job, generation) ? evidence(result, messageId) : "unknown";
     } catch (error) {
       outcome = submitted || job.operation === "reconcile" ? "unknown" : "unavailable";
       if (submitted && job.operation === "send" && preSubmissionError(error, job.kind)) outcome = "rejected";
     }
     finally { busy = false; await finish(); }
   };
-  if (root.addEventListener) root.addEventListener("pagehide", function () { alive = false; epoch++; report(); });
+  if (root.addEventListener) root.addEventListener("pagehide", function () {
+    alive = false; epoch++;
+    if (reportRetry !== null) { clearTimeout(reportRetry); reportRetry = null; }
+    report();
+  });
+  if (typeof root.setInterval === "function") root.setInterval(root.__wrScheduleDeliveryStart, 5000);
   root.__wrScheduleDeliveryStart();
 })();

@@ -180,6 +180,8 @@ function row(id, time, extra) {
 }
 
 const sample = row("false_1@c.us_" + web, "14:05", "0:12");
+sample.clock.style.display = "inline";
+sample.clock.style.width = "auto";
 assert(api.clockSpan(sample.message) === sample.clock, "the message time wins over a voice-note duration");
 api.paint(sample.message);
 api.paint(sample.message);
@@ -322,9 +324,18 @@ assert(floated.clock.style.display === "inline-flex" && floated.clock.style.colu
 api.setEnabled(false);
 api.paint(sample.message);
 assert(sample.message.querySelector("[data-wr-device]") === null, "turning the feature off removes the icon");
+assert(sample.clock.style.display === "inline" && sample.clock.style.width === "auto" && sample.clock.style.columnGap === "", "turning the feature off restores the timestamp's original styles");
 api.paint(corner.message);
 assert(corner.message.querySelector("[data-wr-device-spacer]") === null, "turning the feature off removes the reserved space");
+assert(corner.clock.style.zIndex === "", "turning the feature off restores the original stacking order");
 api.setEnabled(true);
+
+const recycled = row(web, "13:10");
+recycled.clock.style.whiteSpace = "normal";
+api.paint(recycled.message);
+recycled.message.setAttribute("data-id", "2A327AC82CD56D95E087");
+api.paint(recycled.message);
+assert(!recycled.message.querySelector("[data-wr-device]") && recycled.clock.style.whiteSpace === "normal", "an unrecognized recycled message restores its timestamp layout");
 
 const main = new El("div");
 const outer = new El("div");
@@ -353,8 +364,14 @@ const orphan = new El("span");
 orphan.setAttribute("data-wr-device", "android");
 orphanHost.appendChild(orphan);
 main.appendChild(orphanHost);
+const recycledChat = row(web, "12:30");
+recycledChat.clock.style.width = "auto";
+main.appendChild(recycledChat.message);
+api.paint(recycledChat.message);
+recycledChat.message.setAttribute("data-id", "15551212@c.us");
 api.scan();
 assert(orphan.parentNode === null, "a leftover icon outside a message is removed");
+assert(!recycledChat.message.querySelector("[data-wr-device]") && recycledChat.clock.style.width === "auto", "a row recycled into a non-message restores its original layout");
 
 const narrow = row(web, "2:05 PM");
 narrow.clock.textContent = "2:05\u202fPM";

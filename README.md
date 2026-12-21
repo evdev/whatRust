@@ -116,6 +116,8 @@ Right-click a message and choose **Add to To-Do**, **Waiting on them**, or **I o
 
 Open **To-Do** or **Replies** near the account switcher to see what's outstanding and jump back to the message. Each account has its own lists. Reminders can fire while whatRust is in the tray. If the app was closed when a reminder came due, you'll see it next time you open the app.
 
+Daily and weekly reminders follow the computer's local clock. If a daylight saving change skips the selected time, that occurrence moves forward by the size of the clock change; later occurrences return to the selected time.
+
 **Settings → Appearance → Star task and follow-up messages** puts new message-linked tasks and follow-ups in WhatsApp's starred messages. whatRust removes stars it added when those items close.
 
 ### Schedule a message
@@ -128,9 +130,11 @@ Schedules and attachment copies stay on this computer across restarts. whatRust 
 
 Turn on **Allow stand-in** in **Settings → Stand-in**, then enable it from the header of an individual chat. Each chat starts off. You can write general instructions for how you like to reply and add notes for that particular conversation. In each chat, choose an AI reply or a canned reply using the shared default or a custom message. Edit the default in Stand-in settings. Canned replies are sent at most once every two hours per chat; messages arriving during that interval do not trigger a later reply. You can also restrict canned replies in each chat to a daily window in your computer’s local time, including overnight windows. Messages received outside that window are not answered later.
 
-The stand-in can search available chat history and transcripts. It pauses when you reply yourself and can stay quiet and alert you when it isn't sure what to say. You can set a reply delay and hourly limit. Messages it sends are marked in the conversation. If WhatsApp rejects a send, the app shows an error and leaves the incoming message unanswered. When the app starts, it checks for recent replies before answering anything that came in while it was opening.
+Stand-in rules are bound to the WhatsApp login in that profile. If the login changes, the rules are paused until you review each chat's saved instructions and resume it. Rules created before login binding are also paused once for review.
 
-Use the saved provider API key, a signed-in Claude Code, Grok, Codex, or Antigravity CLI, a Hermes service on your private network, or Grok Bot. The CLI options require a native install. Hermes and Grok Bot have per-chat tool access settings. whatRust sends the reply through the linked WhatsApp session. The stand-in runs only while whatRust is open and the computer is awake.
+The stand-in can search available chat history and transcripts. It pauses when you reply yourself and can stay quiet and alert you when it isn't sure what to say. You can set a reply delay and hourly limit. Messages it sends are marked in the conversation. If delivery cannot be confirmed, the stand-in pauses that chat; check the conversation before resuming to avoid sending a duplicate. When the app starts, it checks for recent replies before answering anything that came in while it was opening.
+
+Use the saved provider API key, a signed-in Claude Code, Grok, Codex, or Antigravity CLI, a Hermes service on your private network, or Grok Bot. The CLI options require a native install. For Hermes and Grok Bot, the per-chat tool choices are instructions to the agent, not enforced permissions. Configure tool permissions in the agent itself; it may still use its available tools or act separately. whatRust sends its selected reply through the linked WhatsApp session. The stand-in runs only while whatRust is open and the computer is awake.
 
 ### Accounts, language, and everyday use
 
@@ -176,7 +180,7 @@ The upstream demo shows the app layout, account windows, and privacy blur. [Watc
 
 ## Settings backup
 
-Settings → Appearance can save and restore upstream and fork preferences and the account list. Custom alert sound files, credentials, logins, chats, scheduled messages and transcripts stay on this computer. Restored new accounts require a QR login after restarting. The local download folder, icon and alert sounds stay unchanged.
+Settings → Appearance can save and restore upstream and fork preferences and the account list, including each account's notification switch. If account IDs in a backup already exist locally, choose whether to update those accounts or create separate accounts; matching IDs can refer to different accounts on different computers. Chat summary approval, custom alert sound files, credentials, logins, chats, scheduled messages and transcripts stay on this computer. Restored new accounts require a QR login after restarting. The local download folder, icon and alert sounds stay unchanged.
 
 ## Build from source
 

@@ -8,13 +8,15 @@ const upsell = readFileSync(new URL("./upsell.js", import.meta.url), "utf8");
 const controllerName = "WAWebPipController";
 const rendererName = "WAWebPipFloatingMsgVideoPlayer.react";
 
-function setup({ popupAllowed = true, allowPlayback = true } = {}) {
+function setup({ popupAllowed = true, allowPlayback = true, failPopupSetup = false } = {}) {
   const opened = [];
   const invoked = [];
   const video = { controls: false, localName: "video", currentTime: 0, paused: false };
   const listeners = new Map();
   const popupListeners = new Map();
   const styles = [];
+  const timers = new Map();
+  let timerId = 0;
   let mutates, closed = 0, windowsOpened = 0;
   const host = {
     childElementCount: 0,
@@ -26,6 +28,7 @@ function setup({ popupAllowed = true, allowPlayback = true } = {}) {
     closed: false,
     focus() {},
     addEventListener(type, listener) {
+      if (failPopupSetup) throw new Error("popup is unavailable");
       const previous = popupListeners.get(type);
       popupListeners.set(type, (event) => { previous?.(event); listener(event); });
     },
@@ -45,7 +48,8 @@ function setup({ popupAllowed = true, allowPlayback = true } = {}) {
     window, location: { origin: "https://web.whatsapp.com" },
     document: { documentElement: {} },
     crypto: { getRandomValues: (bytes) => bytes.fill(++windowsOpened) },
-    setTimeout: () => 1, clearTimeout() {},
+    setTimeout: (fn) => { const id = ++timerId; timers.set(id, fn); return id; },
+    clearTimeout: (id) => timers.delete(id),
     MutationObserver: class {
       constructor(callback) { mutates = callback; }
       observe() {}
@@ -79,7 +83,7 @@ function setup({ popupAllowed = true, allowPlayback = true } = {}) {
   }
   const loadMetadata = () => listeners.get("loadedmetadata")({ target: video });
   return { popup, window, opened, invoked, video, host, openPiP, render, mount, register, modules, loadMetadata,
-    popupListeners, styles, listeners, closed: () => closed };
+    popupListeners, styles, listeners, closed: () => closed, timeout: () => { for (const [id, fn] of timers) { timers.delete(id); fn(); } } };
 }
 
 test("message video playback renders into one native pop-out and torn-down playback closes it", () => {
@@ -93,6 +97,8 @@ test("message video playback renders into one native pop-out and torn-down playb
   assert.equal(portal.target, h.host);
   h.mount(1);
   assert.equal(h.video.controls, true);
+  h.timeout();
+  assert.equal(h.closed(), 0, "mounting cancels the loading timeout");
   h.openPiP();
   assert.equal(h.opened.length, 1);
   h.mount(0);
@@ -133,6 +139,28 @@ test("closing a still-loading pop-out cancels its accepted playback", () => {
   assert.equal(h.openPiP(), true);
   h.window.__wrVideoPopoutClosed(h.opened[0][0].slice(-32));
   assert.equal(h.closed(), 1);
+  const props = {};
+  assert.equal(h.render(props), props);
+});
+
+test("a pop-out that never mounts stops accepted playback before closing", () => {
+  const h = setup();
+  h.openPiP();
+  const id = h.opened[0][0].slice(-32);
+  h.timeout();
+  assert.equal(h.closed(), 1);
+  assert.deepEqual(h.invoked, [["close_video_popout", id]]);
+  h.window.__wrVideoPopoutClosed(id);
+  assert.equal(h.closed(), 1);
+});
+
+test("failed pop-out setup releases media interruption before falling back", () => {
+  const h = setup({ failPopupSetup: true });
+  const calls = [];
+  h.window.__wrMediaInterruption = { popoutOpened: () => calls.push("opened"), popoutClosed: () => calls.push("closed") };
+  assert.equal(h.openPiP(), true);
+  assert.deepEqual(calls, ["opened", "closed"]);
+  assert.equal(h.invoked[0][0], "close_video_popout");
   const props = {};
   assert.equal(h.render(props), props);
 });

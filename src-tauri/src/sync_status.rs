@@ -122,7 +122,13 @@ pub struct RecoveredChat {
 
 /// Bound and order a page's report. Pure, so the "the newest conversation
 /// survives the trim" rule is testable without a live webview.
-fn prepare_report(chats: Vec<RecoveredChat>) -> Vec<crate::notify::RecoveredChat> {
+struct PreparedReport {
+    chats: Vec<crate::notify::RecoveredChat>,
+    extra_chats: usize,
+    extra_messages: u64,
+}
+
+fn prepare_report(chats: Vec<RecoveredChat>) -> PreparedReport {
     let mut seen = std::collections::BTreeSet::new();
     let mut out: Vec<crate::notify::RecoveredChat> = chats
         .into_iter()
@@ -145,8 +151,16 @@ fn prepare_report(chats: Vec<RecoveredChat>) -> Vec<crate::notify::RecoveredChat
     // Newest first *before* trimming, so the conversation that moved most
     // recently is never the one the cap drops.
     out.sort_by_key(|chat| std::cmp::Reverse(chat.latest_at));
+    let extra_chats = out.len().saturating_sub(40);
+    let extra_messages = out.iter().skip(40).fold(0u64, |total, chat| {
+        total.saturating_add(u64::from(chat.count))
+    });
     out.truncate(40);
-    out
+    PreparedReport {
+        chats: out,
+        extra_chats,
+        extra_messages,
+    }
 }
 
 /// Messages that arrived while an account's socket was dead, gathered by
@@ -157,33 +171,92 @@ fn prepare_report(chats: Vec<RecoveredChat>) -> Vec<crate::notify::RecoveredChat
 /// does not open those chats: opening them marks them read. One summary is
 /// raised per recovery, not per message.
 #[tauri::command]
-pub fn gap_recovery_report(
+pub async fn gap_recovery_report(
     window: tauri::Webview,
     app: tauri::AppHandle,
     scope: u64,
+    identity: String,
     chats: Vec<RecoveredChat>,
 ) -> Result<(), String> {
     crate::integration::remote(&window)?;
-    crate::lock::require_unlocked(&app)?;
+    let generation = crate::lock::unlocked_generation(&app)?;
     let label = window.label().to_string();
-    if crate::accounts::id_from_label(&label).is_none() {
+    drop(window);
+    let Some(account_id) = crate::accounts::id_from_label(&label) else {
         return Err("forbidden".into());
+    };
+    if !crate::accounts::load_checked(&app)?
+        .accounts
+        .iter()
+        .any(|account| account.id == account_id)
+    {
+        return Err("forbidden".into());
+    }
+    if !crate::scheduled_messages::view_matches_identity(&app, &label, &identity) {
+        return Err("identity_changed".into());
     }
     // The page computes the summary; keep it to what the page can legitimately
     // have seen so a compromised page cannot forge an unbounded notice.
-    let chats = prepare_report(chats);
-    if chats.is_empty() {
+    let report = prepare_report(chats);
+    if report.chats.is_empty() {
         return Ok(());
     }
-    let total: u32 = chats.iter().map(|chat| chat.count).sum();
+    let total = report
+        .chats
+        .iter()
+        .fold(report.extra_messages, |total, chat| {
+            total.saturating_add(u64::from(chat.count))
+        });
     // Counts only. Chat names are the user's contacts, and the diagnostic log
     // does not keep those.
     crate::dlog::log(&format!(
         "sync: recovered {total} message(s) in {} chat(s) after {scope}",
-        chats.len(),
+        report.chats.len().saturating_add(report.extra_chats),
     ));
-    crate::notify::recovered(&app, &label, &chats, scope);
+    let submission = crate::notify::recovered(
+        &app,
+        crate::notify::RecoveryScope {
+            label: &label,
+            login: &identity,
+            lock_generation: generation,
+            gap: scope,
+        },
+        &report.chats,
+        report.extra_chats,
+        report.extra_messages,
+    );
+    let submitted = wait_for_submission(submission, std::time::Duration::from_secs(5)).await;
+    if !submitted {
+        return Err("notification_unavailable".into());
+    }
+    crate::lock::require_generation(&app, generation)?;
+    if !crate::accounts::load_checked(&app)?
+        .accounts
+        .iter()
+        .any(|account| account.id == account_id)
+    {
+        return Err("forbidden".into());
+    }
+    if !crate::scheduled_messages::view_matches_identity(&app, &label, &identity) {
+        return Err("identity_changed".into());
+    }
     Ok(())
+}
+
+async fn wait_for_submission(
+    submission: crate::notify::Submission,
+    timeout: std::time::Duration,
+) -> bool {
+    match submission {
+        crate::notify::Submission::Complete(submitted) => submitted,
+        crate::notify::Submission::Pending(receiver) => {
+            tauri::async_runtime::spawn_blocking(move || {
+                receiver.recv_timeout(timeout).unwrap_or(false)
+            })
+            .await
+            .unwrap_or(false)
+        }
+    }
 }
 
 #[tauri::command]
@@ -217,7 +290,10 @@ pub fn report_sync_status(
 #[cfg(test)]
 mod tests {
     use super::SyncStatus::*;
-    use super::{apply_report, forget_label, highest_status, prepare_report, RecoveredChat};
+    use super::{
+        apply_report, forget_label, highest_status, prepare_report, wait_for_submission,
+        RecoveredChat,
+    };
     use std::collections::HashMap;
 
     fn report(id: &str, at: u64) -> RecoveredChat {
@@ -231,6 +307,37 @@ mod tests {
     }
 
     #[test]
+    fn recovery_acknowledges_only_a_successful_native_submission() {
+        use crate::notify::Submission;
+        use std::time::Duration;
+        assert!(tauri::async_runtime::block_on(wait_for_submission(
+            Submission::Complete(true),
+            Duration::from_millis(20)
+        )));
+        assert!(!tauri::async_runtime::block_on(wait_for_submission(
+            Submission::Complete(false),
+            Duration::from_millis(20)
+        )));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(true).unwrap();
+        assert!(tauri::async_runtime::block_on(wait_for_submission(
+            Submission::Pending(receiver),
+            Duration::from_millis(20)
+        )));
+        let (_sender, receiver) = std::sync::mpsc::channel();
+        assert!(!tauri::async_runtime::block_on(wait_for_submission(
+            Submission::Pending(receiver),
+            Duration::from_millis(20)
+        )));
+        let (sender, receiver) = std::sync::mpsc::channel();
+        sender.send(false).unwrap();
+        assert!(!tauri::async_runtime::block_on(wait_for_submission(
+            Submission::Pending(receiver),
+            Duration::from_millis(20)
+        )));
+    }
+
+    #[test]
     fn the_newest_conversation_survives_the_cap() {
         // Sent oldest-last on purpose: the cap must not drop the newest chat
         // just because the page listed it last.
@@ -238,10 +345,12 @@ mod tests {
             .map(|i| report(&format!("chat-{i}"), 100 - i))
             .collect();
         let out = prepare_report(chats);
-        assert_eq!(out.len(), 40, "bounded");
-        assert_eq!(out[0].chat_name, "chat-0", "newest first");
+        assert_eq!(out.chats.len(), 40, "bounded");
+        assert_eq!(out.extra_chats, 10);
+        assert_eq!(out.extra_messages, 10);
+        assert_eq!(out.chats[0].chat_name, "chat-0", "newest first");
         assert!(
-            out.iter().any(|chat| chat.chat_name == "chat-0"),
+            out.chats.iter().any(|chat| chat.chat_name == "chat-0"),
             "the newest conversation must never be the one trimmed"
         );
     }
@@ -253,25 +362,25 @@ mod tests {
             report("a@c.us", 2),
             report("b@c.us", 1),
         ]);
-        assert_eq!(out.len(), 2);
+        assert_eq!(out.chats.len(), 2);
     }
 
     #[test]
     fn a_malformed_or_empty_report_produces_no_notice() {
-        assert!(prepare_report(Vec::new()).is_empty());
+        assert!(prepare_report(Vec::new()).chats.is_empty());
         let mut blank = report("", 5);
         blank.chat_id.clear();
-        assert!(prepare_report(vec![blank]).is_empty());
+        assert!(prepare_report(vec![blank]).chats.is_empty());
         let mut none = report("c@c.us", 5);
         none.count = 0;
-        assert!(prepare_report(vec![none]).is_empty());
+        assert!(prepare_report(vec![none]).chats.is_empty());
     }
 
     #[test]
     fn a_huge_count_is_bounded_before_it_reaches_the_notice() {
         let mut chat = report("c@c.us", 5);
         chat.count = 100_000;
-        assert_eq!(prepare_report(vec![chat])[0].count, 999);
+        assert_eq!(prepare_report(vec![chat]).chats[0].count, 999);
     }
 
     #[test]

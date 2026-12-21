@@ -464,35 +464,38 @@
     capIdMap(anchors, keep, MARKER_CAP);
   }
 
-  function createQueue(limit, run) {
+  function createQueue(limit, run, capture, onDiscard) {
     var queued = [];
     var active = 0;
     var seen = Object.create(null);
     function pump() {
       while (active < limit && queued.length) {
-        var id = queued.shift();
+        var entry = queued.shift(), id = entry.id;
         if (seen[id] !== "queued") continue;
         seen[id] = "run";
         active += 1;
-        (function (current) {
+        (function (current, context) {
           Promise.resolve()
-            .then(function () { return run(current); })
+            .then(function () { return run(current, context); })
             .then(
-              function () { seen[current] = "done"; },
+              function (result) {
+                if (result === false) { delete seen[current]; if (onDiscard) onDiscard(); }
+                else seen[current] = "done";
+              },
               function () { delete seen[current]; }
             )
             .then(function () {
               active -= 1;
               pump();
             });
-        })(id);
+        })(id, entry.context);
       }
     }
     return {
       add: function (id) {
         if (!id || seen[id]) return false;
         seen[id] = "queued";
-        queued.push(id);
+        queued.push({ id: id, context: capture ? capture() : null });
         pump();
         return true;
       },
@@ -630,6 +633,7 @@
   function renderBox(row, view, prefs) {
     var doc = root.document;
     if (!row || !view || !view.id || !doc) return null;
+    var renderedWpp = root.WPP, renderedIdentity = mediaIdentity();
     var existing = row.querySelectorAll("[data-wr-voice]");
     var box = null;
     for (var i = 0; i < existing.length; i++) {
@@ -775,6 +779,8 @@
       button.style.cssText = BUTTON_STYLE;
       button.addEventListener("click", function (event) {
         stopEvent(event);
+        if (root.__whatrustLocked || root.WPP !== renderedWpp ||
+            (renderedIdentity !== null && (!renderedIdentity || mediaIdentity() !== renderedIdentity))) return;
         action();
       });
       box.appendChild(button);
@@ -841,6 +847,21 @@
   if (root.__WHATRUST_AUDIO_SMOKE) root.__whatrustAudioSmoke = { toWav: toWav, pack: pack, view: function (id) { return known[id]; }, state: function (id) { return { checking: !!checking[id], queued: queue.state(id), retryAt: retryAt[id] || 0, enabled: prefs.enabled }; } };
 
   var prefs = { enabled: false, video: false, translate: false, geniex: false, target: "English" };
+  var voiceEpoch = 0, videoEpoch = 0;
+  function mediaIdentity() {
+    if (typeof root.__wrMediaAccountIdentity !== "function") return null;
+    try { return root.__wrMediaAccountIdentity() || ""; } catch (_) { return ""; }
+  }
+  function mediaWork(video) {
+    syncVoiceScope();
+    return { wpp: root.WPP, epoch: video ? videoEpoch : voiceEpoch, identity: mediaIdentity() };
+  }
+  function mediaWorkCurrent(work, video) {
+    syncVoiceScope();
+    return !!work && !!work.wpp && (video ? prefs.video : prefs.enabled) && !root.__whatrustLocked &&
+      work.epoch === (video ? videoEpoch : voiceEpoch) && root.WPP === work.wpp &&
+      (work.identity === null || (!!work.identity && mediaIdentity() === work.identity));
+  }
   function crumb(msg) {
     var tauri = root.__TAURI__;
     if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") return;
@@ -877,6 +898,27 @@
   var retryToken = Object.create(null);
   var translationRequests = Object.create(null);
   var summaryRequests = Object.create(null);
+  var voiceScopeWpp = root.WPP || null, voiceScopeIdentity = mediaIdentity();
+  var voiceScopeLocked = !!root.__whatrustLocked, voiceScopeEpoch = 0;
+  function syncVoiceScope() {
+    var wpp = root.WPP || null, identity = mediaIdentity(), locked = !!root.__whatrustLocked;
+    if (wpp === voiceScopeWpp && identity === voiceScopeIdentity && locked === voiceScopeLocked) return;
+    voiceScopeWpp = wpp; voiceScopeIdentity = identity; voiceScopeLocked = locked; voiceScopeEpoch++;
+    voiceEpoch++; videoEpoch++;
+    known = Object.create(null); anchors = Object.create(null); released = [];
+    times = Object.create(null); checking = Object.create(null); retryAt = Object.create(null);
+    retryCount = Object.create(null); retryToken = Object.create(null);
+    translationRequests = Object.create(null); summaryRequests = Object.create(null);
+    storedVoiceRequests = Object.create(null); storedVoiceChecked = Object.create(null);
+    if (root.document && root.document.querySelectorAll) {
+      Array.from(root.document.querySelectorAll("[data-wr-voice]")).forEach(function (node) { node.remove(); });
+    }
+  }
+  function sameVoiceScope(work) {
+    syncVoiceScope();
+    return !root.__whatrustLocked && work.epoch === voiceScopeEpoch && work.wpp === (root.WPP || null) &&
+      (work.identity === null || (!!work.identity && mediaIdentity() === work.identity));
+  }
   var armed = false;
   var scheduled = false;
   // Reuse the first live ID when WhatsApp reports the same message with or
@@ -919,6 +961,7 @@
     if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") {
       return Promise.reject("no_tauri");
     }
+    if (cmd !== "voice_prefs" && typeof root.__wrVoiceInvoke === "function") return root.__wrVoiceInvoke(cmd, args);
     return tauri.core.invoke(cmd, args === undefined ? {} : args);
   }
 
@@ -936,6 +979,7 @@
   }
 
   function paint(id, skipTranslationRefresh) {
+    syncVoiceScope();
     if (typeof root.__whatrustPageBusy === "function" && root.__whatrustPageBusy()) {
       setTimeout(function () { paint(id, skipTranslationRefresh); }, 250);
       return;
@@ -950,8 +994,9 @@
     }
   }
 
-  root.__whatrustRepaintVoice = function (id) { paint(resolveVoiceId(id), true); };
+  root.__whatrustRepaintVoice = function (id) { syncVoiceScope(); paint(resolveVoiceId(id), true); };
   root.__whatrustRefreshVoiceReplacement = function () {
+    syncVoiceScope();
     Object.keys(known).forEach(function (id) { paint(id, true); });
   };
   var storedVoiceRequests = Object.create(null);
@@ -961,7 +1006,10 @@
     storedVoiceRequests = Object.create(null);
   };
   root.__whatrustShowStoredVoice = function (id, row, required) {
+    syncVoiceScope();
     if (!id || !row || row.isConnected === false) return;
+    var scope = { wpp: root.WPP || null, identity: mediaIdentity(), epoch: voiceScopeEpoch };
+    if (!sameVoiceScope(scope)) return;
     id = resolveVoiceId(id);
     setAnchor(id, row);
     if (storedVoiceChecked[id]) {
@@ -980,7 +1028,7 @@
     var request = requests[id] = { required: !!required, row: row };
     invoke("voice_saved_view", { id: id }).then(function (saved) {
       var targetRow = request.row;
-      if (checks !== storedVoiceChecked || targetRow.isConnected === false || anchors[id] !== targetRow) return;
+      if (!sameVoiceScope(scope) || checks !== storedVoiceChecked || targetRow.isConnected === false || anchors[id] !== targetRow) return;
       if (!rowMatchesMessage(targetRow, id)) return;
       checks[id] = saved && saved.status === "ready" && saved.text ? saved : true;
       var existing = known[id];
@@ -1001,10 +1049,11 @@
 
   function refreshTranslation(id, view) {
     var currentPrefs = prefs;
-    if (translationRequests[id] === currentPrefs) return;
-    translationRequests[id] = currentPrefs;
+    var scope = { wpp: root.WPP || null, identity: mediaIdentity(), epoch: voiceScopeEpoch };
+    if (translationRequests[id] && translationRequests[id].prefs === currentPrefs) return;
+    var request = translationRequests[id] = { prefs: currentPrefs };
     invoke("voice_lookup", { id: id }).then(function (looked) {
-      if (prefs !== currentPrefs || known[id] !== view || !looked || looked.status !== "ready"
+      if (!sameVoiceScope(scope) || prefs !== currentPrefs || known[id] !== view || !looked || looked.status !== "ready"
           || looked.translation_key !== currentPrefs.translation_key) return;
       view.translation = looked.translation;
       view.translation_key = looked.translation_key;
@@ -1012,26 +1061,35 @@
       if (!view.summaryStatus || view.summaryStatus !== "error") view.notice = looked.notice;
       paint(id);
     }).catch(function () {}).then(function () {
-      if (translationRequests[id] === currentPrefs) delete translationRequests[id];
+      if (translationRequests[id] === request) delete translationRequests[id];
     });
   }
 
-  var queue = createQueue(2, function (id) {
-    known[id] = { id: id, status: "loading" };
+  var queue = createQueue(2, function (id, work) {
+    function current() { return mediaWorkCurrent(work, false); }
+    if (!current()) { if (known[id] && known[id].status === "loading") delete known[id]; return false; }
+    var loadingView = known[id] = { id: id, status: "loading" };
+    function abandon() { if (known[id] === loadingView) delete known[id]; }
     paint(id);
-    return root.WPP.chat.downloadMedia(id).then(function (blob) {
+    return Promise.resolve().then(function () {
+      return current() ? work.wpp.chat.downloadMedia(id) : null;
+    }).then(function (blob) {
+      if (!current()) return null;
       if (!blob || typeof blob.arrayBuffer !== "function") throw new Error("bad_audio");
       if (typeof blob.size === "number" && blob.size > MAX_WAV_BYTES) throw new Error("too_large");
       return blob.arrayBuffer();
     }).then(function (buffer) {
+      if (!buffer || !current()) return null;
       return prefs.geniex ? toWav(buffer) : new Uint8Array(buffer);
     }).then(function (bytes) {
+      if (!bytes || !current()) return null;
       if (!bytes.length) throw new Error("bad_audio");
       return invoke("transcribe_voice", pack(id, bytes, times[id])).then(function (view) {
         crumb("voice: transcribed bytes=" + bytes.length);
         return view;
       });
     }).then(function (view) {
+      if (!current()) { abandon(); return false; }
       delete times[id];
       delete retryCount[id];
       delete retryToken[id];
@@ -1039,25 +1097,30 @@
       paint(id);
       if (known[id].status === "loading") watchLoading(id);
     }).catch(function (error) {
+      if (!current()) { abandon(); return false; }
       settleFailure(id, error, "");
     });
-  });
+  }, function () { return mediaWork(false); }, schedule);
 
-  var videoQueue = createQueue(1, function (id) {
-    if (!prefs.video) return;
-    known[id] = { id: id, status: "loading", media: "video" };
+  var videoQueue = createQueue(1, function (id, work) {
+    function current() { return mediaWorkCurrent(work, true); }
+    if (!current()) { if (known[id] && known[id].status === "loading") delete known[id]; return false; }
+    var loadingView = known[id] = { id: id, status: "loading", media: "video" };
+    function abandon() { if (known[id] === loadingView) delete known[id]; }
     paint(id);
-    return root.WPP.chat.downloadMedia(id).then(function (blob) {
-      if (!prefs.video) return null;
+    return Promise.resolve().then(function () {
+      return current() ? work.wpp.chat.downloadMedia(id) : null;
+    }).then(function (blob) {
+      if (!current()) return null;
       if (!blob || typeof blob.arrayBuffer !== "function") throw new Error("bad_audio");
       if (typeof blob.size === "number" && blob.size > MAX_VIDEO_BYTES) throw new Error("too_large");
       if (!blob.size) throw new Error("bad_audio");
       return blob.arrayBuffer();
     }).then(function (buffer) {
-      if (!buffer || !prefs.video) return null;
+      if (!buffer || !current()) return null;
       return prefs.geniex ? toWav(buffer) : new Uint8Array(buffer);
     }).then(function (bytes) {
-      if (!bytes || !prefs.video) return null;
+      if (!bytes || !current()) return null;
       if (!bytes.length) throw new Error("bad_audio");
       if (bytes.length > MAX_VIDEO_BYTES) throw new Error("too_large");
       return invoke("transcribe_video", pack(id, bytes, times[id])).then(function (view) {
@@ -1065,24 +1128,25 @@
         return view;
       });
     }).then(function (view) {
+      if (!view || !current()) {
+        abandon();
+        return current() ? undefined : false;
+      }
       delete times[id];
       delete retryCount[id];
       delete retryToken[id];
-      if (!view || !prefs.video) {
-        if (known[id] && known[id].status === "loading") delete known[id];
-        return;
-      }
       if (view.status) view.media = "video";
       known[id] = view.status ? view : { id: id, status: "error", notice: "error", media: "video" };
       paint(id);
       if (known[id].status === "loading") watchLoading(id);
     }).catch(function (error) {
-      if (!prefs.video) return;
+      if (!current()) { abandon(); return false; }
       settleFailure(id, error, "video");
     });
-  });
+  }, function () { return mediaWork(true); }, schedule);
 
   root.__whatrustVideoTranscribe = function (id) {
+    syncVoiceScope();
     if (!prefs.video || !isMessageId(id)) return;
     id = resolveVoiceId(id);
     var view = known[id];
@@ -1100,11 +1164,20 @@
 
   var prefsReady = false;
 
-  root.__whatrustVoiceEnsure = function (id) {
+  root.__whatrustVoiceEnsure = function (id, identity) {
+    var wpp = root.WPP;
+    function matchingIdentity() {
+      if (identity === undefined) return true;
+      try { return !!identity && !root.__whatrustLocked && root.WPP === wpp && typeof root.__wrScheduleIdentity === "function" && root.__wrScheduleIdentity() === identity; }
+      catch (_) { return false; }
+    }
+    if (!matchingIdentity()) return;
+    syncVoiceScope();
     if (!isMessageId(id)) return;
     id = resolveVoiceId(id);
     var tries = 0;
     function kick() {
+      if (!matchingIdentity()) return;
       if (prefs.enabled) {
         var view = known[id];
         // A note that failed before its media was ready has to be able to
@@ -1126,6 +1199,7 @@
   };
 
   root.__whatrustVoiceRetry = function (id) {
+    syncVoiceScope();
     id = resolveVoiceId(id);
     delete retryToken[id];
     delete retryCount[id];
@@ -1178,14 +1252,19 @@
   root.__whatrustVoiceMessageId = messageIdOf;
   // Reuse the normal transcription queue, but return only the transcript.
   root.__whatrustVoiceTranscript = function (id, row) {
+    syncVoiceScope();
     if (!isMessageId(id)) return Promise.reject(new Error("bad_id"));
+    var scope = { wpp: root.WPP || null, identity: mediaIdentity(), epoch: voiceScopeEpoch };
+    if (!sameVoiceScope(scope)) return Promise.reject(new Error("account_unavailable"));
     id = resolveVoiceId(id);
     if (row && row.isConnected !== false) setAnchor(id, row);
     var started = Date.now();
     return invoke("voice_transcript_text", { id: id }).then(function (stored) {
+      if (!sameVoiceScope(scope)) throw new Error("account_unavailable");
       if (stored) return stored;
       return new Promise(function (resolve, reject) {
         function waitForTranscript() {
+          if (!sameVoiceScope(scope)) { reject(new Error("account_unavailable")); return; }
           var view = known[id];
           if (view && (view.status === "error" || view.skip)) {
             reject(new Error(view.notice || "no_transcript"));
@@ -1205,7 +1284,10 @@
     });
   };
   root.__whatrustVoiceSummarize = function (id, row) {
+    syncVoiceScope();
     if (!isMessageId(id)) return Promise.reject(new Error("bad_id"));
+    var scope = { wpp: root.WPP || null, identity: mediaIdentity(), epoch: voiceScopeEpoch };
+    if (!sameVoiceScope(scope)) return Promise.reject(new Error("account_unavailable"));
     id = resolveVoiceId(id);
     if (row && row.isConnected !== false) setAnchor(id, row);
     if (summaryRequests[id]) return summaryRequests[id];
@@ -1217,6 +1299,7 @@
     var started = Date.now();
     var request = new Promise(function (resolve, reject) {
       function waitForTranscript() {
+        if (!sameVoiceScope(scope)) { reject(new Error("account_unavailable")); return; }
         var view = known[id];
         if (view && (view.status === "error" || view.skip)) {
           reject(new Error(view.notice || "no_transcript"));
@@ -1235,22 +1318,25 @@
         view.summaryStatus = "loading";
         paint(id);
         invoke("summarize_voice", { id: id }).then(function (result) {
+          if (!sameVoiceScope(scope) || known[id] !== view) throw new Error("account_unavailable");
           view.summary = result && result.summary ? result.summary : "";
           view.summaryStatus = "ready";
           view.notice = "";
           paint(id);
           resolve(view.summary);
         }).catch(function (error) {
-          view.summaryStatus = "error";
-          view.notice = String(error && error.message ? error.message : error);
-          paint(id);
+          if (sameVoiceScope(scope) && known[id] === view) {
+            view.summaryStatus = "error";
+            view.notice = String(error && error.message ? error.message : error);
+            paint(id);
+          }
           reject(error);
         });
       }
       waitForTranscript();
     });
     summaryRequests[id] = request;
-    request.then(function () { delete summaryRequests[id]; }, function () { delete summaryRequests[id]; });
+    request.then(function () { if (summaryRequests[id] === request) delete summaryRequests[id]; }, function () { if (summaryRequests[id] === request) delete summaryRequests[id]; });
     return request;
   };
 
@@ -1296,6 +1382,7 @@
   }
 
   function consider(id, incoming) {
+    syncVoiceScope();
     id = resolveVoiceId(id);
     if (!prefs.enabled || known[id] || checking[id]) return;
     if (retryAt[id] && Date.now() < retryAt[id]) return;
@@ -1305,12 +1392,13 @@
       paint(id);
     }
     var check = checking[id] = {};
+    var work = mediaWork(false);
     var at = 0;
     var message = incoming ? Promise.resolve(incoming) : Promise.resolve().then(function () {
-      return root.WPP.chat.getMessageById(id);
+      return work.wpp.chat.getMessageById(id);
     });
     message.then(function (msg) {
-      if (checking[id] !== check) return null;
+      if (!mediaWorkCurrent(work, false) || checking[id] !== check) return null;
       at = messageTime(msg);
       if (isVideoMessage(msg)) {
         times[id] = at;
@@ -1320,7 +1408,7 @@
         }
         var bytes = mediaBytes(msg);
         return invoke("voice_lookup", { id: id }).then(function (looked) {
-          if (checking[id] === check) finishVideo(id, looked, bytes);
+          if (mediaWorkCurrent(work, false) && checking[id] === check) finishVideo(id, looked, bytes);
           return null;
         });
       }
@@ -1328,7 +1416,7 @@
       else return invoke("voice_lookup", { id: id });
       return null;
     }).then(function (looked) {
-      if (checking[id] !== check) return;
+      if (!mediaWorkCurrent(work, false) || checking[id] !== check) return;
       if (!looked || known[id] && known[id].skip) return;
       if (looked.status === "disabled") return;
       if (looked.status === "ready") {
@@ -1351,20 +1439,22 @@
         paint(id);
       }
     }).catch(function () {
-      if (checking[id] === check) retryAt[id] = Date.now() + 5000;
+      if (mediaWorkCurrent(work, false) && checking[id] === check) retryAt[id] = Date.now() + 5000;
     }).then(function () {
       if (checking[id] === check) delete checking[id];
     });
   }
 
   function considerVideo(id) {
+    syncVoiceScope();
     id = resolveVoiceId(id);
     if (!prefs.video || known[id] || checking[id]) return;
     if (retryAt[id] && Date.now() < retryAt[id]) return;
     var check = checking[id] = {};
+    var work = mediaWork(true);
     var bytes = 0;
-    root.WPP.chat.getMessageById(id).then(function (msg) {
-      if (checking[id] !== check) return null;
+    Promise.resolve().then(function () { return work.wpp.chat.getMessageById(id); }).then(function (msg) {
+      if (!mediaWorkCurrent(work, true) || checking[id] !== check) return null;
       times[id] = messageTime(msg);
       if (!isVideoMessage(msg)) {
         if (!isVoiceMessage(msg)) known[id] = { skip: true };
@@ -1373,10 +1463,10 @@
       bytes = mediaBytes(msg);
       return invoke("voice_lookup", { id: id });
     }).then(function (looked) {
-      if (checking[id] !== check) return;
+      if (!mediaWorkCurrent(work, true) || checking[id] !== check) return;
       finishVideo(id, looked, bytes);
     }).catch(function () {
-      if (checking[id] === check) retryAt[id] = Date.now() + 5000;
+      if (mediaWorkCurrent(work, true) && checking[id] === check) retryAt[id] = Date.now() + 5000;
     }).then(function () {
       if (checking[id] === check) delete checking[id];
     });
@@ -1433,6 +1523,7 @@
   }
 
   function scan() {
+    syncVoiceScope();
     if ((!prefs.enabled && !prefs.video) || !root.document) return;
     var main = root.document.getElementById("main") || root.document;
     var rows = main.querySelectorAll("[data-id]");
@@ -1486,21 +1577,24 @@
   }
 
   var menuQuietUntil = 0;
-  var incomingArmed = false;
+  var incomingWatched = new WeakSet();
   var pendingIncoming = [];
   function armIncoming() {
-    if (incomingArmed) return true;
-    if (!root.WPP || typeof root.WPP.on !== "function") return false;
-    root.WPP.on("chat.new_message", function (msg) {
+    syncVoiceScope();
+    var wpp = root.WPP;
+    if (!wpp || typeof wpp.on !== "function") return false;
+    if (incomingWatched.has(wpp)) return true;
+    wpp.on("chat.new_message", function (msg) {
+      if (root.WPP !== wpp) return;
       var id = liveVoiceId(msg);
       if (!id) return;
       if (!prefsReady) {
-        pendingIncoming.push({ id: id, msg: msg });
+        pendingIncoming.push({ id: id, msg: msg, wpp: wpp });
         return;
       }
       if (prefs.enabled) consider(id, msg);
     });
-    incomingArmed = true;
+    incomingWatched.add(wpp);
     return true;
   }
   function noteMenuGesture(event) {
@@ -1587,6 +1681,7 @@
   }
 
   root.__whatrustVoicePrefs = function (next) {
+    syncVoiceScope();
     if (typeof root.__whatrustReplacementPrefs === "function") root.__whatrustReplacementPrefs(next);
     if (prefsReady && next && typeof next === "object"
         && !!next.replace_original !== !!prefs.replace_original
@@ -1599,6 +1694,8 @@
     prefsReady = true;
     released.length = 0;
     if (next && typeof next === "object") {
+      if (!!next.enabled !== prefs.enabled || !!next.geniex !== !!prefs.geniex) voiceEpoch++;
+      if (!!next.video !== prefs.video || !!next.geniex !== !!prefs.geniex) videoEpoch++;
       prefs = {
         enabled: !!next.enabled,
         video: !!next.video,
@@ -1611,7 +1708,7 @@
     }
     var pending = pendingIncoming;
     pendingIncoming = [];
-    if (prefs.enabled) pending.forEach(function (entry) { consider(entry.id, entry.msg); });
+    if (prefs.enabled) pending.forEach(function (entry) { if (entry.wpp === root.WPP) consider(entry.id, entry.msg); });
     if (prefs.video) {
       Object.keys(known).forEach(function (id) {
         if (known[id] && known[id].status === "hidden") delete known[id];
@@ -1635,6 +1732,11 @@
   // from recovering after a slow or incomplete webview startup. Never assume
   // transcription is enabled when the settings request fails.
   whenReady(armIncoming);
+  // WhatsApp can replace its page-side API without reloading this webview.
+  // Rebind to the new emitter and ignore later events from the old one.
+  root.setInterval(function () {
+    try { if (chatApiReady(root.WPP)) armIncoming(); } catch (_) {}
+  }, 5000);
   var prefsAttempt = 0;
   function loadPrefs() {
     if (prefsReady) return;

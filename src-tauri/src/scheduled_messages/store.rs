@@ -1044,7 +1044,7 @@ mod tests {
         let now = due(&input, 0) - 1;
         input.text = "draft".into();
         assert!(store
-            .save(PROFILE, IDENTITY, &input, &[voice.clone()], now)
+            .save(PROFILE, IDENTITY, &input, std::slice::from_ref(&voice), now)
             .is_err());
         input.text.clear();
         let mut captioned = voice.clone();
@@ -1183,6 +1183,38 @@ mod tests {
         assert_eq!(candidate.approved_at, Some(next + 5));
         claim_ack(&mut store, candidate);
         assert!(store.schedules(PROFILE, IDENTITY).unwrap().is_empty());
+    }
+
+    #[test]
+    fn equal_instants_from_a_skipped_local_day_keep_the_missed_occurrence() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut input = input();
+        input.local_at = "2011-12-29T10:00".into();
+        input.time_zone = "Pacific/Apia".into();
+        input.repeat = Some(Repeat {
+            unit: Unit::Day,
+            interval: 1,
+            end_date: None,
+            max_sends: None,
+        });
+        let first = due(&input, 0);
+        let shared = due(&input, 2);
+        assert_eq!(due(&input, 1), shared);
+        store
+            .save(PROFILE, IDENTITY, &input, &[], first - 1)
+            .unwrap();
+        store.due(shared, |_, _, _| true).unwrap();
+
+        let review = store.review(PROFILE, IDENTITY).unwrap();
+        let queued = store.candidates().unwrap();
+        assert_eq!(review.len(), 1);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(review[0].due_ms, shared);
+        assert_eq!(queued[0].due_ms, shared);
+        assert_eq!(
+            store.schedules(PROFILE, IDENTITY).unwrap()[0].next_due_ms,
+            Some(due(&input, 3))
+        );
     }
 
     #[test]

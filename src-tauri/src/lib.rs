@@ -51,6 +51,8 @@ mod native_icon;
 mod notif_icon;
 mod notify;
 mod opener;
+#[cfg(any(windows, test))]
+mod process_wait;
 mod proxy;
 mod rag;
 mod scheduled_messages;
@@ -387,6 +389,8 @@ pub fn run() {
             voice::set_ai_key,
             voice::list_ai_models,
             attention::attention_list,
+            attention::attention_bind_identity,
+            attention::attention_suspend,
             attention::attention_checks,
             attention::attention_ingest,
             attention::attention_action,
@@ -396,6 +400,7 @@ pub fn run() {
             attention::attention_configure,
             attention::attention_set_key,
             todo::todo_list,
+            todo::todo_bind_identity,
             todo::todo_add,
             todo::todo_star_state,
             todo::todo_update,
@@ -416,6 +421,8 @@ pub fn run() {
             scheduled_messages::schedule_delivery_prepare,
             scheduled_messages::schedule_delivery_result,
             autoreply::autoreply_state,
+            autoreply::autoreply_bind_identity,
+            autoreply::autoreply_suspend,
             autoreply::autoreply_set_chat,
             autoreply::autoreply_set_access,
             autoreply::autoreply_set_reply_mode,
@@ -424,6 +431,7 @@ pub fn run() {
             autoreply::autoreply_reset_chat_doc,
             autoreply::autoreply_open_chat_doc,
             autoreply::autoreply_turn,
+            autoreply::autoreply_send_state,
             autoreply::autoreply_record_sent,
             autoreply::autoreply_record_outside_hours,
             autoreply::autoreply_pause_self,
@@ -454,6 +462,7 @@ pub fn run() {
             mention::mention_heard,
             mention::mention_transcript,
             mention::mention_reply,
+            mention::mention_pending,
             mention::mention_sent,
             mention::mention_open,
             mention::mention_mark_read,
@@ -467,7 +476,6 @@ pub fn run() {
             // Menu-bar-only on macOS: load settings early (the rest of setup needs them
             // below) so the Dock icon can be dropped before the app starts presenting.
             let mut s = settings::load(app.handle());
-            proxy::note_startup(&s);
             #[cfg(target_os = "macos")]
             if s.menubar_only || s.hide_dock_icon {
                 app.set_activation_policy(tauri::ActivationPolicy::Accessory);
@@ -497,6 +505,20 @@ pub fn run() {
             // A reset only runs while no WebViews hold the session stores open.
             // Failure aborts startup before reading accounts or creating a view.
             applock::complete_pending_reset(handle).map_err(std::io::Error::other)?;
+            // A failed configuration read must not start a default account or
+            // bypass a saved proxy. Keep the settings UI available for recovery.
+            let settings_unavailable = match settings::load_checked(handle) {
+                Ok(current) => {
+                    s = current;
+                    false
+                }
+                Err(err) => {
+                    dlog::log(&format!("startup: settings unavailable ({err})"));
+                    s = settings::load(handle);
+                    true
+                }
+            };
+            proxy::note_startup(&s);
             if let Ok(dir) = handle.path().app_data_dir() {
                 if let Err(err) = transcript_store::recover_interrupted(&dir.join("transcripts")) {
                     dlog::log(&format!("voice: interrupted claim recovery failed ({err})"));
@@ -523,8 +545,15 @@ pub fn run() {
             let args: Vec<String> = std::env::args().collect();
             let start_hidden = settings::start_hidden(s.start_minimized, &args);
 
-            // Load accounts (seeds a single `default` on first run / corrupt file).
-            let mut f = accounts::load(handle);
+            // A missing account file is a first run; a corrupt one is not.
+            let (mut f, accounts_unavailable) = match accounts::load_checked(handle) {
+                Ok(accounts) => (accounts, false),
+                Err(err) => {
+                    dlog::log(&format!("startup: accounts unavailable ({err})"));
+                    (accounts::AccountsFile::default(), true)
+                }
+            };
+            let config_recovery = settings_unavailable || accounts_unavailable;
             dlog::log("startup: account configuration loaded");
             if smoke_mode {
                 const TEST_ACCOUNT_NAME: &str = "Test Account B";
@@ -589,8 +618,10 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             webcrypto::prepare(handle);
             // Keep other accounts unloaded until opened or needed for a scheduled send.
-            if let Some(account) = accounts::startup_account(&f) {
-                window::open_account_window(handle, account, open_hidden)?;
+            if !config_recovery {
+                if let Some(account) = accounts::startup_account(&f) {
+                    window::open_account_window(handle, account, open_hidden)?;
+                }
             }
             dlog::log("startup: startup account built");
             scheduled_messages::start(handle.clone());
@@ -621,7 +652,8 @@ pub fn run() {
             // Let setup return before accessing tray/window APIs again. This
             // avoids waiting on the Windows UI loop while it is being created.
             let startup_handle = handle.clone();
-            let open_settings = !start_hidden && args.iter().any(|a| a == "--settings");
+            let open_settings =
+                !start_hidden && (config_recovery || args.iter().any(|a| a == "--settings"));
             #[cfg(windows)]
             if !start_hidden && !lock_on_launch && !smoke_mode {
                 crate::transcription_setup::schedule_offer(handle);
@@ -631,7 +663,9 @@ pub fn run() {
                 let ui_handle = startup_handle.clone();
                 let _ = startup_handle.run_on_main_thread(move || {
                     tray::rebuild_menu(&ui_handle);
-                    let _ = settings::apply(&ui_handle, &s);
+                    if !config_recovery {
+                        let _ = settings::apply(&ui_handle, &s);
+                    }
                     if lock_on_launch && !start_hidden {
                         lock::show_lock_window(&ui_handle);
                     } else if open_settings {

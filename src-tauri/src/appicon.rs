@@ -71,11 +71,24 @@ pub fn validate(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn read_bounded(reader: impl std::io::Read) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+pub fn read_icon_file(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let bytes = read_bounded(file).map_err(|e| e.to_string())?;
+    validate(&bytes)?;
+    Ok(bytes)
+}
+
 /// The stored custom PNG, if it is still there and valid.
 fn custom_bytes(app: &AppHandle) -> Option<Vec<u8>> {
-    let bytes = std::fs::read(custom_path(app)?).ok()?;
-    match validate(&bytes) {
-        Ok(()) => Some(bytes),
+    match read_icon_file(&custom_path(app)?) {
+        Ok(bytes) => Some(bytes),
         Err(_) => {
             crate::dlog::log("app icon: stored custom icon is invalid, using the default");
             None
@@ -294,9 +307,21 @@ pub fn set_custom(app: &AppHandle, bytes: &[u8]) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let tmp = path.with_extension("png.tmp");
-    std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
+    write_custom(&path, bytes).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn write_custom(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "missing icon directory")
+    })?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".whatrust-icon-")
+        .tempfile_in(parent)?;
+    temp.write_all(bytes)?;
+    temp.as_file().sync_all()?;
+    temp.persist(path).map_err(|e| e.error)?;
     Ok(())
 }
 
@@ -356,6 +381,21 @@ mod tests {
     #[test]
     fn a_truncated_png_with_a_sane_header_does_not_decode() {
         assert!(validate(&header(256, 256)).is_err());
+    }
+
+    #[test]
+    fn icon_reads_are_bounded_and_replace_without_touching_old_temp_names() {
+        let mut input = std::io::Cursor::new(vec![0; MAX_BYTES + 100]);
+        assert_eq!(read_bounded(&mut input).unwrap().len(), MAX_BYTES + 1);
+        assert_eq!(input.position(), (MAX_BYTES + 1) as u64);
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("app-icon.png");
+        let old_temp = dir.path().join("app-icon.png.tmp");
+        std::fs::write(&target, b"old").unwrap();
+        std::fs::write(&old_temp, b"unrelated").unwrap();
+        write_custom(&target, DEFAULT_ICON).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), DEFAULT_ICON);
+        assert_eq!(std::fs::read(&old_temp).unwrap(), b"unrelated");
     }
 
     #[test]

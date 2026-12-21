@@ -21,6 +21,15 @@ function assert(cond, msg) {
 }
 
 assert(api, "helpers are exported for tests");
+const agentNotice = api.agentConsentText("Hermes", "Memory only", "");
+assert(agentNotice.includes("not an enforced limit") && agentNotice.includes("Configure its permissions"),
+  "agent confirmation explains that tool choices are instructions");
+assert(api.agentConsentText("Grok Bot", "Lookups", "example.test").includes("Webhook host: example.test"),
+  "Grok confirmation identifies the webhook host");
+context.__WR_LANG = "pt-BR";
+assert(api.agentConsentText("Hermes", "Somente memória", "").includes("não um limite imposto"),
+  "Portuguese confirmation explains that tool choices are not enforced");
+context.__WR_LANG = "en";
 assert(api.initialCannedText("", "Shared default") === "Shared default", "a new custom reply starts with the shared default");
 assert(api.initialCannedText("Personal", "Shared default") === "Personal", "a saved custom reply is preserved");
 assert(!api.replySettingsChanged({reply_mode: "canned", canned_text: "", canned_hours: null}, "default", "Shared default", null), "an unchanged default reply is saved");

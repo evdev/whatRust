@@ -7,6 +7,8 @@
   let currentKey = "";
   let entries = [];
   let generation = 0;
+  let jumpGeneration = 0;
+  let lockEpoch = 0;
   let repaintTimer = 0;
   let modal = null;
   let menuContext = null;
@@ -32,7 +34,7 @@
   function activeChat() {
     try { return normalize(root.WPP.chat.getActiveChat()); } catch (_) { return ""; }
   }
-  function key(chat) { const who = identity(); return who && chat ? who + "|" + chat : ""; }
+  function key(chat) { const who = identity(); return !root.__whatrustLocked && who && chat ? who + "|" + chat : ""; }
   function inContext(chat, expected) { return !!expected && key(chat) === expected && activeChat() === chat; }
   function token(id) {
     if (typeof id !== "string") return "";
@@ -73,10 +75,19 @@
   }
   function invoke(action, chat, item, name) {
     const expectedIdentity = identity();
-    if (!expectedIdentity || activeChat() !== chat) return Promise.reject(new Error("context_changed"));
-    return root.__TAURI__.core.invoke("bookmarks", { request: { action: action, chat_id: chat,
-      expected_identity: expectedIdentity,
-      msg_token: item ? item.msg_token : null, msg_id: item ? item.msg_id : null, sent_at: item ? item.sent_at || null : null, name: name == null ? null : name } });
+    const epoch = lockEpoch;
+    if (!expectedIdentity || !key(chat) || activeChat() !== chat) return Promise.reject(new Error("context_changed"));
+    const wpp = root.WPP, model = wpp && wpp.conn;
+    const verify = typeof root.__wrVerifyLegacyAccountIdentity === "function" ? root.__wrVerifyLegacyAccountIdentity() : Promise.resolve();
+    return Promise.resolve(verify).catch(() => "").then(function () {
+      if (lockEpoch !== epoch || !key(chat) || identity() !== expectedIdentity || activeChat() !== chat || root.WPP !== wpp || (wpp && wpp.conn) !== model) throw new Error("context_changed");
+      return root.__TAURI__.core.invoke("bookmarks", { request: { action: action, chat_id: chat,
+        expected_identity: expectedIdentity,
+        msg_token: item ? item.msg_token : null, msg_id: item ? item.msg_id : null, sent_at: item ? item.sent_at || null : null, name: name == null ? null : name } });
+    }).then(function (result) {
+      if (lockEpoch !== epoch || !key(chat) || identity() !== expectedIdentity || root.WPP !== wpp || (wpp && wpp.conn) !== model) throw new Error("context_changed");
+      return result;
+    });
   }
   function update(items, chat, requestKey) {
     if (key(chat) !== requestKey || activeChat() !== chat) return false;
@@ -97,9 +108,10 @@
   }
   function change(action, chat, item, name) {
     const requestKey = key(chat);
+    const epoch = lockEpoch;
     ++generation;
     const request = writes.then(function () {
-      if (requestKey !== key(chat) || activeChat() !== chat) throw new Error("context_changed");
+      if (!requestKey || epoch !== lockEpoch || requestKey !== key(chat) || activeChat() !== chat) throw new Error("context_changed");
       return invoke(action, chat, item, name);
     }).then(function (items) {
       if (action === "add" || action === "remove") unavailable.delete(requestKey + "|" + item.msg_token);
@@ -108,6 +120,12 @@
         update(items, chat, requestKey);
       }
       return items;
+    }).catch(function (error) {
+      // A pending list was invalidated when this write started. If the write
+      // fails, replace that list so existing bookmarks do not stay hidden.
+      if (epoch !== lockEpoch) throw new Error("context_changed");
+      loadChat(chat, requestKey);
+      throw error;
     });
     writes = request.catch(function () {});
     return request;
@@ -122,6 +140,7 @@
   }
   function fail(error) {
     const text = String(error && error.message || error || "");
+    if (text.includes("context_changed")) return;
     notify(text.includes("already_bookmarked") ? L("Esta mensagem já tem um marcador.", "This message already has a bookmark.") : L("Não foi possível salvar o marcador.", "Could not save the bookmark."));
   }
   function button(label, action) {
@@ -237,8 +256,7 @@
   }
   // Older bookmarks may only contain the row's bare token. Group message keys
   // also need the sender, so recover the real key from WhatsApp's history.
-  async function historyKey(chat, item, captured) {
-    const wpp = root.WPP;
+  async function historyKey(chat, item, wpp, current) {
     if (!wpp || !wpp.chat) return "";
     function keyOf(message) {
       const id = message && (message.id || (message.attributes && message.attributes.id));
@@ -255,7 +273,7 @@
     const deadline = Date.now() + 20000;
     let cursor = "", cursorAt = Infinity;
     for (let page = 0; page < 250 && Date.now() < deadline; page++) {
-      if (!inContext(chat, captured)) return "";
+      if (!current()) return "";
       let timer, batch;
       try {
         const options = cursor ? { count: 100, direction: "before", id: cursor } : { count: 100 };
@@ -264,7 +282,7 @@
           new Promise(function (_, reject) { timer = setTimeout(function () { reject(new Error("timeout")); }, Math.min(5000, Math.max(1, deadline - Date.now()))); })
         ]);
       } catch (_) { return ""; } finally { clearTimeout(timer); }
-      if (!inContext(chat, captured) || !Array.isArray(batch) || !batch.length) return "";
+      if (!current() || !Array.isArray(batch) || !batch.length) return "";
       let oldest = "", oldestAt = Infinity;
       for (const message of batch) {
         const found = keyOf(message);
@@ -280,11 +298,13 @@
     return "";
   }
   function jump(chat, item, captured, close) {
+    const seq = ++jumpGeneration, wpp = root.WPP;
+    const current = () => seq === jumpGeneration && root.WPP === wpp && inContext(chat, captured);
     if (!inContext(chat, captured)) { watch(); return; }
     const targetKey = captured + "|" + item.msg_token;
     if (close) close();
     function show() {
-      if (captured !== key(chat) || activeChat() !== chat) return false;
+      if (!current()) return false;
       if (deleted(item)) return false;
       const row = findRow(item);
       if (!row) return false;
@@ -295,7 +315,6 @@
     }
     if (deleted(item)) { unavailable.add(targetKey); notify(L("Mensagem indisponível. O marcador foi mantido.", "Message unavailable. The bookmark was kept.")); return; }
     if (show()) return;
-    const wpp = root.WPP;
     if (!wpp || !wpp.isReady || !wpp.chat || typeof wpp.chat.openChatAt !== "function") { unavailable.add(targetKey); notify(L("Mensagem indisponível. Tente novamente.", "Message unavailable. Try again.")); return; }
     const ids = [];
     if (/^(true|false)_/.test(item.msg_id)) ids.push(item.msg_id);
@@ -303,7 +322,7 @@
     (async function () {
       async function tryIds(candidates) {
         for (const id of [...new Set(candidates)]) {
-          if (captured !== key(chat) || activeChat() !== chat) return false;
+          if (!current()) return false;
           try {
             let timer;
             const opened = await Promise.race([
@@ -313,7 +332,7 @@
             if (opened === false && !show()) continue;
             for (let i = 0; i < 12; i++) {
               if (show()) return true;
-              if (captured !== key(chat) || activeChat() !== chat) return false;
+              if (!current()) return false;
               await new Promise(function (resolve) { setTimeout(resolve, 250); });
             }
           } catch (_) {}
@@ -321,9 +340,10 @@
         return false;
       }
       if (await tryIds(ids)) return;
-      const recovered = await historyKey(chat, item, captured);
+      if (!current()) return;
+      const recovered = await historyKey(chat, item, wpp, current);
       if (recovered && !ids.includes(recovered) && await tryIds([recovered])) return;
-      if (captured === key(chat) && activeChat() === chat) { unavailable.add(targetKey); notify(L("Mensagem indisponível. O marcador foi mantido.", "Message unavailable. The bookmark was kept.")); }
+      if (current()) { unavailable.add(targetKey); notify(L("Mensagem indisponível. O marcador foi mantido.", "Message unavailable. The bookmark was kept.")); }
     })();
   }
   function preserveScroll(row, change) {
@@ -388,22 +408,21 @@
     });
   }
   function schedulePaint() { if (!repaintTimer) repaintTimer = setTimeout(function () { repaintTimer = 0; paint(); }, 200); }
+  function loadChat(chat, expected) {
+    if (currentKey !== expected || !inContext(chat, expected)) return;
+    const epoch = lockEpoch;
+    refresh(chat).catch(function () { setTimeout(function () { if (epoch === lockEpoch) loadChat(chat, expected); }, 2000); });
+  }
   function watch() {
     const chat = activeChat(); const next = key(chat);
     if (next === currentKey) { schedulePaint(); return; }
-    currentKey = next; entries = []; ++generation; closeModal();
+    currentKey = next; entries = []; ++generation; ++jumpGeneration; closeModal();
     if (menuContext) {
       const context = menuContext; menuContext = null;
       if (context.panel.isConnected && context.host.style.display !== "none") context.close();
     }
     paint();
-    if (next) {
-      const load = function () {
-        if (currentKey !== next || key(chat) !== next || activeChat() !== chat) return;
-        refresh(chat).catch(function () { setTimeout(load, 2000); });
-      };
-      load();
-    }
+    if (next) loadChat(chat, next);
   }
   root.__wrBookmarkAdd = function (extract, chatId) {
     const chat = normalize(chatId), msgId = extract.msg_id || "";
@@ -471,6 +490,17 @@
       });
     }
     load();
+  };
+  root.addEventListener("whatrust-legacy-identity-verified", function () {
+    const chat = activeChat();
+    if (chat && identity()) refresh(chat).catch(function () {});
+  });
+  root.__wrBookmarksLockChanged = function () {
+    ++lockEpoch;
+    ++generation;
+    ++jumpGeneration;
+    writes = Promise.resolve();
+    watch();
   };
   const previousRelang = root.__wrRelang;
   root.__wrRelang = function () {

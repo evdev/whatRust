@@ -35,6 +35,7 @@
   }
   function hide() {
     clearTimeout(hideTimer); clearTimeout(probeTimer);
+    hideTimer = 0; probeTimer = 0;
     if (button) button.style.display = "none";
     row = null; message = null; reactionControl = null; forwardControl = null; messageId = "";
   }
@@ -126,7 +127,7 @@
     if (blocked() || !container.isConnected || !msg.isConnected || msg.getAttribute("data-id") !== messageId) { hide(); return; }
     var reaction = reactionIn(container, msg);
     if (!reaction) {
-      if (attempts > 0) probeTimer = setTimeout(function () { position(container, msg, attempts - 1); }, 50);
+      if (attempts > 0) probeTimer = setTimeout(function () { probeTimer = 0; position(container, msg, attempts - 1); }, 50);
       return;
     }
     createButton();
@@ -135,7 +136,15 @@
     forwardControl = null;
     var rect = reaction.getBoundingClientRect();
     var direction = outgoing(container, msg, reaction) ? -1 : 1;
-    var location = avoidForwardButton(direction < 0 ? rect.left - 36 : rect.right + 4, rect.top + (rect.height - 32) / 2, direction);
+    var left = direction < 0 ? rect.left - 36 : rect.right + 4;
+    var top = rect.top + (rect.height - 32) / 2;
+    if (left < 0 || left + 32 > window.innerWidth) {
+      left = rect.left + (rect.width - 32) / 2;
+      top = rect.top >= 36 ? rect.top - 36 : rect.bottom + 4;
+    }
+    var location = avoidForwardButton(left, top, direction);
+    location.left = Math.max(0, Math.min(Math.max(0, window.innerWidth - 32), location.left));
+    if (window.innerHeight) location.top = Math.max(0, Math.min(Math.max(0, window.innerHeight - 32), location.top));
     button.style.left = location.left + "px";
     button.style.top = location.top + "px";
     button.style.display = "flex";
@@ -171,10 +180,21 @@
     if (!msg) return;
     if (!container || !container.contains(msg)) container = msg.closest('[role="row"]') || msg;
     clearTimeout(hideTimer);
-    if (row === container && message === msg) return;
+    if (row === container && message === msg && messageId === msg.getAttribute("data-id")) {
+      if (reactionControl) {
+        var style = window.getComputedStyle(reactionControl);
+        if (!reactionControl.isConnected || style.display === "none" || style.visibility === "hidden" || style.opacity === "0") {
+          reactionControl = null;
+          if (button) button.style.display = "none";
+        }
+      }
+      // WhatsApp can mount its hover controls after the first probe finishes.
+      if (!reactionControl && !probeTimer) probeTimer = setTimeout(function () { probeTimer = 0; position(container, msg, 12); }, 0);
+      return;
+    }
     hide(); row = container; message = msg; messageId = msg.getAttribute("data-id");
     // Let WhatsApp finish updating its hover controls for the newly entered row.
-    probeTimer = setTimeout(function () { position(container, msg, 12); }, 0);
+    probeTimer = setTimeout(function () { probeTimer = 0; position(container, msg, 12); }, 0);
   }, true);
   document.addEventListener("mouseout", function (event) {
     if (!row || !inHoverArea(event.target) || inHoverArea(event.relatedTarget)) return;

@@ -12,11 +12,73 @@
   const MAX_PAGES = 4;
   const MAX_CHATS = 32;
   const L = (pt, en) => root.__WR_LANG === "en" ? en : pt;
-  const invoke = (command, args = {}) => Promise.resolve().then(() => root.__TAURI__.core.invoke(command, args));
+  let boundIdentity = "", identityRequest = null, suspension = Promise.resolve(), observedScope = null, scopeVersion = 0;
+  function attentionIdentity() {
+    if (typeof root.__wrScheduleIdentity === "function") {
+      try { return root.__wrScheduleIdentity() || ""; } catch { return ""; }
+    }
+    if (typeof root.__wrStandinAccountIdentity !== "function") return null;
+    try {
+      const identity = root.__wrStandinAccountIdentity() || "";
+      return identity.endsWith("@c.us") ? identity : "";
+    } catch { return ""; }
+  }
+  function attentionScope() {
+    return { wpp: root.WPP || null, model: root.WPP?.conn || null, identity: attentionIdentity() };
+  }
+  function sameAttentionScope(scope) {
+    return scope.wpp === (root.WPP || null) && scope.model === (root.WPP?.conn || null) && scope.identity === attentionIdentity();
+  }
+  function syncAttentionScope() {
+    const next = attentionScope(), previous = observedScope;
+    observedScope = next;
+    if (!previous || (previous.wpp === next.wpp && previous.model === next.model && previous.identity === next.identity)) return;
+    boundIdentity = "";
+    scopeVersion++;
+    latestRequest++;
+    mutations = 0;
+    refreshPending = null;
+    snapshot = null;
+    clearCollection();
+    mounted?.close();
+    root.dispatchEvent(new Event("whatrust-attention-update"));
+    if (next.identity !== null) {
+      suspension = suspension.then(() => root.__TAURI__.core.invoke("attention_suspend", {})).catch(() => {});
+    }
+  }
+  function ensureAttentionIdentity(identity) {
+    if (identity === null) return Promise.resolve(true);
+    if (!identity) return Promise.resolve(false);
+    if (boundIdentity === identity) return Promise.resolve(true);
+    if (identityRequest) return identityRequest.then(() => ensureAttentionIdentity(identity));
+    identityRequest = suspension.then(() => root.__TAURI__.core.invoke("attention_bind_identity", { identity }))
+      .then(() => {
+        if (attentionIdentity() !== identity) return false;
+        boundIdentity = identity;
+        return true;
+      }).catch(() => false).finally(() => { identityRequest = null; });
+    return identityRequest;
+  }
+  const invoke = (command, args = {}) => {
+    syncAttentionScope();
+    const scope = attentionScope();
+    return Promise.resolve().then(async () => {
+      if (!await ensureAttentionIdentity(scope.identity) || !sameAttentionScope(scope)) throw new Error("identity_unavailable");
+      const undoMove = command === "attention_action" && args.action === "undo"
+        && snapshot?.items?.some(item => item.id === args.id && item.state === "moved");
+      if ((command === "attention_matches" || command === "attention_move" || undoMove) && typeof root.__wrTodoEnsureIdentity === "function") {
+        if (!await root.__wrTodoEnsureIdentity() || !sameAttentionScope(scope)) throw new Error("identity_unavailable");
+      }
+      const result = await root.__TAURI__.core.invoke(command, scope.identity === null ? args : { ...args, identity: scope.identity });
+      if (!sameAttentionScope(scope)) throw new Error("identity_changed");
+      return result;
+    });
+  };
   let snapshot = null;
   let mounted = null;
   let latestRequest = 0;
   let refreshPending;
+  let refreshRequest = 0;
   let mutations = 0;
   let wakeTimer;
   let tickPending;
@@ -83,6 +145,7 @@
     const previous = snapshot;
     snapshot = value;
     if (!value.enabled) clearCollection();
+    else if (liveQueue.size || lostSince !== null) flushSoon();
     if (value.next_check !== previous?.next_check || value.enabled !== previous?.enabled) {
       clearTimeout(wakeTimer);
       if (value.enabled && value.next_check > Date.now() + 1000) {
@@ -94,34 +157,44 @@
   }
 
   function refresh() {
+    syncAttentionScope();
     if (root.__whatrustLocked) {
+      latestRequest++;
+      refreshPending = null;
       snapshot = null;
-      clearCollection();
+      clearCollection(true);
       root.dispatchEvent(new Event("whatrust-attention-update"));
       mounted?.close();
       return Promise.resolve(null);
     }
-    if (refreshPending) return refreshPending;
+    if (refreshPending && refreshRequest === latestRequest) return refreshPending;
     if (mutations) return Promise.resolve(snapshot);
     const seq = ++latestRequest;
-    refreshPending = invoke("attention_list").then(value => {
-      if (seq === latestRequest && !root.__whatrustLocked) applyState(value);
+    const pending = invoke("attention_list").then(value => {
+      if (seq !== latestRequest || root.__whatrustLocked) return null;
+      applyState(value);
       return value;
-    }).catch(() => null).finally(() => { refreshPending = null; });
-    return refreshPending;
+    }).catch(() => null).finally(() => { if (refreshPending === pending) refreshPending = null; });
+    refreshRequest = seq;
+    refreshPending = pending;
+    return pending;
   }
 
   async function mutate(command, args) {
+    syncAttentionScope();
     // A slow list response must not undo a user action in the visible inbox.
     const seq = ++latestRequest;
+    const version = scopeVersion;
     mutations++;
     try {
       const value = await invoke(command, args);
       if (!root.__whatrustLocked && seq === latestRequest) applyState(value);
       return value;
     } finally {
-      mutations--;
-      if (!mutations) setTimeout(refresh, 0);
+      if (version === scopeVersion) {
+        mutations--;
+        if (!mutations) setTimeout(refresh, 0);
+      }
     }
   }
 
@@ -828,16 +901,46 @@
 
   const liveQueue = new Map();
   let liveTimer;
+  let flushPending;
+  let collectionEpoch = 0;
   let subscribed;
+  const subscriptions = new WeakMap();
   let discovery;
   let offline = false;
   let discoveryRetryAt = 0;
+  let lostSince = null;
+  let lossVersion = 0;
 
-  function clearCollection() {
-    liveQueue.clear();
+  function recordLoss(at) {
+    lostSince = lostSince === null ? at : Math.min(lostSince, at);
+    lossVersion++;
+  }
+
+  function clearCollection(preserveRevocations = false) {
+    collectionEpoch++;
+    if (preserveRevocations) {
+      // Lock must discard queued message text. Keep only deletion identifiers
+      // for the same account so they can be applied after unlocking.
+      for (const [id, row] of liveQueue) {
+        if (!row.deleted) {
+          recordLoss(row.at_ms);
+          liveQueue.delete(id);
+        } else {
+          liveQueue.set(id, {
+            message: { msg_id: id, msg_token: row.message.msg_token, chat_id: row.message.chat_id, kind: "other" },
+            at_ms: row.at_ms, from_me: row.from_me, deleted: true,
+          });
+        }
+      }
+    } else {
+      liveQueue.clear();
+      lostSince = null;
+      lossVersion++;
+    }
     groupRoster.clear();
     clearTimeout(liveTimer);
     liveTimer = null;
+    flushPending = null;
     discovery = null;
     discoveryRetryAt = 0;
   }
@@ -853,8 +956,10 @@
   }
 
   function stamp(value) {
-    const time = Number(value) || 0;
-    return time > 0 && time < 1e12 ? time * 1000 : time;
+    const time = Number(value);
+    if (!Number.isFinite(time) || time <= 0) return 0;
+    const ms = Math.round(time < 1e12 ? time * 1000 : time);
+    return Number.isSafeInteger(ms) && ms <= 8.64e15 ? ms : 0;
   }
 
   function canonicalChat(id) {
@@ -994,7 +1099,7 @@
 
   function connected() {
     const wpp = root.WPP;
-    if (!wpp?.isReady || !wpp.chat || root.__whatrustLocked) return false;
+    if (!wpp?.isReady || !wpp.chat || root.__whatrustLocked || attentionIdentity() === "") return false;
     try {
       return wpp.conn?.isMainReady?.() !== false && wpp.conn?.isAuthenticated?.() !== false
         && wpp.conn?.isOnline?.() !== false;
@@ -1004,17 +1109,22 @@
   }
 
   async function ingest(messages, coverage) {
+    syncAttentionScope();
     if (!snapshot?.enabled || root.__whatrustLocked) return;
+    const epoch = collectionEpoch;
+    const source = root.WPP;
+    const connection = attentionScope();
     const scope = scopeKey(snapshot);
     const allowedMessages = messages.filter(row => allowed(row.message.chat_id));
-    if (!allowedMessages.length && !coverage) return;
+    const loss = lostSince, lossAtVersion = lossVersion;
+    if (!allowedMessages.length && !coverage && loss === null) return;
     const groupIds = [...new Set(allowedMessages.filter(row => row.group_context).map(row => row.message.chat_id))];
     for (const chatId of groupIds) {
       let cached = groupRoster.get(chatId);
       if ((!cached || Date.now() - cached.at > 5 * MINUTE) && root.WPP?.group?.getParticipants) {
         try {
           const models = await bounded(() => root.WPP.group.getParticipants(chatId));
-          if (Array.isArray(models)) {
+          if (source === root.WPP && epoch === collectionEpoch && Array.isArray(models)) {
             cached = { at: Date.now(), models };
             groupRoster.set(chatId, cached);
           }
@@ -1035,48 +1145,73 @@
         row.group_context.participants = row.group_context.participants.slice(0, 12);
       }
     }
-    if (!snapshot?.enabled || root.__whatrustLocked || scopeKey(snapshot) !== scope) throw new Error("WhatsApp scope changed");
+    if (source !== root.WPP || !sameAttentionScope(connection) || epoch !== collectionEpoch || !snapshot?.enabled || root.__whatrustLocked || scopeKey(snapshot) !== scope) throw new Error("WhatsApp scope changed");
     const currentMessages = allowedMessages.filter(row => allowed(row.message.chat_id));
-    await invoke("attention_ingest", { messages: currentMessages, coverage });
+    await invoke("attention_ingest", { messages: currentMessages, coverage, loss_since: loss });
+    if (epoch === collectionEpoch && lossAtVersion === lossVersion) lostSince = null;
   }
 
   function flushSoon() {
     if (!liveTimer) liveTimer = setTimeout(flush, 350);
   }
 
-  async function flush() {
+  function flush() {
     liveTimer = null;
-    if (!snapshot?.enabled || root.__whatrustLocked) return;
-    const sent = Array.from(liveQueue).slice(0, PAGE_SIZE);
-    if (!sent.length) return;
-    try {
-      await ingest(sent.map(([, row]) => row));
+    if (flushPending) return flushPending;
+    if (!snapshot?.enabled || root.__whatrustLocked) return Promise.resolve();
+    const sent = [];
+    for (const entry of liveQueue) {
+      sent.push(entry);
+      if (sent.length === PAGE_SIZE) break;
+    }
+    if (!sent.length && lostSince === null) return Promise.resolve();
+    const epoch = collectionEpoch;
+    const pending = ingest(sent.map(([, row]) => row)).then(() => {
+      if (epoch !== collectionEpoch) return;
       for (const [id, row] of sent) {
         if (liveQueue.get(id) === row) liveQueue.delete(id);
       }
       if (liveQueue.size) flushSoon();
-    } catch {
+    }).catch(() => {
+      if (epoch !== collectionEpoch) return;
       // Keep entries until accepted. Recovery also reads back from the last
       // persisted discovery position if this account view goes away.
       if (!liveTimer) liveTimer = setTimeout(flush, 5000);
-    }
+    }).finally(() => { if (flushPending === pending) flushPending = null; });
+    flushPending = pending;
+    return pending;
   }
 
   function queue(row) {
+    syncAttentionScope();
+    if (!snapshot?.enabled || root.__whatrustLocked) return;
     if (!row || (!row.deleted && row.at_ms < (snapshot?.backfill_from || snapshot?.since || 0) - OVERLAP)) return;
     const id = row.message.msg_id;
     const previous = liveQueue.get(id);
     if ((!previous?.deleted || row.deleted) && (!previous?.edited_at || (row.edited_at || 0) >= previous.edited_at || row.deleted)) {
       liveQueue.set(id, row);
     }
-    if (liveQueue.size > 1000) liveQueue.delete(liveQueue.keys().next().value);
+    if (liveQueue.size > 1000) {
+      // Edits and deletions to old messages may not appear in a later history
+      // scan. Retain them even under pressure; ordinary messages can be
+      // recovered by a backfill, and their loss must be visible until then.
+      let discard;
+      for (const entry of liveQueue) {
+        if (!entry[1].deleted && !entry[1].edited_at) { discard = entry; break; }
+      }
+      if (discard) {
+        liveQueue.delete(discard[0]);
+        recordLoss(discard[1].at_ms);
+      }
+    }
     flushSoon();
   }
 
   function onRevoke(payload) {
-    const id = idOf(payload?.refId);
+    const reference = payload?.refId || payload?.id;
+    const id = idOf(reference);
     const token = messageToken(id);
-    const chat = chatFor(payload?.refId);
+    const chat = chatFor(reference);
     if (!token || !allowed(chat)) return;
     queue({
       message: { msg_id: id, msg_token: token, chat_id: chat, kind: "other" },
@@ -1085,26 +1220,39 @@
   }
 
   function arm() {
+    syncAttentionScope();
     const wpp = root.WPP;
-    if (!wpp?.isReady || typeof wpp.on !== "function" || wpp === subscribed) return;
+    if (!wpp?.isReady || typeof wpp.on !== "function") return;
+    if (subscribed && subscribed !== wpp) clearCollection();
     subscribed = wpp;
-    wpp.on("chat.new_message", raw => {
-      if (snapshot?.enabled) queue(mapMessage(raw));
-    });
-    wpp.on("chat.msg_edited", payload => {
-      if (snapshot?.enabled) queue(mapMessage(payload?.msg, undefined, undefined, true));
-    });
-    wpp.on("chat.msg_revoke", onRevoke);
-    const reconnect = online => {
-      if (online === false) {
-        discovery = null;
-        offline = true;
-      }
-      tick();
+    let events = subscriptions.get(wpp);
+    if (!events) { events = new Set(); subscriptions.set(wpp, events); }
+    const listen = (name, callback) => {
+      if (events.has(name)) return;
+      wpp.on(name, (...args) => { if (root.WPP === wpp) { syncAttentionScope(); callback(...args); } });
+      events.add(name);
     };
-    wpp.on("conn.online", reconnect);
-    wpp.on("conn.main_ready", reconnect);
-    wpp.on("conn.logout", () => { groupRoster.clear(); reconnect(false); });
+    try {
+      listen("chat.new_message", raw => {
+        if (snapshot?.enabled) queue(mapMessage(raw));
+      });
+      listen("chat.msg_edited", payload => {
+        if (snapshot?.enabled) queue(mapMessage(payload?.msg, undefined, undefined, true));
+      });
+      listen("chat.msg_revoke", onRevoke);
+      const reconnect = online => {
+        if (online === false) {
+          discovery = null;
+          offline = true;
+        }
+        tick();
+      };
+      listen("conn.online", reconnect);
+      listen("conn.main_ready", reconnect);
+      listen("conn.authenticated", reconnect);
+      listen("conn.logout", () => { clearCollection(); reconnect(false); });
+      listen("conn.require_auth", () => { clearCollection(); reconnect(false); });
+    } catch { /* Retry failed registrations on the next check. */ }
   }
 
   function bounded(job) {
@@ -1118,39 +1266,42 @@
     return JSON.stringify([state.since, state.backfill_from, state.excluded_chats, state.group_chats]);
   }
 
-  async function startDiscovery(state) {
+  async function startDiscovery(state, source) {
     const now = Date.now();
     const boundary = state.backfill_from || state.catch_up_from || state.since || now;
     const retentionStart = state.oldest_available || 0;
     const oldest = Math.max(state.backfill_from || state.since || 0, boundary - OVERLAP, retentionStart);
-    const list = await bounded(() => root.WPP.chat.list({ ignoreGroupMetadata: true }));
+    const list = await bounded(() => source.chat.list({ ignoreGroupMetadata: true }));
     if (!Array.isArray(list)) throw new Error("WhatsApp chat list unavailable");
     const chats = [];
     for (const raw of list) {
       const id = canonicalChat(raw.id);
       if (!allowed(id, state)) continue;
       const latest = stamp(raw.t || raw.attributes?.t || raw.lastMessage?.t);
-      if ((!latest && !raw.lastReceivedKey && !raw.unreadCount) || (latest && latest < oldest)) continue;
+      // A missing timestamp or last-message key is not proof that a chat is
+      // empty; WhatsApp may not have populated its summary yet.
+      if (latest && latest < oldest) continue;
       chats.push({ id, name: raw.formattedTitle || raw.name || "", cursor: "", oldestAt: Infinity });
     }
     return { through: now, boundary, oldest, chats, index: 0, incomplete: boundary < retentionStart,
       failed: false, scope: scopeKey(state) };
   }
 
-  async function advanceChat(scan, chat) {
+  async function advanceChat(scan, chat, source, epoch) {
     for (let page = 0; page < MAX_PAGES; page++) {
       const options = chat.cursor
         ? { count: PAGE_SIZE, direction: "before", id: chat.cursor }
         : { count: PAGE_SIZE };
-      const rawMessages = await bounded(() => root.WPP.chat.getMessages(chat.id, options));
+      const rawMessages = await bounded(() => source.chat.getMessages(chat.id, options));
+      if (source !== root.WPP || epoch !== collectionEpoch) throw new Error("WhatsApp connection changed");
       if (!Array.isArray(rawMessages)) throw new Error("WhatsApp messages unavailable");
-      if (!rawMessages.length) return chat.oldestAt <= scan.boundary ? "complete" : "partial";
+      if (!rawMessages.length) return !chat.incomplete && chat.oldestAt <= scan.boundary ? "complete" : "partial";
       let earliest = null;
       const rows = [];
       for (const raw of rawMessages) {
-        const id = idOf(raw.id);
-        const at = stamp(raw.t || raw.attributes?.t);
-        if (!id || !at) continue;
+        const id = idOf(raw?.id || raw?.attributes?.id);
+        const at = stamp(raw?.t || raw?.attributes?.t || raw?.attributes?.timestamp);
+        if (!id || !at) { chat.incomplete = true; continue; }
         if (id !== chat.cursor && (!earliest || at < earliest.at)) earliest = { id, at };
         if (at < scan.oldest) continue;
         const row = mapMessage(raw, chat.id, chat.name);
@@ -1159,8 +1310,8 @@
       if (snapshot?.enabled && scopeKey(snapshot) === scan.scope && connected()) await ingest(rows);
       else throw new Error("WhatsApp discovery paused");
       if (!earliest || earliest.at > chat.oldestAt) return "partial";
-      if (earliest.at <= scan.oldest) return "complete";
-      if (rawMessages.length < PAGE_SIZE) return earliest.at <= scan.boundary ? "complete" : "partial";
+      if (earliest.at <= scan.oldest) return chat.incomplete ? "partial" : "complete";
+      if (rawMessages.length < PAGE_SIZE) return !chat.incomplete && earliest.at <= scan.boundary ? "complete" : "partial";
       chat.cursor = earliest.id;
       chat.oldestAt = earliest.at;
     }
@@ -1169,6 +1320,10 @@
 
   async function collect(state) {
     if (!state?.enabled || root.__whatrustLocked) return;
+    syncAttentionScope();
+    if (!snapshot?.enabled) return;
+    const source = root.WPP, epoch = collectionEpoch, connection = attentionScope();
+    const current = () => source === root.WPP && sameAttentionScope(connection) && epoch === collectionEpoch;
     if (!connected()) {
       offline = true;
       discovery = null;
@@ -1184,18 +1339,23 @@
     if (state.pause === "offline") {
       await ingest([], { through: state.catch_up_from || state.since || 0, partial: true });
       await refresh();
+      if (!current()) return;
     }
     if (Date.now() < discoveryRetryAt) return;
-    if (!discovery || discovery.scope !== scopeKey(state)) discovery = await startDiscovery(state);
+    if (!discovery || discovery.scope !== scopeKey(state)) {
+      const next = await startDiscovery(state, source);
+      if (!current()) return;
+      discovery = next;
+    }
     const scan = discovery;
     const started = Date.now();
     const count = Math.min(MAX_CHATS, scan.chats.length - scan.index);
     for (let checked = 0; scan.index < scan.chats.length && checked < count && Date.now() - started < 40_000; checked++) {
       const chat = scan.chats[scan.index];
-      if (discovery !== scan || !snapshot?.enabled || !connected() || scopeKey(snapshot) !== scan.scope) return;
+      if (!current() || discovery !== scan || !snapshot?.enabled || !connected() || scopeKey(snapshot) !== scan.scope) return;
       let step;
       try {
-        step = allowed(chat.id) ? await advanceChat(scan, chat) : "complete";
+        step = allowed(chat.id) ? await advanceChat(scan, chat, source, epoch) : "complete";
       } catch {
         // Keep the shared cursor behind any failed read. Other chats can still
         // be discovered in this pass, and a later pass can retry the failure.
@@ -1210,7 +1370,7 @@
       scan.incomplete ||= step === "partial";
       scan.index++;
     }
-    if (discovery !== scan || !snapshot?.enabled || !connected() || scopeKey(snapshot) !== scan.scope) return;
+    if (!current() || discovery !== scan || !snapshot?.enabled || !connected() || scopeKey(snapshot) !== scan.scope) return;
     const exhausted = scan.index === scan.chats.length;
     const finished = exhausted && !scan.failed;
     await ingest([], {
@@ -1248,8 +1408,8 @@
   }
 
   if (root.__WHATRUST_TEST) {
-    root.__whatrustAttentionApi = { groupContext, mapMessage, ingest, badge, mount, collect, queue, flush,
-      setSnapshot: value => { snapshot = value; mounted?.render(); } };
+    root.__whatrustAttentionApi = { groupContext, mapMessage, ingest, badge, mount, collect, queue, flush, refresh, action, arm, invoke,
+      getSnapshot: () => snapshot, setSnapshot: value => { snapshot = value; mounted?.render(); } };
     return;
   }
   root.__wrAttention = { mount, badge, mark, refresh };
@@ -1259,6 +1419,7 @@
   root.addEventListener("offline", tick);
   document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
   setInterval(tick, MINUTE);
+  setInterval(arm, 5000);
   const ready = () => {
     arm();
     if (!subscribed) setTimeout(ready, 1000);

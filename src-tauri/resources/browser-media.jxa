@@ -43,7 +43,7 @@ function perform(request) {
         if (record.kind === 'tab') {
           // Chrome's tab mute survives navigation and moving between windows.
           if (safari || tabId !== record.tabId) continue;
-        } else if (windowId !== record.windowId || url !== record.url || (!safari && tabId !== record.tabId)) continue;
+        } else if (url !== record.url || (safari ? windowId !== record.windowId : tabId !== record.tabId)) continue;
       }
       let tabAudio = null;
       if (!safari) {
@@ -75,7 +75,7 @@ function perform(request) {
         } else if (request.op === 'command') {
           const record = request.record;
           const expected = JSON.stringify({ index: record.index, token: record.token, src: record.src, pause: request.pause });
-          const js = `(function(){const r=${expected},m=document.querySelectorAll('audio,video')[r.index],map=globalThis[Symbol.for('whatrust.media-interruption')];if(!m||!map||map.get(m)!==r.token||(m.currentSrc||m.src||'')!==r.src||m.ended)return 'skip';if(r.pause&&!m.paused){m.pause();return m.paused?'ok':'skip'}if(!r.pause&&m.paused){m.play().catch(()=>{});map.delete(m);return 'ok'}return 'skip'})()`;
+          const js = `(function(){const r=${expected},map=globalThis[Symbol.for('whatrust.media-interruption')];if(!map)return 'skip';const m=Array.from(document.querySelectorAll('audio,video')).find(e=>map.get(e)===r.token);if(!m||(m.currentSrc||m.src||'')!==r.src||m.ended)return 'skip';if(r.pause&&!m.paused){m.pause();return m.paused?'ok':'skip'}if(!r.pause&&m.paused){m.play().catch(()=>{});map.delete(m);return 'ok'}return 'skip'})()`;
           return JSON.stringify({ ok: String(execute(tab, js)) === 'ok' });
         }
       } catch (_) {

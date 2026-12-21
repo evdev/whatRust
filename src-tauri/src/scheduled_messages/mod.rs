@@ -64,6 +64,26 @@ struct View {
     ready_since: Option<i64>,
 }
 
+fn matching_identity<'a>(view: Option<&'a View>, expected: Option<&str>) -> Option<&'a str> {
+    view.and_then(|view| view.identity.as_deref())
+        .filter(|identity| Some(*identity) == expected)
+}
+
+pub(crate) fn view_matches_identity(app: &AppHandle, label: &str, identity: &str) -> bool {
+    let (Some(state), Some(account)) =
+        (app.try_state::<Scheduler>(), accounts::id_from_label(label))
+    else {
+        return false;
+    };
+    let inner = state.acquire();
+    reported_identity_matches(&inner, account, identity)
+}
+
+fn reported_identity_matches(inner: &Inner, account: &str, identity: &str) -> bool {
+    !identity.is_empty() && matching_identity(inner.views.get(account), Some(identity)).is_some()
+}
+
+#[derive(Clone)]
 struct Stage {
     account: String,
     identity: String,
@@ -71,6 +91,8 @@ struct Stage {
     files: Vec<Attachment>,
     received: Vec<u64>,
     expires: Instant,
+    preparing: bool,
+    cancelled: bool,
 }
 
 #[derive(Clone)]
@@ -163,13 +185,45 @@ impl Inner {
         Ok((view, view.identity.as_deref().ok_or("account_unavailable")?))
     }
 
+    fn user_view_for<'a>(
+        &'a self,
+        account: &str,
+        expected: Option<&str>,
+    ) -> Result<(&'a View, &'a str), String> {
+        let (view, identity) = self.user_view(account)?;
+        if expected != Some(identity) {
+            return Err("identity_changed".into());
+        }
+        Ok((view, identity))
+    }
+
     fn drop_stage(&mut self, stage_id: &str) {
+        if let Some(stage) = self.stages.get_mut(stage_id) {
+            if stage.preparing {
+                // Preparation owns these files until it returns. Deleting an
+                // open file can fail on Windows, so defer cleanup until then.
+                stage.cancelled = true;
+                return;
+            }
+        }
         if let Some(stage) = self.stages.remove(stage_id) {
             if let Ok(path) = self.path() {
                 for attachment in stage.files {
                     let _ = fs::remove_file(file_path(path, &attachment.id));
                 }
             }
+        }
+    }
+
+    fn finish_stage_preparation(&mut self, stage_id: &str) {
+        let cancelled = if let Some(stage) = self.stages.get_mut(stage_id) {
+            stage.preparing = false;
+            stage.cancelled
+        } else {
+            false
+        };
+        if cancelled {
+            self.drop_stage(stage_id);
         }
     }
 
@@ -227,25 +281,73 @@ pub fn forget_view(app: &AppHandle, label: &str) {
     }
 }
 
-pub fn remove_account(app: &AppHandle, account: &str) {
+fn protects_view(
+    has_job: bool,
+    has_stage: bool,
+    unlocked: bool,
+    due: Option<i64>,
+    now: i64,
+) -> bool {
+    has_job || has_stage || (unlocked && due.is_some_and(|due| due <= now.saturating_add(WARM_MS)))
+}
+
+/// Keep a background view alive while it is needed for scheduled work.
+pub fn view_needed(app: &AppHandle, label: &str) -> bool {
+    let (Some(state), Some(account)) =
+        (app.try_state::<Scheduler>(), accounts::id_from_label(label))
+    else {
+        return false;
+    };
+    let mut inner = state.acquire();
+    let has_job = inner.jobs.contains_key(account);
+    let has_stage = inner.stages.values().any(|stage| stage.account == account);
+    if has_job || has_stage {
+        return true;
+    }
+    let unlocked = inner.unlocked;
+    if !unlocked {
+        return false;
+    }
+    // If the store cannot be read, do not discard a view whose next deadline
+    // is unknown. The scheduler will retry its own storage operation.
+    match inner.storage(app).and_then(|store| store.deadlines()) {
+        Ok(deadlines) => protects_view(
+            false,
+            false,
+            unlocked,
+            deadlines
+                .into_iter()
+                .find_map(|(profile, due)| (profile == account).then_some(due)),
+            now_ms(),
+        ),
+        Err(_) => true,
+    }
+}
+
+pub fn remove_account(app: &AppHandle, account: &str) -> Result<(), String> {
     let Some(state) = app.try_state::<Scheduler>() else {
-        return;
+        return Err("Could not access scheduled-message storage".into());
     };
     let mut inner = state.acquire();
     inner.views.remove(account);
     inner.jobs.remove(account);
+    let stages: Vec<_> = inner
+        .stages
+        .iter()
+        .filter_map(|(id, stage)| (stage.account == account).then_some(id.clone()))
+        .collect();
+    for id in stages {
+        inner.drop_stage(&id);
+    }
     inner.warmed.remove(account);
     inner.warm_attempts.remove(account);
-    if inner
+    let result = inner
         .storage(app)
-        .and_then(|store| store.remove_account(account))
-        .is_err()
-    {
-        crate::dlog::log("scheduler: could not delete removed account data");
-    }
+        .and_then(|store| store.remove_account(account));
     inner.notify = true;
     inner.collect_files = true;
     state.signal(&mut inner);
+    result.map_err(|error| format!("Could not remove scheduled messages: {error}"))
 }
 
 fn run(app: AppHandle) {
@@ -350,12 +452,13 @@ fn tick(app: &AppHandle, inner: &mut Inner, now: i64, mono: Instant) -> Result<T
         .stages
         .iter()
         .filter_map(|(id, stage)| {
-            let stale = stage.expires <= mono
-                || !inner.unlocked
-                || inner.views.get(&stage.account).is_none_or(|view| {
-                    view.session != stage.session
-                        || view.identity.as_deref() != Some(&stage.identity)
-                });
+            let stale = !stage.cancelled
+                && (stage.expires <= mono
+                    || !inner.unlocked
+                    || inner.views.get(&stage.account).is_none_or(|view| {
+                        view.session != stage.session
+                            || view.identity.as_deref() != Some(&stage.identity)
+                    }));
             stale.then_some(id.clone())
         })
         .collect();
@@ -536,7 +639,7 @@ fn tick(app: &AppHandle, inner: &mut Inner, now: i64, mono: Instant) -> Result<T
     for job in inner.jobs.values() {
         earlier(&mut next_mono, job.deadline);
     }
-    for stage in inner.stages.values() {
+    for stage in inner.stages.values().filter(|stage| !stage.cancelled) {
         earlier(&mut next_mono, stage.expires);
     }
     let next_clock = next_wall
@@ -678,7 +781,7 @@ fn account(app: &AppHandle, window: &Webview) -> Result<String, String> {
     let id = accounts::id_from_label(window.label())
         .filter(|id| crate::todo::valid_account_id(id))
         .ok_or("forbidden")?;
-    if !accounts::load(app)
+    if !accounts::load_checked(app)?
         .accounts
         .iter()
         .any(|account| account.id == id)
@@ -756,14 +859,18 @@ pub fn schedule_report(
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn schedule_snapshot(window: Webview, app: AppHandle) -> Result<Snapshot, String> {
+pub fn schedule_snapshot(
+    window: Webview,
+    app: AppHandle,
+    expected_identity: Option<String>,
+) -> Result<Snapshot, String> {
     let account = auth(&app, &window)?;
     let state = app.state::<Scheduler>();
     let mut inner = state.acquire();
     lock::require_unlocked(&app)?;
     let view = inner.views.get(&account);
-    let can_send = view.is_some_and(|view| view.ready_since.is_some());
-    let identity = view.and_then(|view| view.identity.clone());
+    let identity = matching_identity(view, expected_identity.as_deref()).map(str::to_owned);
+    let can_send = identity.is_some() && view.is_some_and(|view| view.ready_since.is_some());
     let store = inner.storage(&app)?;
     let (schedules, review) = if let Some(identity) = identity {
         (
@@ -791,9 +898,12 @@ pub fn schedule_snapshot(window: Webview, app: AppHandle) -> Result<Snapshot, St
 }
 
 #[tauri::command(async, rename_all = "snake_case")]
-pub fn schedule_save(window: Webview, app: AppHandle, input: SaveInput) -> Result<(), String> {
-    let profile_guard = accounts::lock_mutations();
-    let account = auth(&app, &window)?;
+pub fn schedule_save(
+    window: Webview,
+    app: AppHandle,
+    input: SaveInput,
+    expected_identity: Option<String>,
+) -> Result<(), String> {
     if !chat_valid(&input.chat_id)
         || input.chat_name.len() > 1024
         || input.text.len() > MAX_TEXT
@@ -801,76 +911,156 @@ pub fn schedule_save(window: Webview, app: AppHandle, input: SaveInput) -> Resul
     {
         return Err("invalid_message".into());
     }
+    let generation = lock::unlocked_generation(&app)?;
     let state = app.state::<Scheduler>();
-    let mut inner = state.acquire();
-    lock::require_unlocked(&app)?;
-    let (view, identity) = inner.user_view(&account)?;
-    let mut attachments = vec![];
-    if let Some(id) = &input.stage_id {
-        let stage = inner
-            .stages
-            .get(id)
-            .filter(|stage| {
-                stage.account == account
-                    && stage.identity == identity
-                    && stage.session == view.session
-                    && stage.expires > Instant::now()
-            })
-            .ok_or("attachment_stage_expired")?;
-        let path = inner.path()?;
-        for (attachment, received) in stage.files.iter().zip(&stage.received) {
-            let path = file_path(path, &attachment.id);
-            if *received != attachment.file.size {
-                return Err("attachment_incomplete".into());
+    let (account, session, identity, staged) = {
+        let _profile_guard = accounts::lock_mutations();
+        let account = auth(&app, &window)?;
+        let mut inner = state.acquire();
+        lock::require_generation(&app, generation)?;
+        let (view, identity) = inner.user_view_for(&account, expected_identity.as_deref())?;
+        let session = view.session.clone();
+        let identity = identity.to_string();
+        let staged = if let Some(id) = &input.stage_id {
+            let path = inner.path()?.to_path_buf();
+            let stage = inner
+                .stages
+                .get_mut(id)
+                .filter(|stage| {
+                    stage.account == account
+                        && stage.identity == identity
+                        && stage.session == session
+                        && stage.expires > Instant::now()
+                        && !stage.cancelled
+                })
+                .ok_or("attachment_stage_expired")?;
+            if stage.preparing {
+                return Err("attachment_stage_busy".into());
             }
-            let file = OpenOptions::new()
-                .write(true)
-                .open(path)
-                .map_err(|_| "attachment_storage")?;
-            if file.metadata().map_err(|_| "attachment_storage")?.len() != *received {
-                return Err("attachment_incomplete".into());
-            }
-            file.sync_all().map_err(|_| "attachment_storage")?;
-        }
-        #[cfg(unix)]
-        File::open(path.join("files"))
-            .and_then(|dir| dir.sync_all())
-            .map_err(|_| "attachment_storage")?;
-        attachments = prepare_staged_files(path, stage)?;
-    }
-    let identity = identity.to_owned();
-    let saved = inner
-        .storage(&app)
-        .and_then(|store| store.save(&account, &identity, &input, &attachments, now_ms()));
-    if saved.is_err() {
-        // Keep original upload bytes and sizes intact for a transaction retry.
-        if let Some(stage) = input.stage_id.as_ref().and_then(|id| inner.stages.get(id)) {
-            for attachment in &attachments {
-                if !stage
+            if stage.files.len() != stage.received.len()
+                || stage
                     .files
                     .iter()
-                    .any(|original| original.id == attachment.id)
-                {
-                    let _ = fs::remove_file(file_path(inner.path()?, &attachment.id));
+                    .zip(&stage.received)
+                    .any(|(file, received)| *received != file.file.size)
+            {
+                return Err("attachment_incomplete".into());
+            }
+            stage.preparing = true;
+            Some((id.clone(), path, stage.clone()))
+        } else {
+            None
+        };
+        (account, session, identity, staged)
+    };
+
+    // Flushing large uploads and encoding audio must not stall delivery or
+    // acknowledgement processing for other accounts.
+    let attachments = if let Some((id, path, stage)) = &staged {
+        prepare_stage_unlocked(&state, id, || {
+            sync_stage_files(path, stage).and_then(|()| prepare_staged_files(path, stage))
+        })?
+    } else {
+        vec![]
+    };
+
+    let result = (|| {
+        let _profile_guard = accounts::lock_mutations();
+        if auth(&app, &window)? != account {
+            return Err("account_unavailable".into());
+        }
+        let mut inner = state.acquire();
+        lock::require_generation(&app, generation)?;
+        let (view, current_identity) =
+            inner.user_view_for(&account, expected_identity.as_deref())?;
+        if current_identity != identity || view.session != session {
+            return Err("identity_changed".into());
+        }
+        if let Some((id, _, original)) = &staged {
+            let current = inner.stages.get(id).ok_or("attachment_stage_expired")?;
+            if !stage_still_valid(current, original, Instant::now()) {
+                return Err("attachment_stage_expired".into());
+            }
+        }
+        inner
+            .storage(&app)?
+            .save(&account, &identity, &input, &attachments, now_ms())?;
+        if let Some((id, _, _)) = &staged {
+            if let Some(stage) = inner.stages.remove(id) {
+                for original in stage.files {
+                    if !attachments.iter().any(|saved| saved.id == original.id) {
+                        let _ = fs::remove_file(file_path(inner.path()?, &original.id));
+                    }
                 }
             }
         }
+        inner.notify = true;
+        inner.collect_files = true;
         state.signal(&mut inner);
-        return saved;
-    }
-    if let Some(id) = input.stage_id {
-        if let Some(stage) = inner.stages.remove(&id) {
-            for original in stage.files {
-                if !attachments.iter().any(|saved| saved.id == original.id) {
-                    let _ = fs::remove_file(file_path(inner.path()?, &original.id));
+        Ok(())
+    })();
+
+    if result.is_err() {
+        if let Some((id, path, original)) = &staged {
+            for attachment in &attachments {
+                if !original.files.iter().any(|file| file.id == attachment.id) {
+                    let _ = fs::remove_file(file_path(path, &attachment.id));
                 }
             }
+            let mut inner = state.acquire();
+            inner.finish_stage_preparation(id);
+            state.signal(&mut inner);
         }
     }
-    inner.notify = true;
-    inner.collect_files = true;
-    state.signal(&mut inner);
-    drop(profile_guard);
+    result
+}
+
+fn prepare_stage_unlocked<T>(
+    scheduler: &Scheduler,
+    stage_id: &str,
+    prepare: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    match prepare() {
+        Ok(value) => Ok(value),
+        Err(error) => {
+            let mut inner = scheduler.acquire();
+            inner.finish_stage_preparation(stage_id);
+            scheduler.signal(&mut inner);
+            Err(error)
+        }
+    }
+}
+
+fn stage_still_valid(current: &Stage, original: &Stage, now: Instant) -> bool {
+    !current.cancelled
+        && current.preparing
+        && current.expires > now
+        && current.account == original.account
+        && current.identity == original.identity
+        && current.session == original.session
+        && current.received == original.received
+        && current
+            .files
+            .iter()
+            .map(|file| &file.id)
+            .eq(original.files.iter().map(|file| &file.id))
+}
+
+fn sync_stage_files(path: &Path, stage: &Stage) -> Result<(), String> {
+    for (attachment, received) in stage.files.iter().zip(&stage.received) {
+        let file = OpenOptions::new()
+            .write(true)
+            .open(file_path(path, &attachment.id))
+            .map_err(|_| "attachment_storage")?;
+        if file.metadata().map_err(|_| "attachment_storage")?.len() != *received {
+            return Err("attachment_incomplete".into());
+        }
+        file.sync_all().map_err(|_| "attachment_storage")?;
+    }
+    #[cfg(unix)]
+    File::open(path.join("files"))
+        .and_then(|dir| dir.sync_all())
+        .map_err(|_| "attachment_storage")?;
     Ok(())
 }
 
@@ -880,12 +1070,16 @@ pub fn schedule_cancel(
     app: AppHandle,
     id: String,
     revision: u32,
+    expected_identity: Option<String>,
 ) -> Result<(), String> {
     let account = auth(&app, &window)?;
     let state = app.state::<Scheduler>();
     let mut inner = state.acquire();
     lock::require_unlocked(&app)?;
-    let identity = inner.user_view(&account)?.1.to_owned();
+    let identity = inner
+        .user_view_for(&account, expected_identity.as_deref())?
+        .1
+        .to_owned();
     if inner
         .jobs
         .get(&account)
@@ -908,12 +1102,13 @@ pub fn schedule_decide(
     app: AppHandle,
     occurrence_id: String,
     action: Action,
+    expected_identity: Option<String>,
 ) -> Result<(), String> {
     let account = auth(&app, &window)?;
     let state = app.state::<Scheduler>();
     let mut inner = state.acquire();
     lock::require_unlocked(&app)?;
-    let (view, identity) = inner.user_view(&account)?;
+    let (view, identity) = inner.user_view_for(&account, expected_identity.as_deref())?;
     let identity = identity.to_owned();
     let ready = view.ready_since.is_some();
     if inner
@@ -1059,6 +1254,7 @@ pub fn schedule_stage_begin(
     window: Webview,
     app: AppHandle,
     files: Vec<FileInput>,
+    expected_identity: Option<String>,
 ) -> Result<String, String> {
     let account = auth(&app, &window)?;
     if !valid_voice_stage(&files)
@@ -1082,7 +1278,7 @@ pub fn schedule_stage_begin(
     let state = app.state::<Scheduler>();
     let mut inner = state.acquire();
     lock::require_unlocked(&app)?;
-    let (view, identity) = inner.user_view(&account)?;
+    let (view, identity) = inner.user_view_for(&account, expected_identity.as_deref())?;
     let session = view.session.clone();
     let identity = identity.to_owned();
     if inner
@@ -1115,6 +1311,8 @@ pub fn schedule_stage_begin(
             files,
             received,
             expires: Instant::now() + STAGE_TTL,
+            preparing: false,
+            cancelled: false,
         },
     );
     state.signal(&mut inner);
@@ -1157,6 +1355,9 @@ pub fn schedule_stage_chunk(
                 && stage.expires > Instant::now()
         })
         .ok_or("attachment_stage_expired")?;
+    if stage.preparing || stage.cancelled {
+        return Err("attachment_stage_busy".into());
+    }
     let attachment = stage.files.get(file_index).ok_or("invalid_attachment")?;
     let received = stage.received[file_index];
     if offset != received || received + bytes.len() as u64 > attachment.file.size {
@@ -1324,6 +1525,75 @@ pub fn schedule_delivery_result(
 mod tests {
     use super::*;
 
+    #[test]
+    fn page_identity_must_match_the_reported_login_for_schedules() {
+        let mut inner = Inner::default();
+        inner.views.insert(
+            "profile".into(),
+            View {
+                session: "session".into(),
+                identity: Some("111@c.us".into()),
+                ready_since: Some(1),
+            },
+        );
+        assert_eq!(
+            inner.user_view_for("profile", Some("111@c.us")).unwrap().1,
+            "111@c.us"
+        );
+        assert!(inner.user_view_for("profile", Some("222@c.us")).is_err());
+        assert!(inner.user_view_for("profile", None).is_err());
+        let view = inner.views.get("profile");
+        assert_eq!(matching_identity(view, Some("111@c.us")), Some("111@c.us"));
+        assert_eq!(matching_identity(view, Some("222@c.us")), None);
+        assert_eq!(matching_identity(view, None), None);
+    }
+
+    #[test]
+    fn changing_the_reported_login_invalidates_an_old_notification_scope() {
+        let mut inner = Inner::default();
+        assert!(!reported_identity_matches(&inner, "profile", "111@c.us"));
+        inner.views.insert(
+            "profile".into(),
+            View {
+                session: "first".into(),
+                identity: Some("111@c.us".into()),
+                ready_since: Some(1),
+            },
+        );
+        assert!(reported_identity_matches(&inner, "profile", "111@c.us"));
+        assert!(!reported_identity_matches(&inner, "profile", ""));
+        assert!(!reported_identity_matches(&inner, "other", "111@c.us"));
+        inner.views.insert(
+            "profile".into(),
+            View {
+                session: "second".into(),
+                identity: Some("222@c.us".into()),
+                ready_since: Some(2),
+            },
+        );
+        assert!(!reported_identity_matches(&inner, "profile", "111@c.us"));
+        assert!(reported_identity_matches(&inner, "profile", "222@c.us"));
+        inner.views.remove("profile");
+        assert!(!reported_identity_matches(&inner, "profile", "222@c.us"));
+    }
+
+    #[test]
+    fn scheduled_work_keeps_an_idle_account_view_alive() {
+        let now = 1_000_000;
+        assert!(protects_view(true, false, false, None, now));
+        assert!(protects_view(false, true, false, None, now));
+        assert!(protects_view(false, false, true, Some(now + WARM_MS), now));
+        assert!(!protects_view(
+            false,
+            false,
+            true,
+            Some(now + WARM_MS + 1),
+            now
+        ));
+        assert!(!protects_view(false, false, true, None, now));
+        assert!(!protects_view(false, false, false, Some(now), now));
+    }
+
     fn voice_stage(path: &Path) -> Stage {
         fs::create_dir_all(path.join("files")).unwrap();
         let wav = crate::voice_ogg::pcm_wav(&vec![0; 320], 16_000, 1);
@@ -1344,7 +1614,102 @@ mod tests {
             }],
             received: vec![wav.len() as u64],
             expires: Instant::now() + STAGE_TTL,
+            preparing: false,
+            cancelled: false,
         }
+    }
+
+    #[test]
+    fn slow_stage_work_does_not_block_other_scheduler_operations() {
+        let scheduler = Scheduler::default();
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let scheduler_ref = &scheduler;
+            let task = scope.spawn(move || {
+                prepare_stage_unlocked(scheduler_ref, "stage", || {
+                    started_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    Ok(())
+                })
+            });
+            started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let unlocked = scheduler.inner.try_lock().is_ok();
+            release_tx.send(()).unwrap();
+            task.join().unwrap().unwrap();
+            assert!(
+                unlocked,
+                "other accounts must be able to process deliveries during encoding"
+            );
+        });
+    }
+
+    #[test]
+    fn failed_preparation_releases_the_stage_for_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stage = voice_stage(dir.path());
+        stage.preparing = true;
+        let scheduler = Scheduler::default();
+        {
+            let mut inner = scheduler.acquire();
+            inner.app_data = Some(dir.path().to_path_buf());
+            inner.stages.insert("stage".into(), stage);
+        }
+        let result: Result<(), String> =
+            prepare_stage_unlocked(&scheduler, "stage", || Err("disk error".into()));
+        assert_eq!(result, Err("disk error".into()));
+        let inner = scheduler.acquire();
+        assert!(!inner.stages["stage"].preparing);
+        assert!(file_path(dir.path(), "upload").exists());
+    }
+
+    #[test]
+    fn cancelling_a_preparing_stage_defers_file_cleanup_until_work_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut stage = voice_stage(dir.path());
+        stage.preparing = true;
+        let original = stage.clone();
+        let mut inner = Inner {
+            app_data: Some(dir.path().to_path_buf()),
+            ..Default::default()
+        };
+        inner.stages.insert("stage".into(), stage);
+        assert!(stage_still_valid(
+            &inner.stages["stage"],
+            &original,
+            Instant::now()
+        ));
+        inner.drop_stage("stage");
+        assert!(inner.stages["stage"].cancelled);
+        assert!(file_path(dir.path(), "upload").exists());
+        assert!(!stage_still_valid(
+            &inner.stages["stage"],
+            &original,
+            Instant::now()
+        ));
+        inner.finish_stage_preparation("stage");
+        assert!(!inner.stages.contains_key("stage"));
+        assert!(!file_path(dir.path(), "upload").exists());
+    }
+
+    #[test]
+    fn prepared_upload_requires_the_same_login_session_and_file_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut original = voice_stage(dir.path());
+        original.preparing = true;
+        let mut current = original.clone();
+        assert!(stage_still_valid(&current, &original, Instant::now()));
+        current.identity = "222@c.us".into();
+        assert!(!stage_still_valid(&current, &original, Instant::now()));
+        current = original.clone();
+        current.session = "replaced-document".into();
+        assert!(!stage_still_valid(&current, &original, Instant::now()));
+        current = original.clone();
+        current.files[0].id = "different-upload".into();
+        assert!(!stage_still_valid(&current, &original, Instant::now()));
+        current = original.clone();
+        current.expires = Instant::now();
+        assert!(!stage_still_valid(&current, &original, Instant::now()));
     }
 
     #[test]

@@ -64,11 +64,37 @@
     if (cfg.g.names.on) out.push(R + "{--wr-transcript-name-filter:blur(" + num(cfg.g.names.amt, 1, 40) + "px)}");
     if (cfg.g.input.on) out.push(R + "{--wr-transcript-input-filter:blur(6px)}");
     if (cfg.idle.on) out.push("html[data-wr-idle='on']{--wr-transcript-idle-filter:blur(" + num(cfg.idle.amt, 1, 40) + "px)}");
+    // Transcript search lives in a shadow root, so the regular hover selectors
+    // cannot reach it. Override the inherited filters while the app is active.
+    if (cfg.unblurHover) out.push(R + ":hover:not([data-wr-idle='on']){--wr-transcript-preview-filter:none;--wr-transcript-name-filter:none;--wr-transcript-input-filter:none}");
     return out.join("\n");
   }
   var privacySync = Promise.resolve();
+  var privacyRetry = null;
+  function idleActive() {
+    return !!(cfg.on && cfg.idle.on && document.documentElement && document.documentElement.getAttribute("data-wr-idle") === "on");
+  }
   function masksNotifications() {
-    return !!(cfg.on && cfg.notif && (cfg.g.chat.on || cfg.g.preview.on || cfg.g.names.on || cfg.g.avatars.on));
+    return !!(cfg.on && cfg.notif && (idleActive() || cfg.g.chat.on || cfg.g.preview.on || cfg.g.names.on || cfg.g.avatars.on));
+  }
+  function retryNotificationPrivacy() {
+    if (privacyRetry !== null) return;
+    privacyRetry = setTimeout(function () {
+      privacyRetry = null;
+      syncNotificationPrivacy(masksNotifications());
+    }, 2000);
+  }
+  function syncNotificationPrivacy(masked) {
+    var tauri = window.__TAURI__;
+    if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") { retryNotificationPrivacy(); return; }
+    privacySync = privacySync.then(function () {
+      return tauri.core.invoke("set_notification_privacy", { masked: masked });
+    }).then(function () {
+      if (privacyRetry !== null) clearTimeout(privacyRetry);
+      privacyRetry = null;
+    }).catch(function () {
+      retryNotificationPrivacy();
+    });
   }
   function apply() {
     var root = document.documentElement;
@@ -76,21 +102,22 @@
     styleEl.textContent = css();
     root.setAttribute("data-wr-privacy", cfg.on ? "on" : "off");
     armIdle(); save();
-    var masked = masksNotifications();
-    var tauri = window.__TAURI__;
-    if (tauri && tauri.core && typeof tauri.core.invoke === "function") {
-      privacySync = privacySync.then(function () {
-        return tauri.core.invoke("set_notification_privacy", { masked: masked });
-      }).catch(function () {});
-    }
+    syncNotificationPrivacy(masksNotifications());
   }
 
   // Idle blur: any input resets the timer; after `secs` without input, blur #app.
+  function setIdle(on) {
+    var before = masksNotifications();
+    if (on) document.documentElement.setAttribute("data-wr-idle", "on");
+    else document.documentElement.removeAttribute("data-wr-idle");
+    var after = masksNotifications();
+    if (before !== after) syncNotificationPrivacy(after);
+  }
   function armIdle() {
     clearTimeout(idleTimer);
-    document.documentElement.removeAttribute("data-wr-idle");
+    setIdle(false);
     if (cfg.on && cfg.idle.on) idleTimer = setTimeout(function () {
-      document.documentElement.setAttribute("data-wr-idle", "on");
+      setIdle(true);
     }, num(cfg.idle.secs, 5, 3600) * 1000);
   }
   function onActivity() { if (cfg.on && cfg.idle.on) armIdle(); }
@@ -98,7 +125,7 @@
     window.addEventListener(ev, onActivity, { capture: true, passive: true });
   });
   document.addEventListener("visibilitychange", function () {
-    if (document.hidden && cfg.on && cfg.idle.on) document.documentElement.setAttribute("data-wr-idle", "on");
+    if (document.hidden && cfg.on && cfg.idle.on) setIdle(true);
   });
 
   // ---- Panel UI (Shadow DOM so WhatsApp's CSS cannot touch it) ----
@@ -187,7 +214,7 @@
       if (!cfg.on || !cfg.notif) return { title: title, options: options };
       var o = {};
       Object.keys(options).forEach(function (k) { o[k] = options[k]; });
-      var hideText = cfg.g.chat.on || cfg.g.preview.on;
+      var hideText = idleActive() || cfg.g.chat.on || cfg.g.preview.on;
       // The sender's name and photo identify the chat as much as the text.
       if (hideText || cfg.g.names.on) title = "WhatsApp";
       if (hideText) o.body = L("Nova mensagem", "New message");

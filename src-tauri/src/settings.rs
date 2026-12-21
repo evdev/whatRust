@@ -485,7 +485,10 @@ fn resolved_sound_file(
 /// file is still the only copy; the caller must leave `mention_accounts` unset
 /// so the next load tries again. Safe to call only while that field is `None`.
 pub fn migrate_mention_accounts(app: &tauri::AppHandle, settings: &mut Settings) -> bool {
-    let ids: Vec<String> = crate::accounts::load(app)
+    let Ok(accounts) = crate::accounts::load_checked(app) else {
+        return false;
+    };
+    let ids: Vec<String> = accounts
         .accounts
         .into_iter()
         .map(|account| account.id)
@@ -493,7 +496,6 @@ pub fn migrate_mention_accounts(app: &tauri::AppHandle, settings: &mut Settings)
         .collect();
     let legacy_file = settings.mention_alert_sound_file.clone();
     let mut failed = false;
-    let mut copied = false;
     let mut map = HashMap::new();
     for id in &ids {
         let mut prefs = legacy_mention_prefs(settings);
@@ -502,7 +504,6 @@ pub fn migrate_mention_accounts(app: &tauri::AppHandle, settings: &mut Settings)
             match crate::mention_sound::copy_legacy(app, name, id) {
                 crate::mention_sound::CopyLegacy::Stored(stored) => {
                     prefs.sound_file = Some(stored);
-                    copied = true;
                 }
                 crate::mention_sound::CopyLegacy::Missing => {}
                 crate::mention_sound::CopyLegacy::Failed => failed = true,
@@ -516,9 +517,8 @@ pub fn migrate_mention_accounts(app: &tauri::AppHandle, settings: &mut Settings)
         );
         return false;
     }
-    if copied {
-        crate::mention_sound::delete_legacy(app);
-    }
+    // Keep the shared file: saving these settings may fail, and the settings
+    // backup can still reference it even after a successful migration.
     settings.mention_alert_sound_file = None;
     settings.mention_accounts = Some(map);
     true
@@ -1041,12 +1041,29 @@ fn settings_path(app: &AppHandle) -> tauri::Result<PathBuf> {
 }
 
 static MENTION_MIGRATE: Mutex<()> = Mutex::new(());
+static SETTINGS_WRITE: Mutex<()> = Mutex::new(());
 
 pub fn load(app: &AppHandle) -> Settings {
+    load_checked(app).unwrap_or_else(|_| unavailable_defaults())
+}
+
+fn unavailable_defaults() -> Settings {
+    Settings {
+        notifications: false,
+        notification_sound: false,
+        pause_external_media: false,
+        auto_star_todos: false,
+        voice_transcribe: false,
+        auto_update_check: false,
+        auto_update_install: false,
+        ..Settings::default()
+    }
+}
+
+/// Read settings without mistaking an unreadable file for a new install.
+pub fn load_checked(app: &AppHandle) -> Result<Settings, String> {
     use crate::jsonfile::Loaded;
-    let Ok(path) = settings_path(app) else {
-        return Settings::default();
-    };
+    let path = settings_path(app).map_err(|error| error.to_string())?;
     match crate::jsonfile::read::<Settings>(&path) {
         Loaded::Ok(s) | Loaded::Recovered(s) => {
             let mut settings = s.sanitized();
@@ -1057,20 +1074,45 @@ pub fn load(app: &AppHandle) -> Settings {
                 // Another caller may have finished the copy while we waited.
                 if let Some(fresh) = read_sanitized(&path) {
                     if fresh.mention_accounts.is_some() {
-                        return fresh;
+                        return Ok(fresh);
                     }
                     settings = fresh;
                 }
+                let source = settings.clone();
                 if migrate_mention_accounts(app, &mut settings) {
-                    let _ = save(app, &settings);
+                    settings = commit_mention_migration_at(&path, &source, &settings)
+                        .unwrap_or_else(|_| read_sanitized(&path).unwrap_or(source));
                 }
             }
-            settings
+            Ok(settings)
         }
-        Loaded::Missing => Settings::default(),
+        Loaded::Missing => Ok(Settings::default()),
         Loaded::Corrupt => {
             crate::jsonfile::preserve_corrupt(&path);
-            Settings::default()
+            Err(settings_corrupt().to_string())
+        }
+    }
+}
+
+fn settings_corrupt() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        crate::i18n::tr(
+            "Não foi possível ler as configurações salvas. Os arquivos foram preservados.",
+        )
+        .into_owned(),
+    )
+}
+
+fn read_for_update(path: &std::path::Path) -> std::io::Result<Settings> {
+    match crate::jsonfile::read::<Settings>(path) {
+        crate::jsonfile::Loaded::Ok(settings) | crate::jsonfile::Loaded::Recovered(settings) => {
+            Ok(settings.sanitized())
+        }
+        crate::jsonfile::Loaded::Missing => Ok(Settings::default()),
+        crate::jsonfile::Loaded::Corrupt => {
+            crate::jsonfile::preserve_corrupt(path);
+            Err(settings_corrupt())
         }
     }
 }
@@ -1083,6 +1125,39 @@ fn read_sanitized(path: &std::path::Path) -> Option<Settings> {
     }
 }
 
+fn commit_mention_migration_at(
+    path: &std::path::Path,
+    source: &Settings,
+    migrated: &Settings,
+) -> std::io::Result<Settings> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let Some(mut current) = read_sanitized(path) else {
+        return Err(std::io::Error::other(
+            "settings changed during alert migration",
+        ));
+    };
+    if current.mention_accounts.is_some()
+        || current.mention_alert != source.mention_alert
+        || current.mention_alert_sound != source.mention_alert_sound
+        || current.mention_alert_popup != source.mention_alert_popup
+        || current.mention_alert_sound_file != source.mention_alert_sound_file
+    {
+        return Ok(current);
+    }
+    current.mention_accounts = migrated.mention_accounts.clone();
+    current.mention_alert_sound_file = migrated.mention_alert_sound_file.clone();
+    crate::jsonfile::save(path, &current)?;
+    Ok(current)
+}
+
+/// An existing settings file with no per-account map still needs migration.
+pub fn mention_migration_pending(app: &AppHandle, settings: &Settings) -> bool {
+    settings.mention_accounts.is_none()
+        && (settings.mention_alert
+            || settings.mention_alert_sound_file.is_some()
+            || settings_path(app).map_or(true, |path| path.exists()))
+}
+
 /// A settings save round-trips the whole file. Consent is recorded from the
 /// chat and cleared by its own command, so a save must not put back the value
 /// the settings window loaded earlier.
@@ -1090,9 +1165,226 @@ pub fn preserve_chat_summary_consent(incoming: &mut Settings, stored: &Settings)
     incoming.chat_summary_consent = stored.chat_summary_consent;
 }
 
+fn save_preserving_consent(path: &std::path::Path, incoming: &Settings) -> std::io::Result<()> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let stored = read_for_update(path)?;
+    let mut updated = incoming.clone();
+    preserve_chat_summary_consent(&mut updated, &stored);
+    crate::jsonfile::save(path, &updated)
+}
+
+// Keep the settings snapshot stable while restore merges it and commits both
+// files. The caller rolls the account file back if saving settings fails.
+pub(crate) fn restore_transaction_at<R>(
+    path: &std::path::Path,
+    transaction: impl FnOnce(
+        &Settings,
+        &mut dyn FnMut(&Settings) -> Result<(), String>,
+    ) -> Result<R, String>,
+) -> Result<(R, bool), String> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    // A user-selected backup may repair an unreadable settings file. Keep the
+    // damaged original before merging the backup with safe defaults.
+    let current = match read_for_update(path) {
+        Ok(settings) => settings,
+        Err(error) if error.kind() == std::io::ErrorKind::InvalidData => Settings::default(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut cancel_media = false;
+    let mut save = |incoming: &Settings| {
+        let mut updated = incoming.clone();
+        preserve_chat_summary_consent(&mut updated, &current);
+        crate::jsonfile::save(path, &updated).map_err(|error| error.to_string())?;
+        cancel_media = !updated.pause_external_media;
+        Ok(())
+    };
+    let result = transaction(&current, &mut save)?;
+    Ok((result, cancel_media))
+}
+
+pub fn restore_transaction<R>(
+    app: &AppHandle,
+    transaction: impl FnOnce(
+        &Settings,
+        &mut dyn FnMut(&Settings) -> Result<(), String>,
+    ) -> Result<R, String>,
+) -> Result<R, String> {
+    let path = settings_path(app).map_err(|error| error.to_string())?;
+    let (result, cancel_media) = restore_transaction_at(&path, transaction)?;
+    if cancel_media {
+        crate::media_interruption::cancel_pending();
+    }
+    Ok(result)
+}
+
+// The settings form can remain open while a native sound picker saves a new
+// file. Sound pointers are controlled by the picker/reset commands, not the
+// form, so merge them from the current file under the same write lock.
+fn save_form_at(
+    path: &std::path::Path,
+    incoming: &mut Settings,
+    known_ids: impl FnOnce() -> Option<std::collections::HashSet<String>>,
+) -> std::io::Result<()> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let stored = read_for_update(path)?;
+    preserve_chat_summary_consent(incoming, &stored);
+    // The icon is controlled by its picker/reset commands, never by the form.
+    incoming.custom_icon = stored.custom_icon;
+    if let Some(accounts) = incoming.mention_accounts.as_mut() {
+        for (id, prefs) in accounts.iter_mut() {
+            prefs.sound_file = stored
+                .mention_accounts
+                .as_ref()
+                .and_then(|m| m.get(id))
+                .and_then(|prefs| prefs.sound_file.clone())
+                .filter(|name| {
+                    sound_name_ok(name, id)
+                        && path.parent().is_some_and(|dir| dir.join(name).is_file())
+                });
+        }
+        if let Some(stored_accounts) = &stored.mention_accounts {
+            for (id, prefs) in stored_accounts {
+                accounts.entry(id.clone()).or_insert_with(|| prefs.clone());
+            }
+        }
+    } else {
+        incoming.mention_accounts = stored.mention_accounts.clone();
+    }
+    if let (Some(accounts), Some(ids)) = (incoming.mention_accounts.as_mut(), known_ids()) {
+        accounts.retain(|id, _| ids.contains(id));
+    }
+    crate::jsonfile::save(path, incoming)
+}
+
+pub fn save_form(app: &AppHandle, incoming: &mut Settings) -> tauri::Result<()> {
+    save_form_at(&settings_path(app)?, incoming, || {
+        crate::accounts::known_account_ids(app)
+    })?;
+    if !incoming.pause_external_media {
+        crate::media_interruption::cancel_pending();
+    }
+    Ok(())
+}
+
+fn update_mention_account_at(path: &std::path::Path, id: &str, add: bool) -> std::io::Result<()> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let mut current = read_for_update(path)?;
+    if add {
+        insert_mention_account(&mut current, id);
+    } else {
+        remove_mention_account(&mut current, id);
+    }
+    crate::jsonfile::save(path, &current)
+}
+
+pub fn update_mention_account(app: &AppHandle, id: &str, add: bool) -> tauri::Result<()> {
+    update_mention_account_at(&settings_path(app)?, id, add)?;
+    Ok(())
+}
+
+fn set_mention_sound_at(
+    path: &std::path::Path,
+    id: &str,
+    name: Option<&str>,
+) -> std::io::Result<()> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let mut current = read_for_update(path)?;
+    if let Some(name) = name {
+        current
+            .mention_accounts
+            .get_or_insert_with(Default::default)
+            .entry(id.to_owned())
+            .or_default()
+            .sound_file = Some(name.to_owned());
+    } else if let Some(prefs) = current
+        .mention_accounts
+        .as_mut()
+        .and_then(|m| m.get_mut(id))
+    {
+        prefs.sound_file = None;
+    }
+    crate::jsonfile::save(path, &current)
+}
+
+pub fn set_mention_sound(app: &AppHandle, id: &str, name: Option<&str>) -> tauri::Result<()> {
+    set_mention_sound_at(&settings_path(app)?, id, name)?;
+    Ok(())
+}
+
+fn set_custom_icon_at(path: &std::path::Path, enabled: bool) -> std::io::Result<()> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let mut current = read_for_update(path)?;
+    if current.custom_icon != enabled {
+        current.custom_icon = enabled;
+        crate::jsonfile::save(path, &current)?;
+    }
+    Ok(())
+}
+
+pub fn set_custom_icon(app: &AppHandle, enabled: bool) -> tauri::Result<()> {
+    set_custom_icon_at(&settings_path(app)?, enabled)?;
+    Ok(())
+}
+
+fn step_zoom_at(path: &std::path::Path, action: ZoomAction) -> std::io::Result<f64> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let mut current = read_for_update(path)?;
+    let zoom = step_zoom(current.zoom, action);
+    if zoom != current.zoom {
+        current.zoom = zoom;
+        crate::jsonfile::save(path, &current)?;
+    }
+    Ok(zoom)
+}
+
+pub fn step_zoom_saved(app: &AppHandle, action: ZoomAction) -> tauri::Result<f64> {
+    Ok(step_zoom_at(&settings_path(app)?, action)?)
+}
+
+fn ensure_chat_summary_consent_at(
+    path: &std::path::Path,
+    acknowledged: bool,
+) -> Result<(), String> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let mut settings = read_for_update(path).map_err(|error| error.to_string())?;
+    crate::chat_summary::allow_summary(settings.chat_summary_consent, acknowledged)
+        .map_err(str::to_string)?;
+    if !settings.chat_summary_consent {
+        settings.chat_summary_consent = true;
+        crate::jsonfile::save(path, &settings).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+pub fn ensure_chat_summary_consent(app: &AppHandle, acknowledged: bool) -> Result<(), String> {
+    let path = settings_path(app).map_err(|err| err.to_string())?;
+    ensure_chat_summary_consent_at(&path, acknowledged)
+}
+
+fn clear_chat_summary_consent_at(path: &std::path::Path) -> std::io::Result<()> {
+    let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
+    let mut settings = read_for_update(path)?;
+    settings.chat_summary_consent = false;
+    crate::jsonfile::save(path, &settings)?;
+    // The normal save keeps the previous file as a backup. It may contain an
+    // approval that was just revoked, so do not let recovery resurrect it.
+    let backup = crate::jsonfile::backup_path(path);
+    match std::fs::remove_file(&backup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    crate::jsonfile::save(&backup, &settings)
+}
+
+pub fn clear_chat_summary_consent(app: &AppHandle) -> Result<(), String> {
+    let path = settings_path(app).map_err(|err| err.to_string())?;
+    clear_chat_summary_consent_at(&path).map_err(|err| err.to_string())
+}
+
 pub fn save(app: &AppHandle, s: &Settings) -> tauri::Result<()> {
     let path = settings_path(app)?;
-    crate::jsonfile::save(&path, s)?;
+    save_preserving_consent(&path, s)?;
     if !s.pause_external_media {
         crate::media_interruption::cancel_pending();
     }
@@ -1259,6 +1551,17 @@ pub fn apply(app: &AppHandle, s: &Settings) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unreadable_settings_disable_automatic_features() {
+        let settings = super::unavailable_defaults();
+        assert!(!settings.notifications);
+        assert!(!settings.notification_sound);
+        assert!(!settings.pause_external_media);
+        assert!(!settings.auto_star_todos);
+        assert!(!settings.voice_transcribe);
+        assert!(!settings.auto_update_check);
+        assert!(!settings.auto_update_install);
+    }
     use super::{
         legacy_mention_prefs, mention_alert_plan, resolved_sound_file, sanitize_zoom, step_zoom,
         MentionAccountPrefs, MentionAlertPlan, MentionMatch, Settings, ZoomAction,
@@ -1267,6 +1570,80 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     use super::{flatpak_autostart_entry, is_valid_flatpak_id};
+
+    #[test]
+    fn corrupt_settings_are_not_overwritten_by_normal_updates() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let backup = crate::jsonfile::backup_path(&path);
+        std::fs::write(&path, b"bad settings").unwrap();
+        std::fs::write(&backup, b"bad backup").unwrap();
+        let mut incoming = Settings::default();
+        assert_eq!(
+            super::save_preserving_consent(&path, &incoming)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            super::save_form_at(&path, &mut incoming, || None)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            super::update_mention_account_at(&path, "acct-1", true)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            super::set_mention_sound_at(&path, "acct-1", None)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            super::set_custom_icon_at(&path, true).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(
+            super::step_zoom_at(&path, ZoomAction::In)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert!(super::ensure_chat_summary_consent_at(&path, true).is_err());
+        assert_eq!(
+            super::clear_chat_summary_consent_at(&path)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"bad settings");
+        assert_eq!(std::fs::read(&backup).unwrap(), b"bad backup");
+        assert_eq!(
+            std::fs::read(dir.path().join("settings.json.corrupt")).unwrap(),
+            b"bad settings"
+        );
+    }
+
+    #[test]
+    fn explicit_backup_restore_can_repair_corrupt_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, b"broken").unwrap();
+        let restored = Settings {
+            notifications: false,
+            ..Default::default()
+        };
+        super::restore_transaction_at(&path, |_, save| save(&restored)).unwrap();
+        assert!(!super::read_sanitized(&path).unwrap().notifications);
+        assert_eq!(
+            std::fs::read(dir.path().join("settings.json.corrupt")).unwrap(),
+            b"broken"
+        );
+    }
 
     #[test]
     fn automatic_task_stars_default_on_for_existing_settings() {
@@ -1312,6 +1689,58 @@ mod tests {
     }
 
     #[test]
+    fn stale_settings_saves_cannot_undo_consent_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let initial = Settings {
+            zoom: 0.9,
+            ..Settings::default()
+        };
+        crate::jsonfile::save(&path, &initial).unwrap();
+        assert_eq!(
+            super::ensure_chat_summary_consent_at(&path, false),
+            Err("needs_consent".into())
+        );
+        super::ensure_chat_summary_consent_at(&path, true).unwrap();
+        let stale_approved = super::read_sanitized(&path).unwrap();
+        assert!(stale_approved.chat_summary_consent);
+
+        let (go, wait) = std::sync::mpsc::channel();
+        let writer_path = path.clone();
+        let writer = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            super::save_preserving_consent(&writer_path, &stale_approved).unwrap();
+        });
+        super::clear_chat_summary_consent_at(&path).unwrap();
+        assert!(crate::jsonfile::backup_path(&path).exists());
+        let backup: Settings =
+            serde_json::from_slice(&std::fs::read(crate::jsonfile::backup_path(&path)).unwrap())
+                .unwrap();
+        assert!(
+            !backup.chat_summary_consent,
+            "a backup cannot restore revoked approval"
+        );
+        go.send(()).unwrap();
+        writer.join().unwrap();
+        let saved = super::read_sanitized(&path).unwrap();
+        assert!(!saved.chat_summary_consent);
+        assert_eq!(saved.zoom, 0.9);
+
+        let stale_unapproved = saved;
+        super::ensure_chat_summary_consent_at(&path, true).unwrap();
+        super::save_preserving_consent(&path, &stale_unapproved).unwrap();
+        assert!(super::read_sanitized(&path).unwrap().chat_summary_consent);
+        super::clear_chat_summary_consent_at(&path).unwrap();
+        std::fs::write(&path, "broken").unwrap();
+        let recovered = super::read_sanitized(&path).unwrap();
+        assert!(
+            !recovered.chat_summary_consent,
+            "a corrupt main file must not revive revoked approval from a backup"
+        );
+        assert_eq!(recovered.zoom, 0.9, "other settings remain recoverable");
+    }
+
+    #[test]
     fn unread_counts_default_on_picker_default_off_and_round_trip() {
         let s: Settings = serde_json::from_str(r#"{"notifications":false}"#).unwrap();
         assert!(s.show_unread_counts && !s.show_profile_picker);
@@ -1321,6 +1750,217 @@ mod tests {
         let off = off.sanitized();
         assert!(!off.show_unread_counts);
         assert!(!off.show_profile_picker);
+    }
+
+    #[test]
+    fn sound_picker_and_stale_settings_form_preserve_each_others_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let old = "mention-alert.default.old123.wav";
+        let new = "mention-alert.default.new123.wav";
+        std::fs::write(dir.path().join(old), b"old").unwrap();
+        std::fs::write(dir.path().join(new), b"new").unwrap();
+        let settings = Settings {
+            mention_accounts: Some(std::collections::HashMap::from([(
+                "default".into(),
+                super::MentionAccountPrefs {
+                    sound_file: Some(old.into()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        crate::jsonfile::save(&path, &settings).unwrap();
+        let mut stale_form = settings.clone();
+        stale_form.zoom = 0.9;
+        super::set_mention_sound_at(&path, "default", Some(new)).unwrap();
+        super::save_form_at(&path, &mut stale_form, || None).unwrap();
+        let saved = super::read_sanitized(&path).unwrap();
+        assert_eq!(saved.zoom, 0.9);
+        assert_eq!(
+            saved.mention_accounts.unwrap()["default"]
+                .sound_file
+                .as_deref(),
+            Some(new)
+        );
+
+        let stale_before_reset = stale_form.clone();
+        super::set_mention_sound_at(&path, "default", None).unwrap();
+        super::save_form_at(&path, &mut stale_form, || None).unwrap();
+        assert!(super::read_sanitized(&path)
+            .unwrap()
+            .mention_accounts
+            .unwrap()["default"]
+            .sound_file
+            .is_none());
+        let mut newer_form = stale_before_reset;
+        newer_form.zoom = 1.1;
+        super::save_form_at(&path, &mut newer_form, || None).unwrap();
+        super::set_mention_sound_at(&path, "default", Some(new)).unwrap();
+        let saved = super::read_sanitized(&path).unwrap();
+        assert_eq!(saved.zoom, 1.1);
+        assert_eq!(
+            saved.mention_accounts.unwrap()["default"]
+                .sound_file
+                .as_deref(),
+            Some(new)
+        );
+    }
+
+    #[test]
+    fn zoom_and_icon_updates_do_not_overwrite_other_settings_or_stale_forms() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = Settings {
+            notifications: false,
+            ..Default::default()
+        };
+        crate::jsonfile::save(&path, &original).unwrap();
+        let mut stale_form = original.clone();
+        super::set_custom_icon_at(&path, true).unwrap();
+        assert_eq!(
+            super::step_zoom_at(&path, super::ZoomAction::In).unwrap(),
+            1.15
+        );
+        let saved = super::read_sanitized(&path).unwrap();
+        assert!(saved.custom_icon);
+        assert!(!saved.notifications);
+        assert_eq!(saved.zoom, 1.15);
+
+        stale_form.zoom = 0.9;
+        super::save_form_at(&path, &mut stale_form, || None).unwrap();
+        assert!(super::read_sanitized(&path).unwrap().custom_icon);
+        super::set_custom_icon_at(&path, false).unwrap();
+        super::save_form_at(&path, &mut stale_form, || None).unwrap();
+        let saved = super::read_sanitized(&path).unwrap();
+        assert!(!saved.custom_icon);
+        assert_eq!(saved.zoom, 0.9);
+    }
+
+    #[test]
+    fn account_changes_and_stale_forms_preserve_current_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut original = Settings::default();
+        super::insert_mention_account(&mut original, "default");
+        super::insert_mention_account(&mut original, "acct-1");
+        crate::jsonfile::save(&path, &original).unwrap();
+
+        let mut stale_form = original.clone();
+        stale_form.zoom = 0.9;
+        super::update_mention_account_at(&path, "acct-1", false).unwrap();
+        super::save_form_at(&path, &mut stale_form, || Some(["default".into()].into())).unwrap();
+        let saved = super::read_sanitized(&path).unwrap();
+        assert_eq!(saved.zoom, 0.9);
+        assert!(!saved.mention_accounts.unwrap().contains_key("acct-1"));
+
+        super::update_mention_account_at(&path, "acct-2", true).unwrap();
+        let saved = super::read_sanitized(&path).unwrap();
+        assert_eq!(saved.zoom, 0.9);
+        assert!(saved.mention_accounts.unwrap().contains_key("acct-2"));
+        super::save_form_at(&path, &mut stale_form, || {
+            Some(["default".into(), "acct-2".into()].into())
+        })
+        .unwrap();
+        assert!(super::read_sanitized(&path)
+            .unwrap()
+            .mention_accounts
+            .unwrap()
+            .contains_key("acct-2"));
+    }
+
+    #[test]
+    fn restore_transaction_uses_latest_settings_and_serializes_other_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let original = Settings {
+            download_dir: Some("/old".into()),
+            ..Default::default()
+        };
+        crate::jsonfile::save(&path, &original).unwrap();
+        let latest = Settings {
+            download_dir: Some("/new".into()),
+            custom_icon: true,
+            ..original.clone()
+        };
+        crate::jsonfile::save(&path, &latest).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (release, proceed) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let path_ref = &path;
+            let restore = scope.spawn(move || {
+                super::restore_transaction_at(path_ref, |current, save| {
+                    assert_eq!(current.download_dir.as_deref(), Some("/new"));
+                    assert!(current.custom_icon);
+                    let mut desired = current.clone();
+                    desired.zoom = 0.9;
+                    tx.send(()).unwrap();
+                    proceed.recv().unwrap();
+                    save(&desired)?;
+                    Ok(())
+                })
+                .unwrap();
+            });
+            rx.recv().unwrap();
+            let writer = scope.spawn(|| super::set_custom_icon_at(&path, false).unwrap());
+            release.send(()).unwrap();
+            restore.join().unwrap();
+            writer.join().unwrap();
+        });
+        let saved = super::read_sanitized(&path).unwrap();
+        assert_eq!(saved.download_dir.as_deref(), Some("/new"));
+        assert_eq!(saved.zoom, 0.9);
+        assert!(!saved.custom_icon);
+    }
+
+    #[test]
+    fn unknown_account_list_does_not_prune_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut form = Settings::default();
+        super::insert_mention_account(&mut form, "acct-1");
+        super::save_form_at(&path, &mut form, || None).unwrap();
+        assert!(super::read_sanitized(&path)
+            .unwrap()
+            .mention_accounts
+            .unwrap()
+            .contains_key("acct-1"));
+    }
+
+    #[test]
+    fn mention_migration_keeps_concurrent_settings_and_retries_changed_legacy_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let source = Settings {
+            mention_alert: true,
+            ..Default::default()
+        };
+        let mut migrated = source.clone();
+        super::insert_mention_account(&mut migrated, "default");
+        migrated
+            .mention_accounts
+            .as_mut()
+            .unwrap()
+            .get_mut("default")
+            .unwrap()
+            .mentions = true;
+        let mut current = source.clone();
+        current.zoom = 0.9;
+        crate::jsonfile::save(&path, &current).unwrap();
+        let saved = super::commit_mention_migration_at(&path, &source, &migrated).unwrap();
+        assert_eq!(saved.zoom, 0.9);
+        assert!(saved.mention_accounts.unwrap()["default"].mentions);
+
+        current.mention_alert = false;
+        crate::jsonfile::save(&path, &current).unwrap();
+        let saved = super::commit_mention_migration_at(&path, &source, &migrated).unwrap();
+        assert!(!saved.mention_alert);
+        assert!(saved.mention_accounts.is_none());
+
+        super::insert_mention_account(&mut current, "default");
+        crate::jsonfile::save(&path, &current).unwrap();
+        let saved = super::commit_mention_migration_at(&path, &source, &migrated).unwrap();
+        assert!(!saved.mention_accounts.unwrap()["default"].mentions);
     }
 
     #[test]
@@ -1771,19 +2411,23 @@ mod tests {
 
     #[test]
     fn an_agent_backend_survives_and_a_public_hermes_address_does_not() {
-        let mut s = Settings::default();
-        s.standin_backend = "hermes".into();
-        s.standin_hermes_url = "http://192.168.1.20:8642".into();
-        s.standin_agent_timeout_secs = 0;
-        s.standin_agent_runs_per_hour = 0;
+        let s = Settings {
+            standin_backend: "hermes".into(),
+            standin_hermes_url: "http://192.168.1.20:8642".into(),
+            standin_agent_timeout_secs: 0,
+            standin_agent_runs_per_hour: 0,
+            ..Default::default()
+        };
         let s = s.sanitized();
         assert_eq!(s.standin_backend, "hermes");
         assert_eq!(s.standin_hermes_url, "http://192.168.1.20:8642");
         assert_eq!(s.standin_agent_timeout_secs, 150);
         assert_eq!(s.standin_agent_runs_per_hour, 20);
-        let mut public = Settings::default();
-        public.standin_backend = "grok_bot".into();
-        public.standin_hermes_url = "https://example.com".into();
+        let public = Settings {
+            standin_backend: "grok_bot".into(),
+            standin_hermes_url: "https://example.com".into(),
+            ..Default::default()
+        };
         let public = public.sanitized();
         assert_eq!(public.standin_backend, "grok_bot");
         assert!(public.standin_hermes_url.is_empty());

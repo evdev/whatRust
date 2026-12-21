@@ -114,14 +114,18 @@ pub async fn mention_voice_advance(
     }
     lock::require_unlocked(&app)?;
     let label = window.label().to_owned();
-    let (account, chat) = {
+    let (account, chat, identity) = {
         let state = popups(&app);
         let inner = lock::guard(&state.inner);
         let card = inner.cards.get(&label).ok_or("closed")?;
         if !card.voice_active || !card.voice || card.msg_id != msg_id {
             return Ok(None);
         }
-        (card.account_label.clone(), card.chat_id.clone())
+        (
+            card.account_label.clone(),
+            card.chat_id.clone(),
+            card.identity_address.clone(),
+        )
     };
     let request = popups(&app)
         .next_voice
@@ -140,10 +144,11 @@ pub async fn mention_voice_advance(
         );
     }
     let script = format!(
-        "window.__whatrustMentionNextVoice&&window.__whatrustMentionNextVoice({},{},{})",
+        "window.__whatrustMentionNextVoice&&window.__whatrustMentionNextVoice({},{},{},{})",
         serde_json::to_string(&chat).unwrap(),
         serde_json::to_string(&msg_id).unwrap(),
-        serde_json::to_string(&request).unwrap()
+        serde_json::to_string(&request).unwrap(),
+        serde_json::to_string(&identity).unwrap()
     );
     if !app
         .get_webview(&account)
@@ -224,6 +229,8 @@ mod tests {
     fn note(id: &str, order: u64) -> Held {
         Held {
             account_label: "wa-default".into(),
+            identity: None,
+            identity_address: None,
             chat_id: "1@g.us".into(),
             msg_id: id.into(),
             chat_name: "Family".into(),

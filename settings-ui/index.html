@@ -372,7 +372,7 @@ Set asked_if_ai to true only when the contact asks whether you are an AI, a bot,
           <button type="button" id="open_persona" class="secondary">Open file</button>
           <button type="button" id="reset_persona" class="secondary">Restore template</button>
         </div>
-        <p class="group-note">The stand-in writes as you and only says it is an assistant if asked directly. A program uses the login you already made in it. whatRust does not read that login. Hermes and Grok Bot can use tools and may keep a copy of this chat. whatRust is still the only WhatsApp sender. Replies happen only while whatRust is running. In Flatpak, the command-line programs are not available. Continuous use can hit your plan limit.</p>
+        <p class="group-note">The stand-in writes as you and only says it is an assistant if asked directly. A program uses the login you already made in it. whatRust does not read that login. Hermes and Grok Bot may keep a copy of this chat and use tools. Per-chat tool choices are instructions to the agent, not enforced restrictions; configure its permissions in the agent itself. whatRust sends the replies it selects, but cannot prevent an agent from using its own tools to act separately. Replies happen only while whatRust is running. In Flatpak, the command-line programs are not available. Continuous use can hit your plan limit.</p>
       </section>
 
       <section class="group" id="sec-aparencia">
@@ -479,7 +479,7 @@ Set asked_if_ai to true only when the contact asks whether you are an AI, a bot,
           </label>
           <div class="row">
             <span class="row-text"><span class="row-title">Settings backup</span>
-              <span class="row-subtitle">Saves upstream and fork preferences and the account list. Sound files, credentials, logins, chats, schedules and transcripts stay on this computer.</span></span>
+              <span class="row-subtitle">Saves upstream and fork preferences and the account list. Chat summary approval, sound files, credentials, logins, chats, schedules and transcripts stay on this computer.</span></span>
             <div class="hotkey-row">
               <button type="button" id="export_backup" class="secondary">Save backup…</button>
               <button type="button" id="import_backup" class="secondary">Restore backup…</button>

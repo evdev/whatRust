@@ -6,7 +6,7 @@ import { runInNewContext } from "node:vm";
 test("device icons rescan only for conversation changes and scrolling", () => {
   const listeners = {};
   const timers = [];
-  let observer;
+  let observer, observedOptions;
   const main = { contains: node => !!node.inChat, querySelectorAll: () => [] };
   const document = {
     documentElement: {},
@@ -16,10 +16,13 @@ test("device icons rescan only for conversation changes and scrolling", () => {
   const context = {
     location: { origin: "https://web.whatsapp.com" }, document,
     setTimeout: fn => { timers.push(fn); },
-    MutationObserver: class { constructor(fn) { observer = fn; } observe() {} },
+    MutationObserver: class { constructor(fn) { observer = fn; } observe(node, options) { observedOptions = options; } },
   };
   context.window = context;
   runInNewContext(readFileSync(new URL("./device.js", import.meta.url), "utf8"), context);
+  assert.equal(observedOptions.attributes, true);
+  assert.ok(observedOptions.attributeFilter.includes("data-id"), "recycled message IDs are observed");
+  assert.equal(observedOptions.characterData, true, "timestamp text changes are observed");
   observer([{ target: { inChat: false, contains: () => false } }]);
   listeners.scroll({ target: { inChat: false } });
   assert.equal(timers.length, 0, "group info changes and scrolling do not scan messages");

@@ -114,15 +114,22 @@
     if (!player) return;
     const id = playerMessageId(video) || openingId;
     const source = video.currentSrc || video.src || "";
-    if (active?.video === video && active.id === id && active.source === source) return;
-    clearActive();
     const key = keyFor(id);
+    if (active?.video === video && active.id === id && active.source === source && active.key === key) {
+      restorePosition(active);
+      return;
+    }
+    clearActive();
     if (!key) return;
     openingId = "";
     const positions = readPositions();
     if (prune(positions)) writePositions(positions);
-    active = { video, id, key, source, time: 0, duration: video.duration, progressed: false, finished: false };
-    const saved = positions[key];
+    active = { video, id, key, source, time: 0, duration: video.duration, progressed: false, finished: false, saved: positions[key] };
+    restorePosition(active);
+  }
+
+  function restorePosition(entry) {
+    const { video, saved } = entry;
     if (!saved || !Number.isFinite(video.duration)) return;
     try {
       video.__wrResumeAwaitingPlay = true;
@@ -130,7 +137,8 @@
       const position = saved.completed || video.duration - saved.time <= 3 ? 0 : saved.time;
       video.currentTime = position;
       video.__wrResumePositionRestored = true;
-      active.time = position;
+      entry.time = position;
+      entry.saved = null;
       syncSeekBar(video);
     } catch (_) { delete video.__wrResumeAwaitingPlay; }
   }
@@ -145,8 +153,7 @@
       }
       return;
     }
-    if (event.type === "loadedmetadata" ||
-        (!active && (event.type === "loadeddata" || event.type === "canplay"))) attach(video);
+    if (["loadedmetadata", "loadeddata", "canplay", "durationchange"].includes(event.type)) attach(video);
     if (active?.video !== video || !video.isConnected) return;
     if (event.type === "loadeddata" || event.type === "canplay") syncSeekBar(video);
     if (event.type === "play" && video.__wrResumeAwaitingPlay) {
@@ -177,6 +184,7 @@
       if (active && (event.target.closest?.('[data-testid="media-play"], [data-icon="media-play"]') ||
           (button && button === player?.querySelector("button")) || event.target === active.video)) {
         delete active.video.__wrResumeAwaitingPlay;
+        active.saved = null;
       }
       return;
     }
@@ -188,9 +196,10 @@
         !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
         !event.target?.closest?.('input, textarea, select, button, a[href], [role="button"], [role="slider"], [contenteditable]:not([contenteditable="false"])')) {
       delete active.video.__wrResumeAwaitingPlay;
+      active.saved = null;
     }
   }, true);
-  for (const type of ["loadedmetadata", "loadeddata", "canplay", "emptied", "timeupdate", "pause", "ended", "play"]) {
+  for (const type of ["loadedmetadata", "loadeddata", "canplay", "durationchange", "emptied", "timeupdate", "pause", "ended", "play"]) {
     document.addEventListener(type, mediaEvent, true);
   }
   new MutationObserver(() => {

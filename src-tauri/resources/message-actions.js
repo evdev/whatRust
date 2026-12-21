@@ -34,8 +34,9 @@
   var streetWord = "(?:[a-z]{1,3}\\.|[a-z0-9][a-z0-9\\u2019'-]*)";
   var streetSuffix = "st(?:reet)?|ave(?:nue)?|rd|road|blvd|boulevard|dr(?:ive)?|ln|lane|way|ct|court|pkwy|parkway";
   var stateCode = "D\\.C\\.?|AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|DC";
-  var suffixed = "\\b\\d{1,6}\\s+(?:" + streetWord + "\\s+){1,6}(?:" + streetSuffix + ")\\b(?:,\\s*" + streetWord + "(?:\\s+" + streetWord + "){0,2},\\s*[a-z]{2}(?:\\s+\\d{5}(?:-\\d{4})?)?)?";
-  var unsuffixed = "\\b\\d{1,6}\\s+(?:" + streetWord + "\\s+){0,5}" + streetWord + ",\\s*" + streetWord + "(?:\\s+" + streetWord + "){0,2}(?:,\\s*|\\s+)(?:" + stateCode + ")(?![a-z])(?:,\\s*|\\s+)\\d{5}(?:-\\d{4})?(?!\\d)";
+  // Stop before a conjunction introducing a second numbered address.
+  var suffixed = "\\b\\d{1,6}\\s+(?:(?!and\\s+\\d{1,6}\\s+)" + streetWord + "\\s+){1,6}(?:" + streetSuffix + ")\\b(?:,\\s*" + streetWord + "(?:\\s+" + streetWord + "){0,2},\\s*[a-z]{2}(?:\\s+\\d{5}(?:-\\d{4})?)?)?";
+  var unsuffixed = "\\b\\d{1,6}\\s+(?:(?!and\\s+\\d{1,6}\\s+)" + streetWord + "\\s+){0,5}(?!and\\s+\\d{1,6}\\s+)" + streetWord + ",\\s*" + streetWord + "(?:\\s+" + streetWord + "){0,2}(?:,\\s*|\\s+)(?:" + stateCode + ")(?![a-z])(?:,\\s*|\\s+)\\d{5}(?:-\\d{4})?(?!\\d)";
   var addressSource = unsuffixed + "|" + suffixed;
   function addressMatches(value) {
     var found = [];
@@ -75,7 +76,53 @@
   var bodies = new Map();
   var viewports = new Map();
 
+  function sessionScope() {
+    var wpp = window.WPP, identity = null, chat = null;
+    try { if (typeof window.__wrMediaAccountIdentity === "function") identity = window.__wrMediaAccountIdentity() || ""; }
+    catch (_) { identity = ""; }
+    if (wpp && wpp.chat && typeof wpp.chat.getActiveChat === "function") {
+      try {
+        var value = wpp.chat.getActiveChat();
+        if (value && value.id) value = value.id;
+        chat = typeof value === "string" ? value : value && (value._serialized || (value.user && value.server && value.user + "@" + value.server)) || "";
+      } catch (_) { chat = ""; }
+    }
+    return { wpp: wpp, model: wpp && wpp.conn, identity: identity, chat: chat };
+  }
+  function sameScope(a, b) {
+    return !!a && !!b && a.wpp === b.wpp && a.model === b.model && a.identity === b.identity && a.chat === b.chat;
+  }
+  function activeScope(scope) {
+    if (!scope || scope.expired) return false;
+    if (!sameScope(scope, sessionScope()) || (scope.identity !== null && !scope.identity) || (scope.chat !== null && !scope.chat)) {
+      scope.expired = true;
+      return false;
+    }
+    return true;
+  }
+  var observedScope = sessionScope();
+
+  function syncSource(body, record) {
+    var row = body.closest("[data-id]");
+    var id = row && row.getAttribute("data-id");
+    var scope = sessionScope();
+    if (row !== record.sourceRow || id !== record.sourceId || record.scope?.expired || !sameScope(scope, record.scope)) {
+      clearTimeout(record.retryTimer);
+      clearTimeout(record.requestTimer);
+      record.retryTimer = null;
+      record.requestTimer = null;
+      record.retries = 0;
+      record.sourceRow = row;
+      record.sourceId = id;
+      record.scope = scope;
+      record.matches = null;
+      record.sent = null;
+      record.request = null;
+    }
+  }
+
   function scan(body, record) {
+    syncSource(body, record);
     var matches = [];
     record.needsSent = false;
     var walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
@@ -87,10 +134,12 @@
         var parsed = calendar.matches(value, label("pt", "en"), record.sent);
         record.needsSent ||= parsed.needsSent;
         dates = parsed.found;
-        for (var date of dates) matches.push(Object.assign({ node: node }, date));
+        for (var date of dates) matches.push(Object.assign({
+          node: node, sourceText: value, sourceRow: record.sourceRow, sourceId: record.sourceId, scope: record.scope
+        }, date));
       }
       if (!canHighlight) continue;
-      for (var address of addressMatches(value)) matches.push({ node: node, start: address.start, end: address.end, value: address.value });
+      for (var address of addressMatches(value)) matches.push({ node: node, start: address.start, end: address.end, value: address.value, sourceText: value, sourceRow: record.sourceRow, sourceId: record.sourceId, scope: record.scope });
       var numbers = value.matchAll(/\+?\d[\d(). -]{8,23}\d/g);
       for (var number of numbers) {
         if (dates.some(function (date) { return date.start < number.index + number[0].length && date.end > number.index; })) continue;
@@ -130,22 +179,54 @@
 
   function resolveSent(body, record) {
     if (!calendar || !window.WPP?.chat || !record.needsSent || record.request) return;
-    record.request = calendar.sentDate(body).then(function (sent) {
+    clearTimeout(record.retryTimer);
+    record.retryTimer = null;
+    var row = record.sourceRow, id = record.sourceId, scope = record.scope;
+    if (!activeScope(scope)) return;
+    var request = calendar.sentDate(body);
+    record.request = request;
+    function finish(sent) {
+      if (record.request !== request) return;
+      clearTimeout(record.requestTimer);
+      record.requestTimer = null;
       record.request = null;
-      if (!sent || unavailable() || bodies.get(body) !== record) return;
+      if (unavailable() || !activeScope(scope) || bodies.get(body) !== record ||
+          body.closest("[data-id]") !== row || (row && row.getAttribute("data-id") !== id)) return;
+      if (!sent) {
+        var delays = [1000, 3000, 10000];
+        var attempt = record.retries || 0;
+        if (record.marks && attempt < delays.length) {
+          record.retries = attempt + 1;
+          record.retryTimer = setTimeout(function () {
+            record.retryTimer = null;
+            if (!unavailable() && activeScope(scope) && bodies.get(body) === record && record.marks &&
+                body.closest("[data-id]") === row && (!row || row.getAttribute("data-id") === id)) resolveSent(body, record);
+          }, delays[attempt]);
+        }
+        return;
+      }
+      record.retries = 0;
       record.sent = sent;
       record.matches = null;
       if (!record.marks) return;
       hideMatches(record);
       showMatches(body, record);
-    });
+    }
+    record.requestTimer = setTimeout(function () { finish(null); }, 5000);
+    request.then(finish, function () { finish(null); });
   }
 
   function reviewDate(match) {
-    calendar.review(match, function () { return !unavailable() && match.node.isConnected; });
+    calendar.review(match, function () {
+      var row = match.node.parentElement && match.node.parentElement.closest("[data-id]");
+      return !unavailable() && activeScope(match.scope) && match.node.isConnected && match.node.nodeValue === match.sourceText &&
+        row === match.sourceRow && (!row || row.getAttribute("data-id") === match.sourceId);
+    });
   }
 
   function hideMatches(record) {
+    clearTimeout(record.retryTimer);
+    record.retryTimer = null;
     if (!record.marks) return;
     for (var mark of record.marks) {
       if (mark.button) mark.button.remove();
@@ -208,6 +289,9 @@
     var record = bodies.get(body);
     if (!record) return;
     hideMatches(record);
+    clearTimeout(record.requestTimer);
+    record.requestTimer = null;
+    record.request = null;
     var viewport = record.viewport;
     viewport.observer.unobserve(body);
     viewport.bodies.delete(body);
@@ -226,7 +310,12 @@
 
   function clearBodies() {
     if (calendar) calendar.dismiss();
-    for (var record of bodies.values()) hideMatches(record);
+    for (var record of bodies.values()) {
+      hideMatches(record);
+      clearTimeout(record.requestTimer);
+      record.requestTimer = null;
+      record.request = null;
+    }
     for (var viewport of viewports.values()) viewport.observer.disconnect();
     viewports.clear();
     bodies.clear();
@@ -252,6 +341,11 @@
     for (var change of changes) {
       var target = change.target.nodeType === 1 ? change.target : change.target.parentElement;
       if (!target || !main.contains(target)) continue;
+      if (change.type === "attributes" && change.attributeName === "data-id") {
+        for (var descendant of target.querySelectorAll(bodySelector)) {
+          if (bodies.has(descendant)) edited.add(descendant);
+        }
+      }
       for (var body = target.closest(bodySelector); body; body = body.parentElement.closest(bodySelector)) {
         if (bodies.has(body)) edited.add(body);
       }
@@ -293,10 +387,21 @@
         window.CSS.highlights.set(highlightName, highlight);
       }
       messageObserver = new MutationObserver(updateBodies);
-      messageObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+      messageObserver.observe(document.documentElement, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["data-id"] });
     }
     updateMain();
   }
+
+  function checkSession() {
+    var scope = sessionScope();
+    if (sameScope(scope, observedScope)) return;
+    observedScope = scope;
+    close();
+    clearBodies();
+    main = null;
+    if (!unavailable() && messageObserver) updateMain();
+  }
+  if (canTrack && typeof window.setInterval === "function") window.setInterval(checkSession, 1000);
 
   if (canTrack && canHighlight) {
     var highlightStyle = document.createElement("style");
@@ -328,7 +433,9 @@
     if (!record || !record.marks) return;
     for (var mark of record.marks) {
       var item = mark.match;
-      if ((!item.value && item.kind !== "calendar") || point.startContainer !== item.node || point.startOffset < item.start || point.startOffset >= item.end || !item.node.isConnected) continue;
+      if (!activeScope(item.scope) || (!item.value && item.kind !== "calendar") || point.startContainer !== item.node || point.startOffset < item.start || point.startOffset >= item.end || !item.node.isConnected) continue;
+      var row = item.node.parentElement && item.node.parentElement.closest("[data-id]");
+      if (item.node.nodeValue !== item.sourceText || row !== item.sourceRow || (row && row.getAttribute("data-id") !== item.sourceId)) continue;
       var boxes = mark.range.getClientRects();
       for (var j = 0; j < boxes.length; j++) {
         var box = boxes[j];
@@ -348,8 +455,17 @@
     }
     return false;
   }
-  function show(menu, item) {
-    if (!menu || !menu.isConnected || unavailable()) return;
+  function sourceAvailable(request) {
+    if (!activeScope(request.scope) || !request.row.isConnected || request.row.getAttribute("data-id") !== request.rowId) return false;
+    if (request.range) {
+      return request.row.contains(request.range.startContainer) && request.row.contains(request.range.endContainer) &&
+        String(request.range).trim() === request.sourceText;
+    }
+    return request.row.contains(request.sourceNode) && request.sourceNode.textContent === request.sourceText;
+  }
+  function show(menu, request) {
+    if (!menu || !menu.isConnected || unavailable() || !sourceAvailable(request)) return;
+    var item = request.item;
     if (panel) panel.remove();
     panel = document.createElement("div");
     panel.id = "__whatrust_message_actions";
@@ -365,7 +481,7 @@
         if (event.type === "pointerdown" && event.button !== 0) return;
         event.preventDefault();
         event.stopPropagation();
-        if (!unavailable() && anchor && anchor.isConnected) action();
+        if (!unavailable() && anchor && anchor.isConnected && sourceAvailable(request)) action();
         close();
       }
       element.addEventListener("pointerdown", run);
@@ -396,7 +512,7 @@
     panel.style.left = left + "px";
   }
   function findMenu() {
-    if (!pending || unavailable() || Date.now() - pending.time > 1500) { if (pending) diagnostic("menu not found"); close(); return; }
+    if (!pending || unavailable() || !sourceAvailable(pending) || Date.now() - pending.time > 1500) { if (pending) diagnostic("menu not found"); close(); return; }
     var menus = Array.from(document.querySelectorAll('ul, [role="menu"], [role="listbox"]'));
     if (pending.item.kind === "phone") {
       var candidates = document.querySelectorAll('button, [role="button"], [role="menuitem"], span');
@@ -423,9 +539,9 @@
       var matched = pending;
       timer = setTimeout(function () {
         if (pending !== matched) return;
-        if (unavailable()) { close(); return; }
+        if (unavailable() || !sourceAvailable(matched)) { close(); return; }
         if (!menu.isConnected || !menu.getClientRects().length) { findMenu(); return; }
-        show(menu, matched.item);
+        show(menu, matched);
         diagnostic("menu found");
         pending = null;
       }, 350);
@@ -449,9 +565,19 @@
     var item = classify(selection);
     if (event.button === 0) item = classify(target.textContent);
     if (!item || item.kind === "address" || (item.kind !== "phone" && event.button !== 2)) return;
+    var range = null, sourceText = target.textContent;
+    if (event.button !== 0) {
+      try {
+        if (!selected.rangeCount) return;
+        range = selected.getRangeAt(0).cloneRange();
+        if (!row.contains(range.startContainer) || !row.contains(range.endContainer)) return;
+        sourceText = String(range).trim();
+        if (sourceText !== selection) return;
+      } catch (_) { return; }
+    }
     if (item.kind === "phone" && phoneMenuOpen()) return;
     diagnostic("recognized " + item.kind);
-    pending = { item: item, x: event.clientX, y: event.clientY, time: Date.now(), previousMenus: Array.from(document.querySelectorAll('ul, [role="menu"], [role="listbox"]')).filter(function (menu) { return menu.getClientRects().length > 0; }) };
+    pending = { item: item, row: row, rowId: row.getAttribute("data-id"), scope: sessionScope(), range: range, sourceNode: target, sourceText: sourceText, x: event.clientX, y: event.clientY, time: Date.now(), previousMenus: Array.from(document.querySelectorAll('ul, [role="menu"], [role="listbox"]')).filter(function (menu) { return menu.getClientRects().length > 0; }) };
     timer = setTimeout(findMenu, 50);
   }, true);
   document.addEventListener("scroll", function () { if (panel) close(); }, true);

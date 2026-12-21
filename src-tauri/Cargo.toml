@@ -44,6 +44,9 @@ whatlang = "0.18"
 # build does not need cmake or a system libopus.
 opus-rs = "0.1"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 # Version-matched to wry 0.57's webkit2gtk so PlatformWebview::inner() types unify.
 webkit2gtk = "=2.0.2"

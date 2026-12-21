@@ -13,6 +13,8 @@
   let popoutOpen = false;
   let voiceEndTimer = 0;
   let videoCloseTimer = 0;
+  let pageActive = true;
+  let pageEpoch = 0;
 
   function report(event, id) {
     window.__TAURI__?.core?.invoke("media_interruption_event", { event, id }).catch(() => {});
@@ -30,6 +32,7 @@
   }
 
   function startVoice(audio, playbackEvent = false) {
+    if (!pageActive) return false;
     const source = audio.currentSrc || audio.src || "";
     if (!source.startsWith("blob:") || audio.srcObject || audio.paused || audio.ended || !voiceIsPlaying()) return false;
     // A notification or another blob-backed sound can start while a note is
@@ -48,8 +51,9 @@
     if (handledAudioEvents.has(event)) return;
     handledAudioEvents.add(event);
     const audio = event.target;
+    const epoch = pageEpoch;
     let accepted = false;
-    const attempt = () => { if (!accepted) accepted = startVoice(audio, true); };
+    const attempt = () => { if (!accepted && pageActive && epoch === pageEpoch) accepted = startVoice(audio, true); };
     attempt();
     // WhatsApp may update the message control after the audio element starts.
     setTimeout(attempt, 200);
@@ -65,7 +69,7 @@
         report("pause", "voice");
       }
     });
-    audio.addEventListener("ended", () => {
+    function finishVoice() {
       if (!voiceActive || currentVoiceAudio !== audio) return;
       clearTimeout(voiceEndTimer);
       voiceEndTimer = setTimeout(() => {
@@ -73,7 +77,15 @@
         currentVoiceAudio = null;
         report("end", "voice");
       }, 900);
-    });
+    }
+    audio.addEventListener("ended", finishVoice);
+    audio.addEventListener("error", finishVoice);
+    // Replacing or unloading a voice can stop it without an ended event.
+    function finishUnloadedVoice() {
+      if (audio.paused || audio.ended || !(audio.currentSrc || audio.src)) finishVoice();
+    }
+    audio.addEventListener("emptied", finishUnloadedVoice);
+    audio.addEventListener("abort", finishUnloadedVoice);
   }
 
   const play = HTMLMediaElement.prototype.play;
@@ -91,7 +103,9 @@
   }, true);
 
   function startVideo(playbackEvent = false) {
+    if (!pageActive) return;
     clearTimeout(videoCloseTimer);
+    videoCloseTimer = 0;
     if (!videoActive || playbackEvent) {
       videoActive = true;
       report("begin", "video");
@@ -115,14 +129,23 @@
   }
 
   window.__wrMediaInterruption = {
-    popoutOpened() { popoutOpen = true; clearTimeout(videoCloseTimer); },
+    popoutOpened() { popoutOpen = true; clearTimeout(videoCloseTimer); videoCloseTimer = 0; },
     popoutPlaying() { startVideo(true); },
     popoutClosed() { popoutOpen = false; checkVideoClosed(); },
   };
   new MutationObserver(checkVideoClosed).observe(document, { childList: true, subtree: true });
   window.addEventListener("pagehide", () => {
+    pageActive = false;
+    pageEpoch++;
     clearTimeout(voiceEndTimer);
     clearTimeout(videoCloseTimer);
+    voiceEndTimer = 0;
+    videoCloseTimer = 0;
     if (voiceActive || videoActive) report("abandon", "view");
+    voiceActive = false;
+    currentVoiceAudio = null;
+    videoActive = false;
+    popoutOpen = false;
   });
+  window.addEventListener("pageshow", () => { pageActive = true; });
 })();

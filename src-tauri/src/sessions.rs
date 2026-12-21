@@ -981,6 +981,7 @@ pub fn sleep_idle(app: &AppHandle) {
             || shown.as_deref() == Some(label.as_str())
             || crate::window::is_scheduled_account(app, &label)
             || crate::window::has_video_popout(app, &label)
+            || crate::window::has_call_popout(app, &label)
         {
             continue;
         }
@@ -990,8 +991,13 @@ pub fn sleep_idle(app: &AppHandle) {
         if !idle.is_some_and(|idle| idle_too_long(idle, hours)) {
             continue;
         }
+        if crate::scheduled_messages::view_needed(app, &label) {
+            continue;
+        }
         if view.close().is_ok() {
-            crate::lock::guard(&state(app).view_visibility).remove(&label);
+            crate::media_interruption::abandon_view(&label);
+            crate::scheduled_messages::forget_view(app, &label);
+            forget_view_geometry(app, &label);
             crate::lock::guard(&state(app).last_seen).remove(&label);
             crate::lock::guard(&state(app).fallback).remove(&label);
             // A controls report still settling for this view is now moot.

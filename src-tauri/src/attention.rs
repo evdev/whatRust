@@ -121,6 +121,7 @@ impl Prefs {
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Account {
+    identity: Option<[u8; 32]>,
     prefs: Prefs,
     since: u64,
     through: u64,
@@ -144,6 +145,11 @@ impl Account {
             since
         });
         self.has_gap = true;
+    }
+
+    fn note_ingestion_loss(&mut self, since: u64, at: u64) {
+        self.note_gap(since.min(at));
+        self.partial = true;
     }
 
     fn record_backfill(&mut self) {
@@ -336,6 +342,8 @@ struct PendingResolution {
 #[derive(Clone, Serialize, Deserialize)]
 struct Transfer {
     operation: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identity: Option<[u8; 32]>,
     kind: ItemKind,
     title: String,
     due_at: Option<u64>,
@@ -343,9 +351,18 @@ struct Transfer {
     existing_id: Option<String>,
 }
 
+fn reusable_transfer(transfer: &Option<Transfer>, identity: Option<[u8; 32]>) -> Option<Transfer> {
+    transfer
+        .as_ref()
+        .filter(|t| t.identity == identity)
+        .cloned()
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct Undo {
     state: Status,
+    #[serde(default)]
+    manual: Option<bool>,
     snooze_until: Option<u64>,
     due_at: Option<u64>,
     vote: Option<String>,
@@ -418,6 +435,63 @@ fn transaction<T>(
     Ok(value)
 }
 
+fn require_registered_account(
+    accounts: &crate::accounts::AccountsFile,
+    id: &str,
+) -> Result<(), String> {
+    if accounts.accounts.iter().any(|profile| profile.id == id) {
+        Ok(())
+    } else {
+        Err("account_unavailable".into())
+    }
+}
+
+// Removal writes the account list before taking this same transaction gate.
+// Checking while holding the gate ensures a late operation cannot recreate it.
+fn account_transaction<T>(
+    app: &AppHandle,
+    id: &str,
+    edit: impl FnOnce(&Transaction<'_>, &mut Runtime) -> Result<T, String>,
+) -> Result<T, String> {
+    transaction(app, |tx, runtime| {
+        account_edit(&crate::accounts::load_checked(app)?, id, tx, runtime, edit)
+    })
+}
+
+fn account_edit<T>(
+    accounts: &crate::accounts::AccountsFile,
+    id: &str,
+    tx: &Transaction<'_>,
+    runtime: &mut Runtime,
+    edit: impl FnOnce(&Transaction<'_>, &mut Runtime) -> Result<T, String>,
+) -> Result<T, String> {
+    require_registered_account(accounts, id)?;
+    edit(tx, runtime)
+}
+
+fn account_transaction_for<T>(
+    app: &AppHandle,
+    id: &str,
+    identity: [u8; 32],
+    edit: impl FnOnce(&Transaction<'_>, &mut Runtime) -> Result<T, String>,
+) -> Result<T, String> {
+    account_transaction(app, id, |tx, runtime| {
+        require_identity(tx, id, identity)?;
+        edit(tx, runtime)
+    })
+}
+
+fn require_identity(tx: &Connection, id: &str, identity: [u8; 32]) -> Result<(), String> {
+    if account(tx, id)?.identity != Some(identity) {
+        return Err("identity_changed".into());
+    }
+    Ok(())
+}
+
+fn expected_identity(value: Option<&str>) -> Result<[u8; 32], String> {
+    todo::identity_digest(value.ok_or("identity_unavailable")?)
+}
+
 fn decode<T: DeserializeOwned>(raw: String) -> Result<T, String> {
     serde_json::from_str(&raw).map_err(fail)
 }
@@ -444,6 +518,83 @@ fn save_account(tx: &Connection, id: &str, account: &Account) -> Result<(), Stri
         params![id, encode(account)?],
     )
     .map_err(fail)?;
+    Ok(())
+}
+
+fn identity_archive(id: &str, identity: &[u8; 32]) -> String {
+    use std::fmt::Write;
+    let mut key = format!("{id}~");
+    for byte in identity {
+        let _ = write!(&mut key, "{byte:02x}");
+    }
+    key
+}
+
+fn bind_account(
+    tx: &Connection,
+    runtime: &mut Runtime,
+    id: &str,
+    identity: [u8; 32],
+) -> Result<(), String> {
+    let mut active = account(tx, id)?;
+    if active.identity == Some(identity) {
+        return bind_legacy_transfers(tx, id, identity);
+    }
+    runtime.online.remove(id);
+    runtime.epoch = runtime.epoch.wrapping_add(1);
+    if let Some(old) = active.identity {
+        let old_key = identity_archive(id, &old);
+        tx.execute(
+            "INSERT INTO attention_account(id,data) VALUES(?1,?2)",
+            params![old_key, encode(&active)?],
+        )
+        .map_err(fail)?;
+        tx.execute(
+            "UPDATE attention_chat SET account=?1 WHERE account=?2",
+            params![old_key, id],
+        )
+        .map_err(fail)?;
+        let new_key = identity_archive(id, &identity);
+        let stored: Option<String> = tx
+            .query_row(
+                "SELECT data FROM attention_account WHERE id=?1",
+                [&new_key],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(fail)?;
+        active = stored.map(decode).transpose()?.unwrap_or_default();
+        if active.identity.is_some_and(|owner| owner != identity) {
+            return Err("identity_changed".into());
+        }
+        tx.execute("DELETE FROM attention_account WHERE id=?1", [&new_key])
+            .map_err(fail)?;
+        tx.execute(
+            "UPDATE attention_chat SET account=?1 WHERE account=?2",
+            params![id, new_key],
+        )
+        .map_err(fail)?;
+    }
+    active.identity = Some(identity);
+    save_account(tx, id, &active)?;
+    bind_legacy_transfers(tx, id, identity)
+}
+
+fn bind_legacy_transfers(tx: &Connection, id: &str, identity: [u8; 32]) -> Result<(), String> {
+    for (chat_id, mut chat) in chats(tx, id)? {
+        let mut changed = false;
+        for item in &mut chat.items {
+            if let Some(transfer) = &mut item.transfer {
+                if transfer.identity.is_none() {
+                    transfer.identity = Some(identity);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            save_chat(tx, id, &chat_id, &chat)?;
+        }
+    }
     Ok(())
 }
 
@@ -607,21 +758,38 @@ pub fn on_lock(app: &AppHandle) {
     runtime.epoch = runtime.epoch.wrapping_add(1);
 }
 
-pub fn delete_account(app: &AppHandle, id: &str) {
-    let _ = transaction(app, |tx, runtime| {
+fn delete_account_data(tx: &Connection, runtime: &mut Runtime, id: &str) -> Result<(), String> {
+    runtime.online.remove(id);
+    runtime.epoch = runtime.epoch.wrapping_add(1);
+    let prefix = format!("{id}~");
+    tx.execute(
+        "DELETE FROM attention_chat WHERE account=?1 OR substr(account,1,length(?2))=?2",
+        params![id, prefix],
+    )
+    .map_err(fail)?;
+    tx.execute(
+        "DELETE FROM attention_account WHERE id=?1 OR substr(id,1,length(?2))=?2",
+        params![id, prefix],
+    )
+    .map_err(fail)?;
+    // Keep installation spending for the budget, without the account identifier.
+    tx.execute(
+        "UPDATE attention_usage SET account='' WHERE account=?1",
+        [id],
+    )
+    .map_err(fail)?;
+    Ok(())
+}
+
+pub fn delete_account(app: &AppHandle, id: &str) -> Result<(), String> {
+    let result = transaction(app, |tx, runtime| delete_account_data(tx, runtime, id));
+    if result.is_err() {
+        let state = app.state::<AttentionState>();
+        let mut runtime = crate::lock::guard(&state.gate);
         runtime.online.remove(id);
-        tx.execute("DELETE FROM attention_chat WHERE account=?1", [id])
-            .map_err(fail)?;
-        tx.execute("DELETE FROM attention_account WHERE id=?1", [id])
-            .map_err(fail)?;
-        // Keep installation spending for the budget, without the account identifier.
-        tx.execute(
-            "UPDATE attention_usage SET account='' WHERE account=?1",
-            [id],
-        )
-        .map_err(fail)?;
-        Ok(())
-    });
+        runtime.epoch = runtime.epoch.wrapping_add(1);
+    }
+    result.map_err(|error| format!("Could not remove Needs Attention data: {error}"))
 }
 
 fn prune(chat: &mut Chat, at: u64) -> bool {
@@ -881,8 +1049,9 @@ fn snapshot(
     app: &AppHandle,
     id: &str,
     undo_note: Option<&str>,
+    identity: [u8; 32],
 ) -> Result<serde_json::Value, String> {
-    transaction(app, |tx, runtime| {
+    account_transaction_for(app, id, identity, |tx, runtime| {
         let at = now();
         let a = account(tx, id)?;
         let awake = active_window(&a.prefs, at);
@@ -988,16 +1157,49 @@ fn push(app: &AppHandle, id: &str) {
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn attention_list(window: Webview, app: AppHandle) -> Result<serde_json::Value, String> {
+pub fn attention_bind_identity(
+    window: Webview,
+    app: AppHandle,
+    identity: String,
+) -> Result<(), String> {
     let id = remote(&window, &app)?;
-    recover_moves(&app, &id)?;
-    snapshot(&app, &id, None)
+    let identity = todo::identity_digest(&identity)?;
+    account_transaction(&app, &id, |tx, runtime| {
+        bind_account(tx, runtime, &id, identity)
+    })
 }
 
 #[tauri::command(rename_all = "snake_case")]
-pub fn attention_checks(window: Webview, app: AppHandle) -> Result<Vec<serde_json::Value>, String> {
+pub fn attention_suspend(window: Webview, app: AppHandle) -> Result<(), String> {
     let id = remote(&window, &app)?;
-    transaction(&app, |tx, _| {
+    account_transaction(&app, &id, |_, runtime| {
+        runtime.online.remove(&id);
+        runtime.epoch = runtime.epoch.wrapping_add(1);
+        Ok(())
+    })
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn attention_list(
+    window: Webview,
+    app: AppHandle,
+    identity: Option<String>,
+) -> Result<serde_json::Value, String> {
+    let id = remote(&window, &app)?;
+    let identity = expected_identity(identity.as_deref())?;
+    recover_moves(&app, &id, identity)?;
+    snapshot(&app, &id, None, identity)
+}
+
+#[tauri::command(rename_all = "snake_case")]
+pub fn attention_checks(
+    window: Webview,
+    app: AppHandle,
+    identity: Option<String>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let id = remote(&window, &app)?;
+    let identity = expected_identity(identity.as_deref())?;
+    account_transaction_for(&app, &id, identity, |tx, _| {
         let at = now();
         let a = account(tx, &id)?;
         let mut decisions = Vec::new();
@@ -1262,18 +1464,44 @@ fn merge_message(c: &mut Chat, mut incoming: Message, at: u64) {
     }
 }
 
+// New work is bounded, but a revocation must still scrub retained evidence
+// even if the original message has already fallen out of the full queue.
+fn merge_bounded(c: &mut Chat, incoming: Message, at: u64) -> bool {
+    let overflow = c.messages.len() >= 512
+        && !c
+            .messages
+            .iter()
+            .any(|old| old.message.msg_id == incoming.message.msg_id);
+    if overflow && !incoming.deleted {
+        return false;
+    }
+    let tombstone = (overflow && incoming.deleted).then(|| incoming.message.msg_id.clone());
+    merge_message(c, incoming, at);
+    if let Some(id) = tombstone {
+        // Apply the tombstone before removing it from the full queue. The
+        // edit-version map retains it so a stale replay cannot restore text.
+        prune(c, at);
+        c.messages
+            .retain(|message| message.message.msg_id != id || !message.deleted);
+    }
+    true
+}
+
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) fn attention_ingest(
     window: Webview,
     app: AppHandle,
     messages: Vec<Message>,
     coverage: Option<Coverage>,
+    loss_since: Option<u64>,
+    identity: Option<String>,
 ) -> Result<(), String> {
     let id = remote(&window, &app)?;
+    let identity = expected_identity(identity.as_deref())?;
     if messages.len() > 40 {
         return Err("invalid_batch".into());
     }
-    transaction(&app, |tx, runtime| {
+    account_transaction_for(&app, &id, identity, |tx, runtime| {
         let at = now();
         let mut a = account(tx, &id)?;
         if !a.prefs.enabled {
@@ -1303,6 +1531,12 @@ pub(crate) fn attention_ingest(
             }
             save_account(tx, &id, &a)?;
         }
+        if let Some(since) = loss_since {
+            // Record after coverage: a scan already in flight cannot prove it
+            // recovered an event dropped while that scan was running.
+            a.note_ingestion_loss(since, at);
+            save_account(tx, &id, &a)?;
+        }
         let earliest = a
             .backfill_from
             .unwrap_or(a.since)
@@ -1327,7 +1561,9 @@ pub(crate) fn attention_ingest(
             }
             m.message = source;
             if m.unavailable && !m.deleted && m.message.snippet.is_empty() {
-                attach_transcript(&app, &id, &mut m);
+                if let Some(identity) = a.identity {
+                    attach_transcript(&app, &id, identity, &mut m);
+                }
             }
             m.speaker = m.speaker.map(|s| clean(&s, 120));
             if let Some(group) = &mut m.group_context {
@@ -1367,17 +1603,11 @@ pub(crate) fn attention_ingest(
             for m in messages {
                 // Historical overlap within a window supports a pending turn.
                 // Old replayed events outside that window never create work.
-                if c.messages.len() >= 512
-                    && !c
-                        .messages
-                        .iter()
-                        .any(|old| old.message.msg_id == m.message.msg_id)
-                {
+                let message_time = m.at_ms;
+                if !merge_bounded(&mut c, m, at) {
                     a.partial = true;
-                    a.note_gap(m.at_ms);
-                    continue;
+                    a.note_gap(message_time);
                 }
-                merge_message(&mut c, m, at);
             }
             if prune(&mut c, at) || revision != c.revision {
                 save_chat(tx, &id, &chat_id, &c)?;
@@ -1390,13 +1620,16 @@ pub(crate) fn attention_ingest(
     })
 }
 
-fn attach_transcript(app: &AppHandle, account_id: &str, msg: &mut Message) {
+fn attach_transcript(app: &AppHandle, account_id: &str, identity: [u8; 32], msg: &mut Message) {
     let Ok(dir) = app.path().app_data_dir() else {
         return;
     };
-    if let Ok(Some(note)) =
-        crate::transcript_store::read(&dir.join("transcripts"), account_id, &msg.message.msg_id)
-    {
+    let dir = dir.join("transcripts");
+    let Ok(storage) = crate::transcript_store::storage_for_identity(&dir, account_id, identity)
+    else {
+        return;
+    };
+    if let Ok(Some(note)) = crate::transcript_store::read(&dir, &storage, &msg.message.msg_id) {
         if note.state == "ready"
             && !note.text.is_empty()
             && (note.chat.is_empty() || Some(note.chat.as_str()) == msg.message.chat_id.as_deref())
@@ -1407,8 +1640,14 @@ fn attach_transcript(app: &AppHandle, account_id: &str, msg: &mut Message) {
     }
 }
 
-pub fn transcript_ready(app: &AppHandle, account_id: &str, source_id: &str, chat_id: &str) {
-    let changed = transaction(app, |tx, _| {
+pub fn transcript_ready(
+    app: &AppHandle,
+    account_id: &str,
+    identity: [u8; 32],
+    source_id: &str,
+    chat_id: &str,
+) {
+    let changed = account_transaction_for(app, account_id, identity, |tx, _| {
         let a = account(tx, account_id)?;
         if !a.prefs.enabled || !allowed(&a.prefs, chat_id) {
             return Ok(false);
@@ -1422,7 +1661,7 @@ pub fn transcript_ready(app: &AppHandle, account_id: &str, source_id: &str, chat
         else {
             return Ok(false);
         };
-        attach_transcript(app, account_id, &mut m);
+        attach_transcript(app, account_id, identity, &mut m);
         if m.unavailable {
             return Ok(false);
         }
@@ -1438,6 +1677,7 @@ pub fn transcript_ready(app: &AppHandle, account_id: &str, source_id: &str, chat
 fn remember(item: &mut Item) {
     item.undo = Some(Undo {
         state: item.state,
+        manual: Some(item.manual),
         snooze_until: item.snooze_until,
         due_at: item.due_at,
         vote: item.vote.clone(),
@@ -1454,6 +1694,9 @@ fn remember(item: &mut Item) {
 fn restore(item: &mut Item) {
     if let Some(undo) = item.undo.take() {
         item.state = undo.state;
+        if let Some(manual) = undo.manual {
+            item.manual = manual;
+        }
         item.vote = undo.vote;
         item.snooze_until = undo.snooze_until;
         item.due_at = undo.due_at;
@@ -1541,9 +1784,11 @@ pub fn attention_action(
     message: Option<TodoMessageRef>,
     chat_id: Option<String>,
     expected_version: Option<u64>,
+    identity: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let account_id = remote(&window, &app)?;
-    let note = transaction(&app, |tx, _| {
+    let identity = expected_identity(identity.as_deref())?;
+    let note = account_transaction_for(&app, &account_id, identity, |tx, _| {
         let at = now();
         match action.as_str() {
             "reset" => {
@@ -1710,8 +1955,15 @@ pub fn attention_action(
                 }
                 if item.state == Status::Moved {
                     if let Some(transfer) = item.transfer.as_ref() {
-                        let result =
-                            todo::attention_transfer_undo(&app, &account_id, &transfer.operation)?;
+                        if transfer.identity != Some(identity) {
+                            return Err("identity_changed".into());
+                        }
+                        let result = todo::attention_transfer_undo(
+                            &app,
+                            &account_id,
+                            &transfer.operation,
+                            identity,
+                        )?;
                         if matches!(result, todo::AttentionUndo::Kept) {
                             note = Some("destination_kept");
                         }
@@ -1728,7 +1980,7 @@ pub fn attention_action(
         save_chat(tx, &account_id, &key, &c)?;
         Ok(note)
     })?;
-    snapshot(&app, &account_id, note)
+    snapshot(&app, &account_id, note, identity)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1737,13 +1989,15 @@ pub fn attention_matches(
     app: AppHandle,
     id: String,
     kind: ItemKind,
+    identity: Option<String>,
 ) -> Result<Vec<todo::AttentionDestination>, String> {
     let account_id = remote(&window, &app)?;
-    let source = transaction(&app, |tx, _| {
+    let identity = expected_identity(identity.as_deref())?;
+    let source = account_transaction_for(&app, &account_id, identity, |tx, _| {
         let (_, c, index) = find_item(tx, &account_id, &id)?;
         Ok(c.items[index].message.clone())
     })?;
-    todo::attention_destinations(&app, &account_id, &source, kind)
+    todo::attention_destinations(&app, &account_id, &source, kind, Some(identity))
 }
 
 fn finish_move(item: &mut Item, destination: String) {
@@ -1751,10 +2005,40 @@ fn finish_move(item: &mut Item, destination: String) {
     item.moved_id = Some(destination);
     item.state = Status::Moved;
     item.vote = Some("useful".into());
+    item.state_version += 1;
 }
 
-fn recover_moves(app: &AppHandle, id: &str) -> Result<(), String> {
-    transaction(app, |tx, _| {
+fn recover_move(
+    item: &mut Item,
+    receipts: &BTreeMap<String, todo::AttentionReceipt>,
+    identity: [u8; 32],
+) -> bool {
+    let Some(transfer) = &item.transfer else {
+        return false;
+    };
+    if transfer.identity != Some(identity) {
+        return false;
+    }
+    let receipt = receipts
+        .get(&transfer.operation)
+        .filter(|receipt| receipt.belongs_to(identity));
+    if item.state != Status::Moved {
+        if let Some(receipt) = receipt.filter(|receipt| !receipt.undone) {
+            finish_move(item, receipt.destination_id.clone());
+            return true;
+        }
+    } else if receipt.is_some_and(|receipt| receipt.undone) {
+        item.transfer = None;
+        item.moved_id = None;
+        restore(item);
+        item.state_version += 1;
+        return true;
+    }
+    false
+}
+
+fn recover_moves(app: &AppHandle, id: &str, identity: [u8; 32]) -> Result<(), String> {
+    account_transaction_for(app, id, identity, |tx, _| {
         let chats = chats(tx, id)?;
         if !chats
             .iter()
@@ -1762,29 +2046,17 @@ fn recover_moves(app: &AppHandle, id: &str) -> Result<(), String> {
         {
             return Ok(());
         }
-        let receipts = todo::attention_transfer_receipts(app, id)?;
+        let receipts = match todo::attention_transfer_receipts(app, id, identity) {
+            Ok(receipts) => receipts,
+            // The To-Do page can bind its login slightly after this inbox.
+            // Leave transfers pending until both stores agree on the login.
+            Err(error) if error == "identity_changed" => return Ok(()),
+            Err(error) => return Err(error),
+        };
         for (key, mut c) in chats {
             let mut changed = false;
             for item in &mut c.items {
-                let Some(transfer) = &item.transfer else {
-                    continue;
-                };
-                if item.state != Status::Moved {
-                    if let Some(receipt) = receipts.get(&transfer.operation) {
-                        if !receipt.undone {
-                            finish_move(item, receipt.destination_id.clone());
-                            changed = true;
-                        }
-                    }
-                } else if receipts
-                    .get(&transfer.operation)
-                    .is_some_and(|receipt| receipt.undone)
-                {
-                    item.transfer = None;
-                    item.moved_id = None;
-                    restore(item);
-                    changed = true;
-                }
+                changed |= recover_move(item, &receipts, identity);
             }
             if changed {
                 c.edit_revision += 1;
@@ -1803,10 +2075,12 @@ pub fn attention_move(
     draft: TodoDraft,
     existing_id: Option<String>,
     expected_version: Option<u64>,
+    identity: Option<String>,
 ) -> Result<serde_json::Value, String> {
     let account_id = remote(&window, &app)?;
-    recover_moves(&app, &account_id)?;
-    let transfer = transaction(&app, |tx, _| {
+    let identity = expected_identity(identity.as_deref())?;
+    recover_moves(&app, &account_id, identity)?;
+    let transfer = account_transaction_for(&app, &account_id, identity, |tx, _| {
         let (key, mut c, index) = find_item(tx, &account_id, &id)?;
         let item = &mut c.items[index];
         if expected_version.is_some_and(|version| version != item.state_version) {
@@ -1818,11 +2092,12 @@ pub fn attention_move(
         if !matches!(item.state, Status::Open | Status::Review) {
             return Err("item_unavailable".into());
         }
-        let t = if let Some(t) = item.transfer.clone() {
+        let t = if let Some(t) = reusable_transfer(&item.transfer, Some(identity)) {
             t
         } else {
             Transfer {
                 operation: item_id()?,
+                identity: Some(identity),
                 kind: draft.kind.unwrap_or_default(),
                 title: draft.title.unwrap_or_else(|| item.title.clone()),
                 due_at: draft.due_at,
@@ -1839,7 +2114,7 @@ pub fn attention_move(
         Ok(Some((t, source)))
     })?;
     if let Some((t, source)) = transfer {
-        transaction(&app, |tx, _| {
+        account_transaction_for(&app, &account_id, identity, |tx, _| {
             crate::lock::require_unlocked(&app)?;
             let (key, mut c, index) = find_item(tx, &account_id, &id)?;
             let item = &mut c.items[index];
@@ -1859,17 +2134,23 @@ pub fn attention_move(
                 t.due_at,
                 t.remind_at,
                 t.existing_id.as_deref(),
+                Some(identity),
             );
             if let Ok(destination) = &result {
                 finish_move(item, destination.clone());
-            } else if todo::attention_transfer_receipt(&app, &account_id, &t.operation)?.is_none() {
+                c.edit_revision += 1;
+            } else if todo::attention_transfer_receipt(&app, &account_id, &t.operation, identity)?
+                .is_none()
+            {
                 item.transfer = None;
+                item.state_version += 1;
+                c.edit_revision += 1;
             }
             save_chat(tx, &account_id, &key, &c)?;
             Ok(result.map(|_| ()))
         })??;
     }
-    snapshot(&app, &account_id, None)
+    snapshot(&app, &account_id, None, identity)
 }
 
 #[tauri::command(rename_all = "snake_case")]
@@ -1877,7 +2158,7 @@ pub fn attention_settings(window: Webview, app: AppHandle) -> Result<serde_json:
     local(&window, &app)?;
     transaction(&app, |tx, _| {
         let mut entries = Vec::new();
-        for profile in crate::accounts::load(&app).accounts {
+        for profile in crate::accounts::load_checked(&app)?.accounts {
             let a = account(tx, &profile.id)?;
             entries.push(serde_json::json!({
                 "id": profile.id, "name": profile.name, "prefs": a.prefs, "since":a.since,
@@ -1930,7 +2211,7 @@ pub fn attention_configure(
     budget_cents: u64,
 ) -> Result<(), String> {
     local(&window, &app)?;
-    if !crate::accounts::load(&app)
+    if !crate::accounts::load_checked(&app)?
         .accounts
         .iter()
         .any(|p| p.id == account_id)
@@ -1941,7 +2222,7 @@ pub fn attention_configure(
     {
         return Err("invalid_settings".into());
     }
-    transaction(&app, |tx, runtime| {
+    account_transaction(&app, &account_id, |tx, runtime| {
         let mut a = account(tx, &account_id)?;
         let new_consent = !a.prefs.enabled
             || a.prefs.provider != options.provider
@@ -2033,6 +2314,7 @@ pub fn attention_set_key(
         key
     };
     let ids = transaction(&app, |tx, _| {
+        crate::accounts::load_checked(&app)?;
         crate::keys::set_key(&app, provider.key_id(), key).map_err(str::to_owned)?;
         refresh_key_users(tx, &app, provider, false)
     })?;
@@ -2062,7 +2344,7 @@ fn refresh_key_users(
         return Ok(Vec::new());
     }
     let mut ids = Vec::new();
-    for profile in crate::accounts::load(app).accounts {
+    for profile in crate::accounts::load_checked(app)?.accounts {
         let mut a = account(tx, &profile.id)?;
         if a.prefs.provider == provider
             && a.prefs.enabled
@@ -2090,7 +2372,7 @@ fn begin_runs(app: &AppHandle) -> Result<Vec<Run>, String> {
     transaction(app, |tx, runtime| {
         let at = now();
         let mut runs = Vec::new();
-        for profile in crate::accounts::load(app).accounts {
+        for profile in crate::accounts::load_checked(app)?.accounts {
             let id = profile.id;
             let mut a = account(tx, &id)?;
             let Some(slot) = slot(&a.prefs, at) else {
@@ -2137,6 +2419,55 @@ fn work_is_current(work: &Work, chat: &Chat, account: &Account) -> bool {
         && auto_clear == work.auto_clear
 }
 
+fn revalidate_work(work: &Work, chat: &mut Chat, account: &Account, at: u64) -> (bool, bool) {
+    let pruned = prune(chat, at);
+    (pruned, !pruned && work_is_current(work, chat, account))
+}
+
+enum Reservation {
+    Ready(i64, String),
+    Stale,
+    Stop,
+}
+
+fn provider_pause(failure: Option<Failure>, has_answers: bool) -> &'static str {
+    match failure {
+        Some(Failure::Credentials) => "credentials",
+        Some(Failure::Credit) => "credit",
+        Some(Failure::Throttled) => "throttled",
+        Some(Failure::Retryable) => "retry",
+        Some(Failure::InvalidRequest) => "request",
+        // An empty or malformed response can be a transient provider fault.
+        // Keep the chat pending and retry instead of requiring a settings edit.
+        Some(Failure::InvalidResponse) if !has_answers => "retry",
+        Some(Failure::InvalidResponse | Failure::Refused) => "review",
+        None => "",
+    }
+}
+
+fn apply_provider_result(
+    chat: &mut Chat,
+    batch: &model::Batch,
+    result: &crate::attention_provider::DecisionResult,
+    provider: Provider,
+    at: u64,
+    auto_clear: bool,
+) -> Result<(), String> {
+    if result.failure.is_some() {
+        for item in &mut chat.items {
+            item.pending_resolution = None;
+        }
+    }
+    model::apply_with_auto(
+        chat,
+        batch,
+        &result.answers,
+        provider,
+        at,
+        auto_clear && result.failure.is_none(),
+    )
+}
+
 fn current(app: &AppHandle, runtime: &Runtime, a: &Account, run: &Run) -> bool {
     slot(&a.prefs, now()).as_ref() == Some(&run.slot) && can_apply_decision(app, runtime, a, run)
 }
@@ -2174,7 +2505,7 @@ fn pending_chat(tx: &Connection, run: &Run) -> Result<Option<(String, String)>, 
 }
 
 fn next_work(app: &AppHandle, run: &Run) -> Result<Option<Work>, String> {
-    transaction(app, |tx, runtime| {
+    account_transaction(app, &run.id, |tx, runtime| {
         let mut a = account(tx, &run.id)?;
         if !current(app, runtime, &a, run) {
             return Ok(None);
@@ -2217,25 +2548,41 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
     let (batch, prepared) =
         model::pack_with_direction(&work.chat, work.provider, work.include_outgoing);
     let result = if let Some(Ok(req)) = &prepared {
-        let reservation = transaction(app, |tx, runtime| {
+        let reservation = account_transaction(app, &run.id, |tx, runtime| {
             let mut a = account(tx, &run.id)?;
             if !current(app, runtime, &a, run) || !allowed(&a.prefs, &work.chat_id) {
-                return Ok(None);
+                return Ok(Reservation::Stop);
             }
             let Some(api_key) = key(app, &a.prefs) else {
-                return Ok(None);
+                return Ok(Reservation::Stop);
             };
+            if !current(app, runtime, &a, run) {
+                return Ok(Reservation::Stop);
+            }
+            let mut live_chat = chat(tx, &run.id, &work.chat_id)?;
+            let (pruned, valid) = revalidate_work(&work, &mut live_chat, &a, now());
+            if pruned {
+                save_chat(tx, &run.id, &work.chat_id, &live_chat)?;
+            }
+            if !valid {
+                return Ok(Reservation::Stale);
+            }
             let Some(usage_id) =
                 reserve(tx, &run.id, work.provider, now(), req.upper_input_tokens())?
             else {
                 a.pause = "budget".into();
                 save_account(tx, &run.id, &a)?;
-                return Ok(None);
+                return Ok(Reservation::Stop);
             };
-            Ok(Some((usage_id, api_key)))
+            Ok(Reservation::Ready(usage_id, api_key))
         })?;
-        let Some((usage_id, api_key)) = reservation else {
-            return Ok(false);
+        let (usage_id, api_key) = match reservation {
+            Reservation::Ready(id, key) => (id, key),
+            Reservation::Stale => {
+                run.deferred.insert(work.chat_id);
+                return Ok(true);
+            }
+            Reservation::Stop => return Ok(false),
         };
         // Pending reservations stay conservative after abrupt shutdown.
         let result = req.execute(&api_key).await;
@@ -2261,7 +2608,7 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
         }
     };
     let mut defer = false;
-    let keep_going = transaction(app, |tx, runtime| {
+    let keep_going = account_transaction(app, &run.id, |tx, runtime| {
         let mut a = account(tx, &run.id)?;
         // A request begun inside its slot can finish after the clock advances.
         // Recheck consent and chat revisions before keeping the paid result.
@@ -2269,17 +2616,7 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
             return Ok(false);
         }
         let at = now();
-        a.pause = match result.failure {
-            Some(Failure::Credentials) => "credentials",
-            Some(Failure::Credit) => "credit",
-            Some(Failure::Throttled) => "throttled",
-            Some(Failure::Retryable) => "retry",
-            Some(Failure::InvalidRequest) => "request",
-            Some(Failure::InvalidResponse) if result.answers.is_empty() => "request",
-            Some(Failure::InvalidResponse | Failure::Refused) => "review",
-            None => "",
-        }
-        .into();
+        a.pause = provider_pause(result.failure, !result.answers.is_empty()).into();
         let stopped = matches!(
             a.pause.as_str(),
             "credentials" | "credit" | "throttled" | "retry" | "request"
@@ -2295,22 +2632,16 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
             return Ok(false);
         }
         let mut c = chat(tx, &run.id, &work.chat_id)?;
-        if prune(&mut c, at) {
+        let (pruned, valid) = revalidate_work(&work, &mut c, &a, at);
+        if pruned {
             save_chat(tx, &run.id, &work.chat_id, &c)?;
         }
         let auto_clear = a.prefs.auto_clear_resolved && !a.partial && !a.has_gap;
-        if !work_is_current(&work, &c, &a) {
+        if !valid {
             defer = true;
             return Ok(true);
         }
-        model::apply_with_auto(
-            &mut c,
-            &batch,
-            &result.answers,
-            work.provider,
-            at,
-            auto_clear,
-        )?;
+        apply_provider_result(&mut c, &batch, &result, work.provider, at, auto_clear)?;
         c.checked = batch.through;
         c.pending_since = if c.checked < c.revision { at } else { 0 };
         prune(&mut c, at);
@@ -2354,7 +2685,157 @@ pub async fn scheduler(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn relinking_preserves_separate_inboxes_and_consent() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let mut runtime = Runtime::default();
+        let mut original = Account::default();
+        original.prefs.enabled = true;
+        original.since = 123;
+        save_account(&db, "profile", &original).unwrap();
+        save_chat(
+            &db,
+            "profile",
+            "1@c.us",
+            &Chat {
+                revision: 11,
+                ..Chat::default()
+            },
+        )
+        .unwrap();
+        bind_account(&db, &mut runtime, "profile", [1; 32]).unwrap();
+        runtime.online.insert("profile".into(), 100);
+        let epoch = runtime.epoch;
+        bind_account(&db, &mut runtime, "profile", [2; 32]).unwrap();
+        assert!(runtime.epoch > epoch);
+        assert!(!runtime.online.contains_key("profile"));
+        assert!(!account(&db, "profile").unwrap().prefs.enabled);
+        assert!(chats(&db, "profile").unwrap().is_empty());
+        assert!(require_identity(&db, "profile", [1; 32]).is_err());
+        assert!(require_identity(&db, "profile", [2; 32]).is_ok());
+        save_chat(
+            &db,
+            "profile",
+            "1@c.us",
+            &Chat {
+                revision: 22,
+                ..Chat::default()
+            },
+        )
+        .unwrap();
+
+        bind_account(&db, &mut runtime, "profile", [1; 32]).unwrap();
+        let restored = account(&db, "profile").unwrap();
+        assert!(restored.prefs.enabled);
+        assert_eq!(restored.since, 123);
+        assert_eq!(chat(&db, "profile", "1@c.us").unwrap().revision, 11);
+        bind_account(&db, &mut runtime, "profile", [2; 32]).unwrap();
+        assert!(!account(&db, "profile").unwrap().prefs.enabled);
+        assert_eq!(chat(&db, "profile", "1@c.us").unwrap().revision, 22);
+
+        save_account(&db, "profile-other", &Account::default()).unwrap();
+        delete_account_data(&db, &mut runtime, "profile").unwrap();
+        let remaining: Vec<String> = db
+            .prepare("SELECT id FROM attention_account ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(remaining, vec!["profile-other"]);
+        let remaining_chats: u64 = db
+            .query_row("SELECT COUNT(*) FROM attention_chat", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(remaining_chats, 0);
+    }
+
+    #[test]
+    fn legacy_transfers_are_bound_to_the_active_inbox_only() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let mut runtime = Runtime::default();
+        let source = message(1, "Send the invoice.");
+        let mut item = new_item(
+            source.message,
+            "source:0".into(),
+            Kind::Reply,
+            "Invoice".into(),
+            1_000,
+        )
+        .unwrap();
+        item.transfer = Some(Transfer {
+            operation: "legacy".into(),
+            identity: None,
+            kind: ItemKind::default(),
+            title: "Invoice".into(),
+            due_at: None,
+            remind_at: None,
+            existing_id: None,
+        });
+        let mut original = Chat::default();
+        original.items.push(item);
+        save_chat(&db, "profile", "123@c.us", &original).unwrap();
+        bind_account(&db, &mut runtime, "profile", [1; 32]).unwrap();
+        assert_eq!(
+            chat(&db, "profile", "123@c.us").unwrap().items[0]
+                .transfer
+                .as_ref()
+                .unwrap()
+                .identity,
+            Some([1; 32])
+        );
+
+        bind_account(&db, &mut runtime, "profile", [2; 32]).unwrap();
+        assert!(chats(&db, "profile").unwrap().is_empty());
+        bind_account(&db, &mut runtime, "profile", [1; 32]).unwrap();
+        assert_eq!(
+            chat(&db, "profile", "123@c.us").unwrap().items[0]
+                .transfer
+                .as_ref()
+                .unwrap()
+                .identity,
+            Some([1; 32])
+        );
+    }
     use crate::attention_provider::Answer;
+
+    #[test]
+    fn removed_account_cannot_be_recreated_by_a_late_update() {
+        let mut profiles = crate::accounts::AccountsFile::default();
+        let removed = crate::accounts::add(&mut profiles, "Second");
+        let mut db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let mut runtime = Runtime::default();
+        {
+            let tx = db.transaction().unwrap();
+            account_edit(&profiles, &removed.id, &tx, &mut runtime, |tx, _| {
+                save_account(tx, &removed.id, &Account::default())
+            })
+            .unwrap();
+            tx.commit().unwrap();
+        }
+        crate::accounts::remove(&mut profiles, &removed.id).unwrap();
+        db.execute("DELETE FROM attention_account WHERE id=?1", [&removed.id])
+            .unwrap();
+        {
+            let tx = db.transaction().unwrap();
+            let result = account_edit(&profiles, &removed.id, &tx, &mut runtime, |tx, _| {
+                save_account(tx, &removed.id, &Account::default())
+            });
+            assert_eq!(result, Err("account_unavailable".into()));
+            tx.commit().unwrap();
+        }
+        let count: u32 = db
+            .query_row(
+                "SELECT COUNT(*) FROM attention_account WHERE id=?1",
+                [&removed.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
 
     fn time(value: &str) -> u64 {
         chrono::DateTime::parse_from_rfc3339(value)
@@ -2411,6 +2892,39 @@ mod tests {
         assert!(actionable(&item, &chat, false, false, false, at));
         item.snooze_until = Some(at + 1);
         assert!(!actionable(&item, &chat, false, false, false, at));
+    }
+
+    #[test]
+    fn undo_restores_automatic_ownership_after_a_manual_correction() {
+        let source = message(1, "Please send the invoice.");
+        let mut item = new_item(
+            source.message,
+            "source:0".into(),
+            Kind::Reply,
+            "Invoice".into(),
+            1_000,
+        )
+        .unwrap();
+        item.state = Status::Review;
+        remember(&mut item);
+        item.manual = true;
+        item.state = Status::Open;
+        item.vote = Some("useful".into());
+        let mut reloaded: Item =
+            serde_json::from_str(&serde_json::to_string(&item).unwrap()).unwrap();
+        restore(&mut reloaded);
+        assert!(!reloaded.manual);
+        assert!(reloaded.state == Status::Review);
+        assert!(reloaded.vote.is_none());
+
+        // Existing persisted undo records predate this field and must keep
+        // their current ownership rather than guessing it.
+        remember(&mut item);
+        let mut legacy = serde_json::to_value(&item).unwrap();
+        legacy["undo"].as_object_mut().unwrap().remove("manual");
+        let mut legacy: Item = serde_json::from_value(legacy).unwrap();
+        restore(&mut legacy);
+        assert!(legacy.manual);
     }
 
     #[test]
@@ -2612,6 +3126,86 @@ mod tests {
         account.partial = false;
         account.has_gap = true;
         assert!(!work_is_current(&work, &chat, &account));
+    }
+
+    #[test]
+    fn expiry_of_evicted_source_invalidates_prepared_work_without_a_new_revision() {
+        let source = message(1, "Private source text");
+        let mut item = new_item(
+            source.message,
+            "source:0".into(),
+            Kind::Reply,
+            "Private source text".into(),
+            1_000,
+        )
+        .unwrap();
+        item.state = Status::Review;
+        item.source_evidence_known = true;
+        item.source_expires_at = Some(5_000);
+        let mut chat = Chat {
+            revision: 3,
+            edit_revision: 4,
+            ..Chat::default()
+        };
+        chat.items.push(item);
+        let work = Work {
+            chat_id: "123@c.us".into(),
+            chat: chat.clone(),
+            provider: Provider::Openai,
+            auto_clear: false,
+            include_outgoing: false,
+        };
+        let account = Account::default();
+        assert_eq!(
+            revalidate_work(&work, &mut chat, &account, 4_999),
+            (false, true)
+        );
+        assert_eq!(
+            revalidate_work(&work, &mut chat, &account, 5_000),
+            (true, false)
+        );
+        assert_eq!(chat.revision, work.chat.revision);
+        assert_eq!(chat.edit_revision, work.chat.edit_revision);
+        assert!(chat.items[0].message.snippet.is_empty());
+        assert!(chat.items[0].title.is_empty());
+    }
+
+    #[test]
+    fn new_messages_invalidate_prepared_work_before_a_request() {
+        let mut chat = Chat::default();
+        merge_message(&mut chat, message(1, "Please reply."), 1_000);
+        let work = Work {
+            chat_id: "123@c.us".into(),
+            chat: chat.clone(),
+            provider: Provider::Openai,
+            auto_clear: false,
+            include_outgoing: false,
+        };
+        merge_message(&mut chat, message(2, "Never mind."), 2_000);
+        assert_eq!(
+            revalidate_work(&work, &mut chat, &Account::default(), 2_000),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn malformed_provider_responses_can_retry_without_a_settings_change() {
+        assert_eq!(
+            provider_pause(Some(Failure::InvalidResponse), false),
+            "retry"
+        );
+        assert_eq!(
+            provider_pause(Some(Failure::InvalidResponse), true),
+            "review"
+        );
+        assert_eq!(
+            provider_pause(Some(Failure::InvalidRequest), false),
+            "request"
+        );
+        assert_eq!(
+            provider_pause(Some(Failure::Credentials), false),
+            "credentials"
+        );
     }
 
     #[test]
@@ -2825,6 +3419,7 @@ mod tests {
         .unwrap();
         item.transfer = Some(Transfer {
             operation: "transfer".into(),
+            identity: None,
             kind: ItemKind::default(),
             title: item.title.clone(),
             due_at: None,
@@ -2839,6 +3434,72 @@ mod tests {
         assert!(chat.items[0].state == Status::Open);
         assert_eq!(chat.items[0].message.snippet, "Send the invoice.");
         assert!(chat.items[0].transfer.is_some());
+    }
+
+    #[test]
+    fn pending_transfer_is_only_reused_for_the_same_login() {
+        let transfer = Some(Transfer {
+            operation: "pending".into(),
+            identity: Some([1; 32]),
+            kind: ItemKind::Waiting,
+            title: "Reply".into(),
+            due_at: None,
+            remind_at: None,
+            existing_id: None,
+        });
+        assert!(reusable_transfer(&transfer, Some([1; 32])).is_some());
+        assert!(reusable_transfer(&transfer, Some([2; 32])).is_none());
+        assert!(reusable_transfer(&transfer, None).is_none());
+        let legacy = serde_json::from_str::<Transfer>(r#"{"operation":"old","kind":"waiting","title":"Reply","due_at":null,"remind_at":null,"existing_id":null}"#).unwrap();
+        assert!(reusable_transfer(&Some(legacy), Some([1; 32])).is_none());
+    }
+
+    #[test]
+    fn transfer_recovery_requires_the_original_login() {
+        let source = message(1, "Send the invoice.");
+        let mut item = new_item(
+            source.message,
+            "source:0".into(),
+            Kind::Reply,
+            "Invoice".into(),
+            1_000,
+        )
+        .unwrap();
+        item.transfer = Some(Transfer {
+            operation: "operation".into(),
+            identity: Some([1; 32]),
+            kind: ItemKind::default(),
+            title: item.title.clone(),
+            due_at: None,
+            remind_at: None,
+            existing_id: None,
+        });
+        item.state_version = 7;
+        let receipt = serde_json::from_value(serde_json::json!({
+            "destination_id": "todo-1-1000", "undone": false
+        }))
+        .unwrap();
+        let receipts = BTreeMap::from([("operation".into(), receipt)]);
+        assert!(!recover_move(&mut item, &receipts, [2; 32]));
+        assert!(item.state == Status::Open);
+        let wrong_owner = serde_json::from_value(serde_json::json!({
+            "destination_id": "todo-1-1000", "identity": vec![2; 32], "undone": false
+        }))
+        .unwrap();
+        let wrong_receipts = BTreeMap::from([("operation".into(), wrong_owner)]);
+        assert!(!recover_move(&mut item, &wrong_receipts, [1; 32]));
+        assert!(recover_move(&mut item, &receipts, [1; 32]));
+        assert!(item.state == Status::Moved);
+        assert_eq!(item.moved_id.as_deref(), Some("todo-1-1000"));
+        assert_eq!(item.state_version, 8);
+        let undone = serde_json::from_value(serde_json::json!({
+            "destination_id": "todo-1-1000", "identity": vec![1; 32], "undone": true
+        }))
+        .unwrap();
+        let undone = BTreeMap::from([("operation".into(), undone)]);
+        assert!(recover_move(&mut item, &undone, [1; 32]));
+        assert!(item.state == Status::Open);
+        assert_eq!(item.state_version, 9);
     }
 
     #[test]
@@ -2938,6 +3599,52 @@ mod tests {
         .unwrap();
         assert_eq!(chat.items.len(), 2);
         assert!(chat.items[0].state == Status::Done && chat.items[1].state == Status::Open);
+    }
+
+    #[test]
+    fn incomplete_provider_response_cannot_automatically_close_work() {
+        let mut chat = Chat::default();
+        let source = message(1, "Please send the invoice.");
+        merge_message(&mut chat, source.clone(), 1_000);
+        chat.items.push(
+            new_item(
+                source.message,
+                "source:0".into(),
+                Kind::Reply,
+                "Send the invoice".into(),
+                1_000,
+            )
+            .unwrap(),
+        );
+        chat.checked = chat.revision;
+        let mut reply = message(2, "Here is the invoice.");
+        reply.from_me = true;
+        merge_message(&mut chat, reply, 2_000);
+        let batch = model::prepare(&chat, 1);
+        let decisions = answers(&[("work_p1", "none", 0.99), ("close_o1", "p1", 0.99)]);
+        let result = crate::attention_provider::DecisionResult {
+            answers: decisions,
+            failure: Some(Failure::InvalidResponse),
+            ..Default::default()
+        };
+        let mut incomplete = chat.clone();
+        apply_provider_result(
+            &mut incomplete,
+            &batch,
+            &result,
+            Provider::Openai,
+            3_000,
+            true,
+        )
+        .unwrap();
+        assert!(incomplete.items[0].state == Status::Open);
+        assert!(incomplete.items[0].review_close);
+        let complete = crate::attention_provider::DecisionResult {
+            failure: None,
+            ..result
+        };
+        apply_provider_result(&mut chat, &batch, &complete, Provider::Openai, 3_000, true).unwrap();
+        assert!(chat.items[0].state == Status::Done);
     }
 
     #[test]
@@ -4530,6 +5237,57 @@ mod tests {
     }
 
     #[test]
+    fn revocation_scrubs_evicted_evidence_when_pending_queue_is_full() {
+        let mut chat = Chat::default();
+        let source = message(10_000, "Private source text");
+        let source_id = source.message.msg_id.clone();
+        let mut item = new_item(
+            source.message.clone(),
+            "source:0".into(),
+            Kind::Reply,
+            "Private source text".into(),
+            1_000,
+        )
+        .unwrap();
+        item.source_evidence_known = true;
+        chat.items.push(item);
+        for index in 1..=512 {
+            let mut queued = message(index, "Pending");
+            queued.incoming_revision = 1;
+            if index == 1 {
+                queued.quoted_id = Some(source_id.clone());
+                queued.group_context = Some(GroupContext {
+                    quoted_text: "Private source text".into(),
+                    ..GroupContext::default()
+                });
+            }
+            chat.messages.push(queued);
+        }
+        chat.revision = 1;
+        let mut deleted = source.clone();
+        deleted.deleted = true;
+        deleted.message.snippet.clear();
+        assert!(merge_bounded(&mut chat, deleted, 20_000));
+        assert_eq!(chat.messages.len(), 512);
+        assert!(chat.items[0].message.snippet.is_empty());
+        assert!(chat.items[0].title.is_empty());
+        assert!(chat
+            .messages
+            .iter()
+            .find_map(|message| message.group_context.as_ref())
+            .unwrap()
+            .quoted_text
+            .is_empty());
+        chat.messages.pop();
+        assert!(merge_bounded(&mut chat, source, 21_000));
+        assert!(!chat
+            .messages
+            .iter()
+            .any(|message| message.message.msg_id == source_id));
+        assert!(chat.items[0].message.snippet.is_empty());
+    }
+
+    #[test]
     fn attention_unanswered_question_and_decision_history() {
         let mut chat = Chat::default();
         merge_message(
@@ -4936,6 +5694,29 @@ mod tests {
         a.backfill_from = Some(200);
         a.record_backfill();
         assert!(!a.has_gap);
+    }
+
+    #[test]
+    fn ingestion_loss_survives_restart_and_requires_a_sufficient_backfill() {
+        let db = Connection::open_in_memory().unwrap();
+        initialize(&db).unwrap();
+        let mut account = Account {
+            since: 100,
+            ..Account::default()
+        };
+        account.note_ingestion_loss(200, 500);
+        save_account(&db, "default", &account).unwrap();
+
+        let mut recovered = super::account(&db, "default").unwrap();
+        assert!(recovered.partial);
+        assert!(recovered.has_gap);
+        assert_eq!(recovered.gap_since, Some(200));
+        recovered.backfill_from = Some(201);
+        recovered.record_backfill();
+        assert!(recovered.has_gap);
+        recovered.backfill_from = Some(200);
+        recovered.record_backfill();
+        assert!(!recovered.has_gap);
     }
 
     #[test]

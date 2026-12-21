@@ -3,7 +3,7 @@
   "use strict";
   var root = typeof window !== "undefined" ? window : globalThis;
   if (!root.__WHATRUST_TEST && (!root.location || root.location.origin !== "https://web.whatsapp.com")) return;
-  var RATE = 16000, SECONDS = 120, MAX_BYTES = 8 * 1024 * 1024;
+  var RATE = 16000, SECONDS = 120, MAX_BYTES = 8 * 1024 * 1024, PREPARE_TIMEOUT = 30000;
   function L(pt, en) { return root.__WR_LANG === "en" ? en : pt; }
   function message(error) {
     var name = error && error.name;
@@ -64,6 +64,12 @@
       cancel(); changed(null);
       if (!disposed && options.onError) options.onError(text || message(error));
     }
+    function waitForPreparation(token) {
+      clearTimer();
+      timer = root.setTimeout(function () {
+        fail(null, token, L("Não foi possível preparar o áudio. Grave novamente.", "Could not prepare the voice note. Please record again."));
+      }, PREPARE_TIMEOUT);
+    }
     async function convert(blob, token) {
       var Context = root.AudioContext || root.webkitAudioContext;
       context = new Context();
@@ -88,6 +94,7 @@
       if (state !== "recording" || !recorder) return;
       state = "preparing"; clearTimer(); paint(); changed(null);
       if (disposed || state !== "preparing" || !recorder) return;
+      waitForPreparation(epoch);
       try { recorder.stop(); stopTracks(); } catch (error) { fail(error, epoch); }
     }
     async function start() {
@@ -115,12 +122,13 @@
           if (disposed || token !== epoch) return;
           clearTimer(); stopTracks(); recorder = null; state = "preparing"; paint(); changed(null);
           if (disposed || token !== epoch) return;
+          waitForPreparation(token);
           try {
             if (!size) throw new Error("empty audio");
             var blob = new root.Blob(chunks, { type: rec.mimeType || mime || "audio/webm" }); chunks = [];
             var file = await convert(blob, token);
             if (disposed || token !== epoch || !file) return;
-            closeContext(); state = "idle"; paint(); changed(file);
+            clearTimer(); closeContext(); state = "idle"; paint(); changed(file);
           } catch (error) { fail(error, token, L("Não foi possível preparar o áudio. Grave novamente.", "Could not prepare the voice note. Please record again.")); }
         };
         rec.start(250); state = "recording";

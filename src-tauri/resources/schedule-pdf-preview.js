@@ -35,6 +35,7 @@
       const pdf = await loading.promise;
       if (expired) throw new Error('PDF preview timed out');
       const page = await pdf.getPage(1);
+      if (expired) throw new Error('PDF preview timed out');
       const original = page.getViewport({ scale: 1 });
       if (![original.width, original.height].every(v => Number.isFinite(v) && v > 0)) {
         throw new Error('Invalid PDF page size');
@@ -61,7 +62,16 @@
       expired = true;
       clearTimeout(timer);
       try { render?.cancel(); } catch (_) {}
-      try { await loading?.destroy(); } catch (_) {}
+      if (loading) {
+        // A broken worker must not keep the shared preview queue busy forever.
+        let cleanupTimer;
+        try {
+          await Promise.race([
+            Promise.resolve().then(() => loading.destroy()).catch(() => {}),
+            new Promise(resolve => { cleanupTimer = setTimeout(resolve, 1000); }),
+          ]);
+        } finally { clearTimeout(cleanupTimer); }
+      }
       if (canvas) canvas.width = canvas.height = 0;
       busy = false;
     }

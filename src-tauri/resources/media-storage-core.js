@@ -9,6 +9,7 @@
   const AUTOMATIC_PREVIEW_LIMIT = 16_000_000;
   const messageKinds = new Map([["ptt", "voice"], ["image", "photo"], ["video", "video"], ["ptv", "video"]]);
   const attachmentReads = new WeakMap();
+  let pendingBitmapDecode;
 
   function number(value) {
     if (value === "" || value == null) return null;
@@ -231,19 +232,30 @@
     return entries.sort((a, b) => b.when - a.when);
   }
 
-  function watchNewReferences(read, cursor, selected, signal) {
+  function watchNewReferences(read, _cursor, selected, signal) {
     const protectedKeys = new Set();
     return async hash => {
-      cursor = await visitMessages(read, signal, msg => {
+      if (!selected.has(hash) || protectedKeys.has(hash)) return false;
+      // WhatsApp can fill or edit an existing message row after the initial
+      // inventory. A row-id tail scan would miss a newly attached reference
+      // whose row already existed, so recheck the full message index before
+      // each deletion. Keep a key protected if any scan found a newer use.
+      await visitMessages(read, signal, msg => {
         const item = metadata(msg);
         const filter = item && selected.get(item.hash)?.filter;
         if (filter && (item.viewOnce || !filter.kinds.has(item.kind) ||
             (filter.cutoff !== null && (!item.when || item.when >= filter.cutoff)))) {
           protectedKeys.add(item.hash);
         }
-      }, { start: cursor });
+      });
       return !protectedKeys.has(hash);
     };
+  }
+
+  async function refreshEntries(read, store, signal, entries, hashes, options = {}) {
+    for (const hash of hashes) entries.delete(hash);
+    const found = await inventory(read, store, signal, { ...options, restrict: hashes });
+    for (const entry of found) entries.set(entry.hash, entry);
   }
 
   async function loadPreview(store, entry, signal, maxBytes = Infinity) {
@@ -305,7 +317,20 @@
     try {
       let width, height;
       if (entry.kind === "photo") {
-        bitmap = await root.createImageBitmap(blob, { resizeWidth: 256, resizeQuality: "low" });
+        // Image decoding cannot be cancelled by the browser. Stop waiting on
+        // abort/timeout, and release a bitmap that finishes after that point.
+        // Do not start another decode until the browser finishes the old one.
+        while (pendingBitmapDecode) await bounded(pendingBitmapDecode, signal);
+        if (signal.aborted) throw abortError(signal);
+        let abandoned = false;
+        const decode = Promise.resolve().then(() => root.createImageBitmap(blob, { resizeWidth: 256, resizeQuality: "low" }));
+        const completion = decode.then(() => {}, () => {}).then(() => {
+          if (pendingBitmapDecode === completion) pendingBitmapDecode = undefined;
+        });
+        pendingBitmapDecode = completion;
+        decode.then(result => { if (abandoned || signal.aborted) result?.close(); }, () => {});
+        try { bitmap = await bounded(decode, signal); }
+        catch (error) { abandoned = true; throw error; }
         width = bitmap.width;
         height = bitmap.height;
       } else {
@@ -387,5 +412,5 @@
     return result;
   }
 
-  root.__wrMediaStorageCore = { filters, scan, cacheSizes, inventory, matches, watchNewReferences, loadPreview, canLoadThumbnail, loadThumbnail, remove };
+  root.__wrMediaStorageCore = { filters, scan, cacheSizes, inventory, matches, watchNewReferences, refreshEntries, loadPreview, canLoadThumbnail, loadThumbnail, remove };
 })(globalThis);

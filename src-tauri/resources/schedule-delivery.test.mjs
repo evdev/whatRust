@@ -60,11 +60,22 @@ function fixture(options = {}) {
       if (cmd === 'schedule_delivery_chunk') return Buffer.alloc(Math.min(262144, options.size - args.offset), 7).toString('base64');
     } } },
     addEventListener: (e, fn) => { handlers[e] = fn; },
+    setInterval: options.setInterval || (() => 1),
   };
-  vm.runInNewContext(source, { window: root, setTimeout, clearTimeout, Uint8Array });
+  vm.runInNewContext(source, { window: root, setTimeout: options.setTimeout || setTimeout, clearTimeout: options.clearTimeout || clearTimeout, Uint8Array });
   const job = { token: 'capability', session_id: options.session || 'document-1', identity: '111@c.us', chat_id: chat, operation: 'send', kind: 'text', text: 'hello', attachment: null, message_id: null };
   return { root, w, calls, handlers, sends, job, identity: value => { identity = value; }, result: () => calls.filter(c => c.cmd === 'schedule_delivery_result').at(-1) };
 }
+test('phone identity uses a second getter when the first exposes only a LID', () => {
+  const f = fixture();
+  f.w.conn.getMyUserWid = () => '999@lid';
+  f.w.conn.getMyUserId = () => '111:2@s.whatsapp.net';
+  assert.equal(f.root.__wrScheduleIdentity(), '111@c.us');
+  f.w.conn.getMyUserWid = () => { throw new Error('not ready'); };
+  assert.equal(f.root.__wrScheduleIdentity(), '111@c.us');
+  f.w.conn.getMyUserId = () => '999@lid';
+  assert.equal(f.root.__wrScheduleIdentity(), null);
+});
 test('durably prepares before text send; no chat selection or read side effect', async () => {
   const f = fixture({ send: async () => { assert.equal(f.calls.at(-1).cmd, 'schedule_delivery_prepare'); return { id, ack: 1 }; } });
   await f.root.__wrScheduleDeliver(f.job);
@@ -96,6 +107,50 @@ test('logout remains blocked until authentication even if cached getters lag', a
   await f.root.__wrScheduleDeliver(f.job); assert.equal(f.sends.length, 0);
   f.handlers['conn.authenticated'](); f.job.token = 'second-token';
   await f.root.__wrScheduleDeliver(f.job); assert.equal(f.sends.length, 1);
+});
+test('a logout latch follows its connection and does not block an already-authenticated replacement', async () => {
+  const f = fixture();
+  f.handlers['conn.logout']();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.WPP = { ...f.w, on() {} };
+  await f.root.__wrScheduleDeliveryRefresh(true);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.calls.filter(c => c.cmd === 'schedule_report').at(-1).identity, null, 'a wrapper around the logged-out model remains blocked');
+  f.root.WPP.conn = { ...f.w.conn };
+  await f.root.__wrScheduleDeliveryRefresh(true);
+  await new Promise(resolve => setImmediate(resolve));
+  const report = f.calls.filter(c => c.cmd === 'schedule_report').at(-1);
+  assert.equal(report.identity, '111@c.us');
+  assert.equal(report.ready, true);
+  assert.equal(report.session_id, 'document-1-2');
+});
+
+test('a login change invalidates page state before the native report settles', async () => {
+  let finishReport, invalidations = 0;
+  const f = fixture({ invoke: async cmd => {
+    if (cmd === 'schedule_report') return new Promise(resolve => { finishReport = resolve; });
+  } });
+  f.root.__wrScheduleScopeChanged = () => { invalidations++; };
+  f.identity('333@c.us');
+  f.root.__wrScheduleDeliveryRefresh();
+  assert.equal(invalidations, 1);
+  finishReport();
+  await new Promise(resolve => setImmediate(resolve));
+  if (finishReport) finishReport();
+});
+
+test('replacing the connection model invalidates an in-flight delivery', async () => {
+  let finishKey;
+  const f = fixture();
+  f.w.chat.generateMessageID = () => new Promise(resolve => { finishKey = resolve; });
+  const sending = f.root.__wrScheduleDeliver(f.job);
+  await new Promise(resolve => setImmediate(resolve));
+  f.w.conn = { ...f.w.conn };
+  finishKey(id);
+  await sending;
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.calls.some(call => call.cmd === 'schedule_delivery_prepare'), false);
+  assert.equal(f.result().outcome, 'unavailable');
 });
 test('cached identity is hidden on QR or unauthenticated sessions, retained when authenticated offline', async () => {
   for (const [authenticated, mode, expected] of [[false, 'MAIN', null], [true, 'QR', null], [true, 'OFFLINE', '111@c.us']]) {
@@ -154,6 +209,58 @@ test('locking after durable prepare prevents WPP invocation', async () => {
   const f = fixture({ invoke: async (cmd, _, root) => { if (cmd === 'schedule_delivery_prepare') root.__whatrustLocked = true; } });
   await f.root.__wrScheduleDeliver(f.job); assert.equal(f.sends.length, 0); assert.equal(f.result().outcome, 'unavailable');
 });
+
+test('a replacement connection invalidates an old job before durable prepare', async () => {
+  let finishKey;
+  const f = fixture();
+  f.w.chat.generateMessageID = () => new Promise(resolve => { finishKey = resolve; });
+  const sending = f.root.__wrScheduleDeliver(f.job);
+  await new Promise(resolve => setImmediate(resolve));
+  const handlers = {};
+  f.root.WPP = { ...f.w, on: (name, fn) => { handlers[name] = fn; } };
+  finishKey(id);
+  await sending;
+  assert.equal(f.sends.length, 0);
+  assert.equal(f.calls.some(call => call.cmd === 'schedule_delivery_prepare'), false);
+  assert.equal(f.result().outcome, 'unavailable');
+  await f.root.__wrScheduleDeliveryRefresh();
+  await new Promise(resolve => setImmediate(resolve));
+  const reports = f.calls.filter(call => call.cmd === 'schedule_report');
+  assert.equal(reports.at(-1).session_id, 'document-1-1');
+  assert.equal(reports.at(-1).ready, true);
+  assert.ok(reports.some(report => report.session_id === 'document-1-1' && !report.ready));
+  assert.equal(typeof handlers['conn.logout'], 'function');
+  f.handlers['conn.logout']();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.calls.filter(call => call.cmd === 'schedule_report').at(-1).ready, true, 'old connection logout is ignored');
+});
+
+test('an acknowledgement from before a connection swap stays uncertain', async () => {
+  let finishSend;
+  const f = fixture({ send: () => new Promise(resolve => { finishSend = resolve; }) });
+  const sending = f.root.__wrScheduleDeliver(f.job);
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.WPP = { ...f.w, on() {} };
+  finishSend({ id, ack: 1 });
+  await sending;
+  assert.equal(f.result().outcome, 'unknown');
+});
+
+test('the connection monitor rebinds a reused socket and ignores its old listener', async () => {
+  let monitor;
+  const events = {};
+  const sock = { state: 'CONNECTED', on(name, fn) { (events[name] ||= []).push(fn); } };
+  const f = fixture({ socket: sock, setInterval(fn, ms) { if (ms === 5000) monitor = fn; return 1; } });
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.WPP = { ...f.w, on() {} };
+  monitor();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(events['change:state'].length, 2, 'the shared model is bound for the new connection');
+  sock.state = 'DISCONNECTED';
+  events['change:state'].forEach(fn => fn());
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.calls.filter(call => call.cmd === 'schedule_report').at(-1).ready, false);
+});
 test('media reconstructs exactly one file from bounded chunks with explicit mode and caption', async () => {
   for (const mode of ['image', 'video', 'document']) {
     const size = 262145, f = fixture({ size });
@@ -202,6 +309,83 @@ test('late WA-JS startup is event driven and readiness reports force refresh', a
   const count = f.calls.length; await f.root.__wrScheduleDeliveryRefresh(true); assert.equal(f.calls.length, count + 1);
   f.handlers.pagehide(); await new Promise(resolve => setImmediate(resolve));
   await f.root.__wrScheduleDeliver(f.job); assert.equal(f.sends.length, 0);
+});
+
+test('a failed readiness report retries the latest state without another WhatsApp event', async () => {
+  const timers = new Map(); let next = 0, failures = 2;
+  const f = fixture({
+    setTimeout: fn => { const id = ++next; timers.set(id, fn); return id; },
+    clearTimeout: id => timers.delete(id),
+    invoke: async cmd => { if (cmd === 'schedule_report' && failures-- > 0) throw Error('temporary IPC failure'); },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timers.size, 1);
+  f.w.conn.isOnline = () => false;
+  for (let i = 0; i < 2; i++) {
+    const [id, callback] = timers.entries().next().value;
+    timers.delete(id); callback();
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const reports = f.calls.filter(c => c.cmd === 'schedule_report');
+  assert.deepEqual(reports.map(r => r.ready), [true, false, false]);
+  assert.equal(timers.size, 0);
+});
+
+test('a failed report does not keep retrying after the document closes', async () => {
+  const timers = new Map(); let next = 0;
+  const f = fixture({
+    setTimeout: fn => { const id = ++next; timers.set(id, fn); return id; },
+    clearTimeout: id => timers.delete(id),
+    invoke: async cmd => { if (cmd === 'schedule_report') throw Error('unavailable'); },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timers.size, 1);
+  f.handlers.pagehide();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(timers.size, 0);
+});
+
+test('a disconnect and reconnect during a report resets native readiness before reporting ready', async () => {
+  const f = fixture();
+  await new Promise(resolve => setImmediate(resolve));
+  let release;
+  f.root.__TAURI__.core.invoke = async (cmd, args) => {
+    f.calls.push({ cmd, ...args });
+    if (cmd === 'schedule_report' && !release) await new Promise(resolve => { release = resolve; });
+  };
+  const pending = f.root.__wrScheduleDeliveryRefresh(true);
+  f.w.conn.isOnline = () => false; f.handlers['conn.online']();
+  f.w.conn.isOnline = () => true; f.handlers['conn.online']();
+  release(); await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls.filter(c => c.cmd === 'schedule_report').map(r => r.ready), [true, true, false, true]);
+});
+
+test('a failed readiness reset is retried before the reconnected state', async () => {
+  const timers = new Map(); let next = 0, release, failReset = true;
+  const f = fixture({
+    setTimeout: fn => { const id = ++next; timers.set(id, fn); return id; },
+    clearTimeout: id => timers.delete(id),
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__TAURI__.core.invoke = async (cmd, args) => {
+    f.calls.push({ cmd, ...args });
+    if (cmd !== 'schedule_report') return;
+    if (!release) return new Promise(resolve => { release = resolve; });
+    if (!args.ready && failReset) { failReset = false; throw Error('temporary IPC failure'); }
+  };
+  const pending = f.root.__wrScheduleDeliveryRefresh(true);
+  f.w.conn.isOnline = () => false; f.handlers['conn.online']();
+  f.w.conn.isOnline = () => true; f.handlers['conn.online']();
+  release(); await pending;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls.filter(c => c.cmd === 'schedule_report').map(r => r.ready), [true, true, false]);
+  assert.equal(timers.size, 1);
+  const [timer, callback] = timers.entries().next().value;
+  timers.delete(timer); callback();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(f.calls.filter(c => c.cmd === 'schedule_report').map(r => r.ready), [true, true, false, false, true]);
+  assert.equal(timers.size, 0);
 });
 
 test('connected real socket overrides absent or stale loader and public stream hints', async () => {

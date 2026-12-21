@@ -1,6 +1,6 @@
 use crate::i18n::{tr, trf};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Mutex, MutexGuard,
 };
 use std::time::{Duration, Instant};
@@ -12,6 +12,7 @@ pub struct LockState {
     /// Labels of windows hidden by `lock_now`, to re-show on `unlock`.
     pub hidden: Mutex<Vec<String>>,
     prompt_requested: AtomicBool,
+    generation: AtomicU64,
 }
 
 impl LockState {
@@ -20,7 +21,26 @@ impl LockState {
             unlocked: Mutex::new(unlocked),
             hidden: Mutex::new(Vec::new()),
             prompt_requested: AtomicBool::new(false),
+            generation: AtomicU64::new(0),
         }
+    }
+
+    fn generation_if_unlocked(&self) -> Result<u64, String> {
+        let unlocked = guard(&self.unlocked);
+        if !*unlocked {
+            return Err("locked".into());
+        }
+        Ok(self.generation.load(Ordering::SeqCst))
+    }
+
+    fn mark_locked(&self) -> bool {
+        let mut unlocked = guard(&self.unlocked);
+        if !*unlocked {
+            return false;
+        }
+        *unlocked = false;
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        true
     }
 }
 
@@ -124,10 +144,25 @@ pub fn require_unlocked(app: &AppHandle) -> Result<(), String> {
     }
 }
 
+/// Identify the unlocked session that authorized an asynchronous operation.
+pub fn unlocked_generation(app: &AppHandle) -> Result<u64, String> {
+    app.try_state::<LockState>()
+        .map(|state| state.generation_if_unlocked())
+        .unwrap_or(Ok(0))
+}
+
+pub fn require_generation(app: &AppHandle, generation: u64) -> Result<(), String> {
+    if unlocked_generation(app)? == generation {
+        Ok(())
+    } else {
+        Err("locked".into())
+    }
+}
+
 fn sync_scheduled_lock(app: &AppHandle, locked: bool) {
     crate::scheduled_messages::wake(app);
     let script = format!(
-        "window.__whatrustLocked={locked};window.__wrAutoTranslateLockChanged?.();window.__wrMediaStorageLockChanged?.();window.__wrMessageActionsLockChanged?.();window.__wrScheduleDeliveryRefresh?.();window.__wrScheduleChanged?.();window.__whatrustAttentionRefresh?.();window.__wrSyncRefresh?.()"
+        "window.__whatrustLocked={locked};window.__wrAutoTranslateLockChanged?.();window.__wrChatSummaryLockChanged?.();window.__wrMediaStorageLockChanged?.();window.__wrMessageActionsLockChanged?.();window.__wrBookmarksLockChanged?.();window.__wrScheduleDeliveryRefresh?.();window.__wrScheduleChanged?.();window.__whatrustAttentionRefresh?.();window.__wrSyncRefresh?.()"
     );
     for (label, view) in app.webviews() {
         if crate::accounts::id_from_label(&label).is_some() {
@@ -161,17 +196,11 @@ fn lock_on_main(app: &AppHandle, prompt: bool) {
     }
     // Idempotent: if already locked, just ensure the lock screen is up — do NOT
     // re-hide windows or clobber the recorded `hidden` list (which unlock restores).
-    {
-        // Test-and-set under one guard so two racing callers cannot both hide.
-        let mut unlocked = guard(&state.unlocked);
-        if !*unlocked {
-            drop(unlocked);
-            if prompt {
-                show_lock_window(app);
-            }
-            return;
+    if !state.mark_locked() {
+        if prompt {
+            show_lock_window(app);
         }
-        *unlocked = false;
+        return;
     }
     crate::notify::on_lock(app);
     crate::todo::on_lock(app);
@@ -236,6 +265,10 @@ fn unlock_on_main(app: &AppHandle) {
         let _ = w.destroy();
     }
     let hidden = std::mem::take(&mut *guard(&state.hidden));
+    if crate::settings::load_checked(app).is_err() || crate::accounts::load_checked(app).is_err() {
+        crate::window::open_settings_window(app);
+        return;
+    }
     if hidden.is_empty() {
         // A dismissed menu-bar panel (or a launch straight into locked
         // menu-bar mode) must not pop open on unlock; the tray icon is the
@@ -340,6 +373,17 @@ fn show_lock_window_inner(app: &AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_generation_invalidates_work_across_lock_and_unlock() {
+        let state = LockState::new(true);
+        let initial = state.generation_if_unlocked().unwrap();
+        assert!(state.mark_locked());
+        assert!(state.generation_if_unlocked().is_err());
+        assert!(!state.mark_locked(), "relocking is idempotent");
+        *guard(&state.unlocked) = true;
+        assert_ne!(state.generation_if_unlocked().unwrap(), initial);
+    }
 
     #[test]
     fn should_hide_covers_accounts_and_settings() {

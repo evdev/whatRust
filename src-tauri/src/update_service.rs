@@ -9,10 +9,8 @@
 //! updates and Windows installers are downloaded and verified in the background
 //! and applied when the user clicks "Restart and install").
 //!
-//! The only hosts contacted are api.github.com (the release feed), github.com
-//! (release assets) and raw.githubusercontent.com (installers committed in the
-//! repository when there is no GitHub Release), through the proxy chosen in
-//! Settings → Network.
+//! The default feed and assets come from GitHub Releases, through the proxy
+//! chosen in Settings → Network. An explicit feed override can use other URLs.
 
 use crate::i18n::{tr, trf};
 use crate::updater::{self, Kind, Method, Outcome, Relaunch, Release, Staged};
@@ -49,23 +47,35 @@ fn state_path(app: &AppHandle) -> Option<std::path::PathBuf> {
 }
 
 fn load_persisted(app: &AppHandle) -> Persisted {
+    load_persisted_at(state_path(app).as_deref())
+}
+
+fn load_persisted_at(path: Option<&std::path::Path>) -> Persisted {
     use crate::jsonfile::Loaded;
-    let Some(p) = state_path(app) else {
+    let Some(p) = path else {
         return Persisted::default();
     };
-    match crate::jsonfile::read::<Persisted>(&p) {
+    match crate::jsonfile::read::<Persisted>(p) {
         Loaded::Ok(s) | Loaded::Recovered(s) => s,
         _ => Persisted::default(),
     }
 }
 
-fn save_persisted(app: &AppHandle, s: &Persisted) {
-    if let Some(p) = state_path(app) {
+fn edit_persisted_at<R>(
+    path: Option<&std::path::Path>,
+    edit: impl FnOnce(&mut Persisted) -> R,
+) -> R {
+    static PERSISTED_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = crate::lock::guard(&PERSISTED_LOCK);
+    let mut state = load_persisted_at(path);
+    let result = edit(&mut state);
+    if let Some(p) = path {
         if let Some(dir) = p.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
-        let _ = crate::jsonfile::save(&p, s);
+        let _ = crate::jsonfile::save(p, &state);
     }
+    result
 }
 
 fn now_ms() -> i64 {
@@ -187,12 +197,26 @@ fn publish(app: &AppHandle) {
     let _ = app.run_on_main_thread(move || crate::tray::rebuild_menu(&a));
 }
 
+fn record_check_error(s: &mut Status, e: updater::UErr) {
+    s.state = "error";
+    if e.kind == Kind::NoAsset {
+        s.latest = None;
+    }
+    s.error = e.msg;
+}
+
 // ---- checking -----------------------------------------------------------------------------------
 
+/// Distinguish a deferred check from an attempted check that failed.
+enum CheckResult {
+    Busy,
+    Finished(Option<Release>),
+}
+
 /// Ask GitHub for the newest release. Returns it only if the check succeeds.
-fn check(app: &AppHandle) -> Option<Release> {
+fn check(app: &AppHandle) -> CheckResult {
     if BUSY.swap(true, Ordering::SeqCst) {
-        return None;
+        return CheckResult::Busy;
     }
     let keep = crate::lock::guard(status()).state;
     let busy_with_install = matches!(keep, "downloading" | "staged" | "ready" | "handoff");
@@ -205,8 +229,6 @@ fn check(app: &AppHandle) -> Option<Release> {
     publish(app);
     let result = crate::updater::Net::from_settings(&crate::settings::load(app))
         .and_then(|net| updater::fetch_latest(&net));
-    let mut p = load_persisted(app);
-    p.last_check_ms = now_ms();
     let mut found = None;
     match result {
         Ok(rel) => {
@@ -228,26 +250,31 @@ fn check(app: &AppHandle) -> Option<Release> {
             crate::dlog::log(&format!("update: check failed ({:?})", e.kind));
             set(|s| {
                 if !busy_with_install {
-                    s.state = "error";
-                    s.error = e.msg;
+                    record_check_error(s, e);
                 }
             });
         }
     }
-    save_persisted(app, &p);
+    edit_persisted_at(state_path(app).as_deref(), |p| p.last_check_ms = now_ms());
     BUSY.store(false, Ordering::SeqCst);
     publish(app);
-    found
+    CheckResult::Finished(found)
 }
 
 /// Tell the user once per version.
 fn announce(app: &AppHandle, rel: &Release) {
-    let mut p = load_persisted(app);
-    if p.notified == rel.version.to_string() {
+    let newly_notified = edit_persisted_at(state_path(app).as_deref(), |p| {
+        let version = rel.version.to_string();
+        if p.notified == version {
+            false
+        } else {
+            p.notified = version;
+            true
+        }
+    });
+    if !newly_notified {
         return;
     }
-    p.notified = rel.version.to_string();
-    save_persisted(app, &p);
     crate::notify::show_update(
         app,
         &trf("whatRust {0} está disponível", &[&rel.version]),
@@ -259,7 +286,7 @@ fn announce(app: &AppHandle, rel: &Release) {
 pub fn check_now(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        if let Some(rel) = check(&app) {
+        if let CheckResult::Finished(Some(rel)) = check(&app) {
             if rel.version > updater::current_version() {
                 announce(&app, &rel);
             }
@@ -385,24 +412,33 @@ fn wait_for_restart(auto: bool, method: &Method, kind: updater::AssetKind) -> bo
         ))
 }
 
+fn claim_install(
+    s: &Status,
+    intent: InstallIntent,
+    method: &Method,
+    current: &semver::Version,
+    busy: &AtomicBool,
+) -> Option<Release> {
+    // An existing verified or applied update must not be replaced by a new request.
+    if matches!(s.state, "staged" | "ready" | "handoff") {
+        return None;
+    }
+    let rel = s.latest.as_ref()?;
+    if !version_allowed(intent, &rel.version, current)
+        || (matches!(intent, InstallIntent::Reinstall) && matches!(method, Method::WindowsMsi))
+        || busy.swap(true, Ordering::SeqCst)
+    {
+        return None;
+    }
+    Some(rel.clone())
+}
+
 fn run_install(app: &AppHandle, intent: InstallIntent) {
     let rel = {
         let s = crate::lock::guard(status());
-        // Periodic checks continue while an update awaits the user.
-        if matches!(intent, InstallIntent::AutomaticUpdate)
-            && matches!(s.state, "staged" | "ready" | "handoff")
-        {
-            return;
-        }
-        let Some(rel) = s.latest.clone() else { return };
-        rel
+        claim_install(&s, intent, method(), &updater::current_version(), &BUSY)
     };
-    if !version_allowed(intent, &rel.version, &updater::current_version())
-        || (matches!(intent, InstallIntent::Reinstall) && matches!(method(), Method::WindowsMsi))
-        || BUSY.swap(true, Ordering::SeqCst)
-    {
-        return;
-    }
+    let Some(rel) = rel else { return };
     let auto = matches!(intent, InstallIntent::AutomaticUpdate);
     set(|s| {
         s.state = "downloading";
@@ -477,24 +513,58 @@ fn apply_staged(app: &AppHandle, rel: &Release, staged: Staged, auto: bool) {
     }
 }
 
+/// Claim a staged update only after reserving the updater. A check can hold the
+/// reservation while leaving the staged status visible.
+fn claim_staged(s: &mut Status, busy: &AtomicBool) -> Option<(Staged, Release)> {
+    if s.state != "staged" || s.staged.is_none() || s.latest.is_none() {
+        return None;
+    }
+    if busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return None;
+    }
+    Some((s.staged.take().unwrap(), s.latest.clone().unwrap()))
+}
+
+/// A check can briefly hold BUSY while leaving a verified update on screen.
+/// Keep the user's install request pending until that check releases it.
+fn wait_for_staged(
+    state: &Mutex<Status>,
+    busy: &AtomicBool,
+    expected: &Staged,
+) -> Option<(Staged, Release)> {
+    loop {
+        {
+            let mut s = crate::lock::guard(state);
+            if s.state != "staged" || s.staged.as_ref() != Some(expected) || s.latest.is_none() {
+                return None;
+            }
+            if let Some(claimed) = claim_staged(&mut s, busy) {
+                return Some(claimed);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// "Download and install" (or, with a verified installer waiting, "Restart and install").
 pub fn install_now(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        let waiting = {
+        let (was_staged, expected, waiting) = {
             let mut s = crate::lock::guard(status());
-            if s.state == "staged" {
-                s.staged.take().zip(s.latest.clone())
-            } else {
-                None
-            }
+            let was_staged = s.state == "staged";
+            let expected = was_staged.then(|| s.staged.clone()).flatten();
+            (was_staged, expected, claim_staged(&mut s, &BUSY))
         };
-        match waiting {
-            Some((staged, rel)) if !BUSY.swap(true, Ordering::SeqCst) => {
-                apply_staged(&app, &rel, staged, false)
-            }
-            Some(_) => {}
-            None => run_install(&app, InstallIntent::ManualUpdate),
+        let waiting = waiting
+            .or_else(|| expected.and_then(|staged| wait_for_staged(status(), &BUSY, &staged)));
+        if let Some((staged, rel)) = waiting {
+            apply_staged(&app, &rel, staged, false);
+        } else if !was_staged {
+            run_install(&app, InstallIntent::ManualUpdate);
         }
     });
 }
@@ -503,7 +573,7 @@ pub fn install_now(app: &AppHandle) {
 pub fn reinstall_now(app: &AppHandle) {
     let app = app.clone();
     std::thread::spawn(move || {
-        if let Some(rel) = check(&app) {
+        if let CheckResult::Finished(Some(rel)) = check(&app) {
             if version_allowed(
                 InstallIntent::Reinstall,
                 &rel.version,
@@ -574,6 +644,21 @@ fn first_delay(feed_overridden: bool) -> Duration {
     }
 }
 
+fn background_result(
+    last: &mut Option<std::time::Instant>,
+    outcome: CheckResult,
+    enabled: bool,
+    current: &semver::Version,
+) -> Option<Release> {
+    match outcome {
+        CheckResult::Busy => None,
+        CheckResult::Finished(release) => {
+            *last = Some(std::time::Instant::now());
+            release.filter(|r| enabled && r.version > *current)
+        }
+    }
+}
+
 pub fn start(app: &AppHandle) {
     updater::clean_stale();
     method(); // decide while the executable is still the one we started from
@@ -588,10 +673,15 @@ pub fn start(app: &AppHandle) {
             loop {
                 let s = crate::settings::load(&app);
                 if s.auto_update_check && due(last) {
-                    last = Some(std::time::Instant::now());
-                    if let Some(rel) =
-                        check(&app).filter(|r| r.version > updater::current_version())
-                    {
+                    let outcome = check(&app);
+                    // Preferences may have changed while the network request was in flight.
+                    let s = crate::settings::load(&app);
+                    if let Some(rel) = background_result(
+                        &mut last,
+                        outcome,
+                        s.auto_update_check,
+                        &updater::current_version(),
+                    ) {
                         announce(&app, &rel);
                         if s.auto_update_install && method().auto_install_default() {
                             let downloads = downloads_dir(&app);
@@ -615,6 +705,100 @@ pub fn start(app: &AppHandle) {
 mod tests {
     use super::*;
 
+    fn release() -> Release {
+        Release {
+            version: semver::Version::new(9, 0, 0),
+            name: "whatRust 9.0.0".into(),
+            notes: String::new(),
+            url: String::new(),
+            published: String::new(),
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_busy_check_does_not_consume_a_staged_update() {
+        let staged = Staged {
+            path: "/tmp/update".into(),
+            name: "update".into(),
+            kind: updater::AssetKind::MacTar,
+            cleanup: None,
+        };
+        let mut s = Status {
+            state: "staged",
+            latest: Some(release()),
+            staged: Some(staged.clone()),
+            ..Default::default()
+        };
+        let busy = AtomicBool::new(true);
+        assert!(claim_staged(&mut s, &busy).is_none());
+        assert_eq!(s.staged, Some(staged.clone()));
+        busy.store(false, Ordering::SeqCst);
+        let (claimed, rel) = claim_staged(&mut s, &busy).unwrap();
+        assert_eq!(claimed, staged);
+        assert_eq!(rel.version, release().version);
+        assert!(busy.load(Ordering::SeqCst));
+        assert!(s.staged.is_none());
+    }
+
+    #[test]
+    fn staged_install_waits_for_a_check_and_stops_if_the_update_changes() {
+        let staged = Staged {
+            path: "/tmp/update".into(),
+            name: "update".into(),
+            kind: updater::AssetKind::MacTar,
+            cleanup: None,
+        };
+        let state = Mutex::new(Status {
+            state: "staged",
+            latest: Some(release()),
+            staged: Some(staged.clone()),
+            ..Default::default()
+        });
+        let busy = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            let waiter = scope.spawn(|| wait_for_staged(&state, &busy, &staged));
+            busy.store(false, Ordering::SeqCst);
+            assert_eq!(waiter.join().unwrap().unwrap().0, staged);
+        });
+        let replacement = Staged {
+            path: "/tmp/other".into(),
+            ..staged.clone()
+        };
+        *crate::lock::guard(&state) = Status {
+            state: "staged",
+            latest: Some(release()),
+            staged: Some(replacement),
+            ..Default::default()
+        };
+        assert!(wait_for_staged(&state, &busy, &staged).is_none());
+    }
+
+    #[test]
+    fn no_published_release_clears_stale_release_but_network_failure_does_not() {
+        let mut s = Status {
+            latest: Some(release()),
+            ..Default::default()
+        };
+        record_check_error(
+            &mut s,
+            updater::UErr {
+                kind: Kind::Network,
+                msg: "offline".into(),
+            },
+        );
+        assert!(s.latest.is_some());
+        record_check_error(
+            &mut s,
+            updater::UErr {
+                kind: Kind::NoAsset,
+                msg: "not found".into(),
+            },
+        );
+        assert!(s.latest.is_none());
+        assert_eq!(s.state, "error");
+    }
+
     #[test]
     fn a_background_check_is_due_at_first_and_every_six_hours() {
         assert!(due(None));
@@ -626,6 +810,100 @@ mod tests {
         assert_eq!(CHECK_EVERY, Duration::from_secs(21_600));
         assert_eq!(first_delay(false), Duration::from_secs(60));
         assert_eq!(first_delay(true), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn busy_background_check_is_retried_and_changed_preferences_are_respected() {
+        let current = semver::Version::new(1, 0, 0);
+        let mut last = None;
+        assert!(background_result(&mut last, CheckResult::Busy, true, &current).is_none());
+        assert!(due(last));
+        assert!(
+            background_result(&mut last, CheckResult::Finished(None), true, &current).is_none()
+        );
+        assert!(!due(last));
+        assert!(background_result(
+            &mut last,
+            CheckResult::Finished(Some(release())),
+            false,
+            &current
+        )
+        .is_none());
+        assert!(background_result(
+            &mut last,
+            CheckResult::Finished(Some(release())),
+            true,
+            &current
+        )
+        .is_some());
+    }
+
+    #[test]
+    fn install_claim_reserves_matching_release_without_displacing_pending_updates() {
+        let current = semver::Version::new(1, 0, 0);
+        let busy = AtomicBool::new(false);
+        let mut s = Status {
+            state: "available",
+            latest: Some(release()),
+            ..Default::default()
+        };
+        assert_eq!(
+            claim_install(
+                &s,
+                InstallIntent::ManualUpdate,
+                &Method::Source,
+                &current,
+                &busy
+            )
+            .unwrap()
+            .version,
+            release().version
+        );
+        assert!(claim_install(
+            &s,
+            InstallIntent::ManualUpdate,
+            &Method::Source,
+            &current,
+            &busy
+        )
+        .is_none());
+        busy.store(false, Ordering::SeqCst);
+        for state in ["staged", "ready", "handoff"] {
+            s.state = state;
+            assert!(claim_install(
+                &s,
+                InstallIntent::ManualUpdate,
+                &Method::Source,
+                &current,
+                &busy
+            )
+            .is_none());
+            assert!(!busy.load(Ordering::SeqCst));
+        }
+    }
+
+    #[test]
+    fn concurrent_bookkeeping_edits_preserve_both_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("update-state.json");
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    edit_persisted_at(Some(&path), |p| p.last_check_ms += 1);
+                }
+            });
+            scope.spawn(|| {
+                for _ in 0..40 {
+                    edit_persisted_at(Some(&path), |p| {
+                        let count = p.notified.parse::<u32>().unwrap_or(0);
+                        p.notified = (count + 1).to_string();
+                    });
+                }
+            });
+        });
+        let saved = load_persisted_at(Some(&path));
+        assert_eq!(saved.last_check_ms, 40);
+        assert_eq!(saved.notified, "40");
     }
 
     #[test]

@@ -222,11 +222,11 @@ pub(crate) fn scheduler_release_account(app: &AppHandle, id: &str) {
 
 // Keep navigation, injection and download hooks identical across platform builders.
 macro_rules! account_webview {
-    ($builder:expr, $app:ident, $label:ident) => {{
+    ($builder:expr, $app:ident, $label:ident, $settings:ident) => {{
         // Proxy (issue #52): every account webview gets the same proxy, so no
         // account bypasses it and WebView2 sees identical browser arguments on
         // every webview that shares an environment.
-        let builder = match crate::proxy::webview_url(&crate::settings::load($app)) {
+        let builder = match crate::proxy::webview_url(&$settings) {
             Some(url) => $builder.proxy_url(url),
             None => $builder,
         };
@@ -382,6 +382,12 @@ macro_rules! account_webview {
             .on_navigation(|url| url.scheme() != "file")
             .on_page_load(|view, page| {
                 if page.event() == tauri::webview::PageLoadEvent::Started {
+                    // A previous document may have disabled masking. Protect
+                    // notifications until the new document reports its own
+                    // saved privacy setting.
+                    view.app_handle()
+                        .state::<crate::notify::Recent>()
+                        .reset_privacy(view.label());
                     crate::media_interruption::abandon_view(view.label());
                     crate::scheduled_messages::forget_view(view.app_handle(), view.label());
                     let popups = video_popouts(view.app_handle(), view.label());
@@ -609,6 +615,12 @@ fn save_staged_download(
     }
 }
 
+fn checked_account_settings(app: &AppHandle) -> tauri::Result<crate::settings::Settings> {
+    let settings = crate::settings::load_checked(app).map_err(std::io::Error::other)?;
+    crate::accounts::load_checked(app).map_err(std::io::Error::other)?;
+    Ok(settings)
+}
+
 /// Open (or focus, if it already exists) the window for `account`. The label is
 /// `wa-<id>`; everything the single-account window carried is preserved (user agent,
 /// `bridge.js`, app icon, sizes, close-to-tray), plus per-account session isolation
@@ -625,7 +637,8 @@ pub(crate) fn build_account_window(
     if let Some(w) = app.get_webview_window(&label) {
         return Ok(w);
     }
-    crate::proxy::check_platform(&crate::settings::load(app))?;
+    let settings = checked_account_settings(app)?;
+    crate::proxy::check_platform(&settings)?;
 
     let url = "https://web.whatsapp.com/".parse().expect("valid url");
     let icon = crate::appicon::for_account(app, &account.id);
@@ -636,7 +649,7 @@ pub(crate) fn build_account_window(
         .min_inner_size(560.0, 480.0)
         .decorations(crate::decorations::show(app))
         .icon(icon.clone())?;
-    let builder = account_webview!(builder, app, label)
+    let builder = account_webview!(builder, app, label, settings)
         .additional_browser_args(WEBVIEW2_SYNC_ARGS)
         .visible(!start_hidden);
 
@@ -720,12 +733,14 @@ pub(crate) fn build_account_view(
     background: bool,
 ) -> tauri::Result<tauri::Webview> {
     let label = accounts::window_label(&account.id);
-    crate::proxy::check_platform(&crate::settings::load(app))?;
+    let settings = checked_account_settings(app)?;
+    crate::proxy::check_platform(&settings)?;
     let builder = tauri::WebviewBuilder::new(
         &label,
         WebviewUrl::External("https://web.whatsapp.com/".parse().expect("valid url")),
     );
-    let builder = account_webview!(builder, app, label).additional_browser_args(WEBVIEW2_SYNC_ARGS);
+    let builder =
+        account_webview!(builder, app, label, settings).additional_browser_args(WEBVIEW2_SYNC_ARGS);
     let builder = if background {
         builder.focused(false)
     } else {
@@ -951,7 +966,7 @@ fn route_new_window(
                 .and_then(|view| view.url().ok())
                 .is_some_and(|url| is_whatsapp_origin(url.as_str()));
             if from_whatsapp && crate::lock::is_unlocked(app) {
-                match build_call_popout(app, features) {
+                match build_call_popout(app, label, features) {
                     Ok(window) => {
                         if let Some(opener) = app.get_webview(label) {
                             let popup = window.clone();
@@ -990,6 +1005,21 @@ const VIDEO_POPOUT_URL_PREFIX: &str = "about:blank#whatrust-video-popout-";
 
 pub(crate) fn is_call_popout_window(label: &str) -> bool {
     label.starts_with(CALL_POPOUT_PREFIX)
+}
+
+fn call_popout_belongs_to(label: &str, opener_label: &str) -> bool {
+    label
+        .strip_prefix(CALL_POPOUT_PREFIX)
+        .and_then(|rest| rest.rsplit_once('-'))
+        .is_some_and(|(opener, id)| {
+            opener == opener_label && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+pub(crate) fn has_call_popout(app: &AppHandle, opener_label: &str) -> bool {
+    app.webview_windows()
+        .keys()
+        .any(|label| call_popout_belongs_to(label, opener_label))
 }
 
 pub(crate) fn is_video_popout_window(label: &str) -> bool {
@@ -1091,7 +1121,11 @@ fn build_video_popout(
     Ok(window)
 }
 
-fn build_call_popout(app: &AppHandle, features: NewWindowFeatures) -> tauri::Result<WebviewWindow> {
+fn build_call_popout(
+    app: &AppHandle,
+    opener_label: &str,
+    features: NewWindowFeatures,
+) -> tauri::Result<WebviewWindow> {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
@@ -1100,7 +1134,7 @@ fn build_call_popout(app: &AppHandle, features: NewWindowFeatures) -> tauri::Res
     // WindowProxy and the opener's profile (WebView2 environment or WebKit configuration).
     let window = WebviewWindowBuilder::new(
         app,
-        format!("{CALL_POPOUT_PREFIX}{id}"),
+        format!("{CALL_POPOUT_PREFIX}{opener_label}-{id}"),
         WebviewUrl::External("about:blank".parse().expect("valid URL")),
     )
     .title("WhatsApp")
@@ -3790,6 +3824,27 @@ mod tests {
         assert_ne!(old, new);
         assert!(video_popout_belongs_to(&old, "wa-account-extra"));
         assert!(!video_popout_belongs_to(&old, "wa-account"));
+    }
+
+    #[test]
+    fn call_popouts_are_scoped_to_their_originating_account() {
+        use super::call_popout_belongs_to;
+        assert!(call_popout_belongs_to(
+            "call-popout-wa-account-extra-12",
+            "wa-account-extra"
+        ));
+        assert!(!call_popout_belongs_to(
+            "call-popout-wa-account-extra-12",
+            "wa-account"
+        ));
+        assert!(!call_popout_belongs_to(
+            "call-popout-wa-account-extra-no",
+            "wa-account-extra"
+        ));
+        assert!(!call_popout_belongs_to(
+            "video-popout-wa-account-extra-12",
+            "wa-account-extra"
+        ));
     }
 
     #[test]

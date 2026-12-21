@@ -424,4 +424,55 @@ test("the rail reconnects and sends tray updates in order even if IPC is slow", 
   assert.equal(tab.hidden, true);
   assert.equal(statusCalls().at(-1), "offline", "dismissing the button keeps a real disconnection on the tray");
   pendingReports.shift().resolve();
+  await setImmediate();
+
+  function withEmitters() {
+    const wpp = liveSocket();
+    wpp.events = {};
+    wpp.on = (event, fn) => { (wpp.events[event] ||= []).push(fn); };
+    const socket = wpp.whatsapp.Socket;
+    socket.events = {};
+    socket.on = (event, fn) => { (socket.events[event] ||= []).push(fn); };
+    return wpp;
+  }
+  const first = withEmitters(), second = withEmitters();
+  target.WPP = first;
+  target.__wrSyncRefresh();
+  assert.equal(first.events["conn.online"].length, 1);
+  assert.equal(first.whatsapp.Socket.events["change:state"].length, 1);
+  target.WPP = second;
+  target.__wrSyncRefresh();
+  assert.equal(second.events["conn.online"].length, 1, "a replacement WPP gets connection listeners");
+  assert.equal(second.whatsapp.Socket.events["change:state"].length, 1, "a replacement socket gets listeners");
+  const replacement = withEmitters().whatsapp.Socket;
+  second.whatsapp.Socket = replacement;
+  target.__wrSyncRefresh();
+  assert.equal(replacement.events["change:state"].length, 1, "a socket replaced independently is watched");
+  replacement.state = 2;
+  replacement.events["change:state"][0]();
+  assert.equal(target.__wrSyncInspect().state.reading.live, false, "the new socket event refreshes the reading");
+  target.WPP = first;
+  target.__wrSyncRefresh();
+  assert.equal(first.events["conn.online"].length, 1, "revisiting an emitter does not duplicate listeners");
+  assert.equal(first.whatsapp.Socket.events["change:state"].length, 1);
+
+  const flaky = withEmitters();
+  const addConnection = flaky.on, addSocket = flaky.whatsapp.Socket.on;
+  let connectionFails = true, socketFails = true;
+  flaky.on = (event, fn) => {
+    if (event === "conn.online" && connectionFails) { connectionFails = false; throw new Error("not ready"); }
+    addConnection(event, fn);
+  };
+  flaky.whatsapp.Socket.on = (event, fn) => {
+    if (event === "change:state" && socketFails) { socketFails = false; throw new Error("not ready"); }
+    addSocket(event, fn);
+  };
+  target.WPP = flaky;
+  target.__wrSyncRefresh();
+  assert.equal(flaky.events["conn.online"], undefined);
+  assert.equal(flaky.events["conn.stream_info_changed"].length, 1);
+  target.__wrSyncRefresh();
+  assert.equal(flaky.events["conn.online"].length, 1, "failed connection listeners are retried");
+  assert.equal(flaky.whatsapp.Socket.events["change:state"].length, 1, "failed socket listeners are retried");
+  assert.equal(flaky.events["conn.stream_info_changed"].length, 1, "successful listeners are not duplicated");
 });

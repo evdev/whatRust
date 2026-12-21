@@ -17,6 +17,9 @@ struct Server {
 }
 static SERVER: OnceLock<Mutex<Option<Server>>> = OnceLock::new();
 static INFERENCE: Mutex<()> = Mutex::new(());
+// Setup and the standalone download button both reach `download_model`.
+// Keep the check and pull together so they cannot write the same model at once.
+static MODEL_DOWNLOAD: Mutex<()> = Mutex::new(());
 fn state() -> &'static Mutex<Option<Server>> {
     SERVER.get_or_init(|| Mutex::new(None))
 }
@@ -119,15 +122,45 @@ fn owns_listener(pid: u32, port: u16) -> bool {
 }
 
 pub fn model_present() -> Result<bool, &'static str> {
-    let output = command()?
+    use std::io::{Read, Seek, SeekFrom};
+    const MAX_LIST_BYTES: u64 = 1024 * 1024;
+    let mut output = tempfile::tempfile().map_err(|_| "geniex_unavailable")?;
+    let stdout = output.try_clone().map_err(|_| "geniex_unavailable")?;
+    let mut child = command()?
         .args(["list", "--format", "json"])
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::null())
+        .spawn()
         .map_err(|_| "geniex_missing")?;
-    if !output.status.success() {
+    let _job = match own_process(&child) {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
+    };
+    let status = crate::process_wait::wait_bounded(&mut child, Duration::from_secs(15))
+        .map_err(|_| "geniex_unavailable")?;
+    if !status.success()
+        || output.metadata().map_err(|_| "geniex_unavailable")?.len() > MAX_LIST_BYTES
+    {
+        return Err("geniex_unavailable");
+    }
+    output
+        .seek(SeekFrom::Start(0))
+        .map_err(|_| "geniex_unavailable")?;
+    let mut bytes = Vec::new();
+    output
+        .take(MAX_LIST_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "geniex_unavailable")?;
+    if bytes.len() as u64 > MAX_LIST_BYTES {
         return Err("geniex_unavailable");
     }
     let list: serde_json::Value =
-        serde_json::from_slice(&output.stdout).map_err(|_| "geniex_unavailable")?;
+        serde_json::from_slice(&bytes).map_err(|_| "geniex_unavailable")?;
     model_in_list(&list)
 }
 
@@ -142,6 +175,9 @@ fn model_in_list(list: &serde_json::Value) -> Result<bool, &'static str> {
 }
 
 pub fn download_model() -> Result<(), &'static str> {
+    let _download = MODEL_DOWNLOAD
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
     if model_present()? {
         return Ok(());
     }

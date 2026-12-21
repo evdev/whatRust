@@ -203,40 +203,67 @@
   }
   function invoke(command, args) {
     if (!root.__TAURI__ || !root.__TAURI__.core) return Promise.reject(new Error(L("Aplicativo indisponível.", "App unavailable.")));
+    if (["schedule_snapshot", "schedule_save", "schedule_cancel", "schedule_decide", "schedule_stage_begin"].indexOf(command) !== -1) {
+      args = Object.assign({}, args || {}, { expected_identity: scheduleIdentity() });
+    }
     return root.__TAURI__.core.invoke(command, args || {});
   }
-  async function clearSavedDraft(capture) {
+  function scheduleIdentity() {
+    try { return typeof root.__wrScheduleIdentity === "function" ? root.__wrScheduleIdentity() || null : null; }
+    catch (_) { return null; }
+  }
+  function scheduleScope() {
+    return { connection: root.WPP || null, model: root.WPP && root.WPP.conn || null,
+      identity: scheduleIdentity(), guarded: typeof root.__wrScheduleIdentity === "function" };
+  }
+  function sameScheduleScope(scope) {
+    return !!scope && scope.connection === (root.WPP || null) && scope.model === (root.WPP && root.WPP.conn || null) && scope.identity === scheduleIdentity() &&
+      scope.guarded === (typeof root.__wrScheduleIdentity === "function");
+  }
+  function activeScheduleScope(scope) {
+    return sameScheduleScope(scope) && (!scope.guarded || !!scope.identity);
+  }
+  async function clearSavedDraft(capture, isCurrent) {
     var current = activeChat();
-    if (!capture || !capture.input || !current || current.id !== capture.chat.id || !capture.input.isConnected || draftText(capture.input) !== capture.text) return false;
+    if (root.__whatrustLocked || (isCurrent && !isCurrent()) || !capture || !capture.input || !current || current.id !== capture.chat.id || !capture.input.isConnected || draftText(capture.input) !== capture.text) return false;
     var api = root.WPP && root.WPP.chat;
     if (!api || typeof api.setInputText !== "function") return false;
-    await api.setInputText("", capture.chat.id);
+    // The bundled API resolves an explicit chat ID asynchronously before it
+    // clears the draft. Its active-chat form clears synchronously, so text
+    // entered after the check above cannot be erased by that later lookup.
+    await api.setInputText("");
     return true;
   }
-  async function stageFiles(files, captions, voice) {
+  async function stageFiles(files, captions, voice, isCurrent) {
+    function checkCurrent() { if (isCurrent && !isCurrent()) throw new Error("schedule_editor_closed"); }
     if (!originalFiles(files)) throw new Error(L("Selecione arquivos originais não vazios: até 200 arquivos, 100 MiB por arquivo e 500 MiB no total.", "Select nonempty original files: up to 200 files, 100 MiB per file and 500 MiB total."));
+    checkCurrent();
     var stage = await invoke("schedule_stage_begin", { files: files.map(function (f, i) { return { name: f.name, mime: attachmentMime(f), size: f.size, mode: voice ? "voice" : mode(f), caption: voice ? "" : captions[i] || "" }; }) });
     try {
+      checkCurrent();
       for (var i = 0; i < files.length; i++) {
         for (var offset = 0; offset < files[i].size; offset += 262144) {
+          checkCurrent();
           var bytes = new Uint8Array(await files[i].slice(offset, offset + 262144).arrayBuffer());
+          checkCurrent();
           var binary = "";
           for (var n = 0; n < bytes.length; n++) binary += String.fromCharCode(bytes[n]);
           await invoke("schedule_stage_chunk", { stage_id: stage, file_index: i, offset: offset, data: root.btoa(binary) });
+          checkCurrent();
         }
       }
       return stage;
     } catch (error) { await invoke("schedule_stage_discard", { stage_id: stage }).catch(function () {}); throw error; }
   }
   if (root.__WHATRUST_TEST) {
-    root.__whatrustScheduleUiApi = { chatId: chatId, scheduleChat: scheduleChat, draftText: draftText, latestReview: latestReview, reviewActions: reviewActions, messagePreview: messagePreview, validTime: validTime, splitLocal: splitLocal, joinLocal: joinLocal, originalFiles: originalFiles, clearSavedDraft: clearSavedDraft, stageFiles: stageFiles, attachmentMime: attachmentMime, captureObjectURLs: captureObjectURLs, verifyNativePreview: verifyNativePreview, otherAccountPending: otherAccountPending, errorText: errorText, composerContext: composerContext, actionSlot: actionSlot, placeBeside: placeBeside };
+    root.__whatrustScheduleUiApi = { chatId: chatId, scheduleChat: scheduleChat, draftText: draftText, latestReview: latestReview, reviewActions: reviewActions, messagePreview: messagePreview, validTime: validTime, splitLocal: splitLocal, joinLocal: joinLocal, originalFiles: originalFiles, clearSavedDraft: clearSavedDraft, stageFiles: stageFiles, attachmentMime: attachmentMime, captureObjectURLs: captureObjectURLs, verifyNativePreview: verifyNativePreview, otherAccountPending: otherAccountPending, errorText: errorText, composerContext: composerContext, actionSlot: actionSlot, placeBeside: placeBeside, invoke: invoke };
     root.__whatrustScheduleUiApi.reviewActionAvailable = reviewActionAvailable;
     root.__whatrustScheduleUiApi.openInfoDrawer = openInfoDrawer;
     root.__whatrustScheduleUiApi.drawerMayHaveClosed = drawerMayHaveClosed;
     root.__whatrustScheduleUiApi.scrollMovesAnchor = scrollMovesAnchor;
     return;
   }
-  var doc = root.document, snapshot = { schedules: [], review: [] }, panel, panelCleanup, shadow, controls, previewButton, positionAnchor, nudge, listView, refreshIssued = 0, refreshApplied = 0, captured = null, refreshPending = false, dismissedReview = "";
+  var doc = root.document, snapshot = { schedules: [], review: [] }, snapshotScope = null, panel, editorScope, panelCleanup, shadow, controls, previewButton, positionAnchor, nudge, listView, refreshIssued = 0, refreshApplied = 0, captured = null, refreshPending = false, dismissedReview = "";
   var pdfPreviewQueue = Promise.resolve();
   var pendingReview = Object.create(null);
   var originalURLs = captureObjectURLs(root.URL);
@@ -253,6 +280,7 @@
       date_in_past: L("Escolha uma data e hora futuras no fuso original.", "Choose a future date and time in the original time zone."),
       delivery_in_progress: L("Esta mensagem está sendo enviada. Aguarde o resultado antes de alterar o agendamento.", "This message is being sent. Wait for the result before changing its schedule."),
       account_unavailable: L("Esta conta está indisponível. Abra e desbloqueie a conta para continuar.", "This account is unavailable. Open and unlock the account to continue."),
+      identity_changed: L("A conta do WhatsApp mudou. Aguarde a conexão e tente novamente.", "The WhatsApp account changed. Wait for it to connect and try again."),
       schedule_changed: L("O agendamento mudou. Abra-o novamente e tente outra vez.", "The schedule changed. Reopen it and try again.")
     };
     for (var key in messages) if (text.indexOf(key) !== -1) return messages[key];
@@ -379,7 +407,7 @@
   }
   function closePanel() {
     if (panel) panel.remove();
-    panel = null; shadow = null;
+    panel = null; shadow = null; editorScope = null;
     var cleanup = panelCleanup; panelCleanup = null;
     if (cleanup) cleanup();
   }
@@ -506,6 +534,7 @@
     return { paint: paint, clear: clear };
   }
   function openEditor(existing, source) {
+    var scope = scheduleScope();
     var chat = existing ? { id: existing.chat_id, name: existing.chat_name } : source && source.chat || activeChat();
     if (!chat) return showScheduledPage(false, false);
     var savedFiles = existing && existing.attachments || [];
@@ -513,6 +542,13 @@
     var files = source && source.files || [], captions = source && source.captions || [], voiceFile = null;
     var retained = savedFiles.map(function (a) { return a.id; });
     var dialog = createPanel(existing ? L("Editar agendamento", "Edit schedule") : L("Agendar mensagem", "Schedule message"));
+    editorScope = scope;
+    var identity = typeof root.__wrMediaAccountIdentity === "function" ? root.__wrMediaAccountIdentity() : null;
+    function editorCurrent() {
+      return !root.__whatrustLocked && dialog.isConnected && dialog.open &&
+        activeScheduleScope(scope) &&
+        (identity === null || (typeof root.__wrMediaAccountIdentity === "function" && root.__wrMediaAccountIdentity() === identity));
+    }
     dialog.className = "schedule-editor";
     el("p", chat.name, dialog).className = "schedule-recipient";
     var form = el("form", undefined, dialog);
@@ -577,18 +613,18 @@
       attachments.hidden = !selected.length;
       attach.title = selected.length ? L("Trocar arquivos", "Change files") : L("Anexar arquivos", "Attach files");
       attach.setAttribute("aria-label", attach.title);
-      label.hidden = voice;
-      messageLabel.textContent = selected.length ? L("Legenda do primeiro arquivo", "Caption for first file") : L("Mensagem", "Message");
-      area.placeholder = selected.length ? L("Legenda opcional", "Optional caption") : L("Escreva uma mensagem", "Write a message");
+      label.hidden = false;
+      messageLabel.textContent = voice ? L("Texto (não é enviado com nota de voz)", "Text (not sent with a voice note)") : selected.length ? L("Legenda do primeiro arquivo", "Caption for first file") : L("Mensagem", "Message");
+      area.placeholder = voice ? L("Remova o texto para agendar a nota de voz", "Remove text to schedule the voice note") : selected.length ? L("Legenda opcional", "Optional caption") : L("Escreva uma mensagem", "Write a message");
       previews.paint(selected, voice);
       updateControls();
     }
     if (typeof root.__wrCreateScheduleRecorder === "function") {
       recorder = root.__wrCreateScheduleRecorder({
         onChange: function (file) {
-          if (file && !root.__whatrustLocked && dialog.isConnected) {
+          if (file && editorCurrent()) {
             voiceFile = file;
-            status.textContent = area.value.trim() ? L("A nota de voz será enviada separadamente do texto.", "The voice note will be sent on its own.") : "";
+            status.textContent = area.value.trim() ? L("Remova o texto para agendar a nota de voz, ou remova a nota para agendar o texto.", "Remove the text to schedule the voice note, or remove the voice note to schedule the text.") : "";
             paintFiles();
           }
           else updateControls();
@@ -611,6 +647,10 @@
       if (root.__whatrustLocked) { status.textContent = L("Desbloqueie a conta para continuar.", "Unlock the account to continue."); return; }
       if (source && source.previewFallback && !files.length) { status.textContent = previewHelp; return; }
       var voice = hasVoice(), sendFiles = voiceFile ? [voiceFile] : files;
+      if (voice && area.value.trim()) {
+        status.textContent = L("Remova o texto para agendar a nota de voz, ou remova a nota para agendar o texto.", "Remove the text to schedule the voice note, or remove the voice note to schedule the text.");
+        area.focus(); return;
+      }
       var n = Number(interval.value), max = Number(count.value);
       var localAt = scheduleLocal();
       if (!validTime(localAt, zone) || unit.value && (!Number.isInteger(n) || n < 1 || n > 1000 || ending.value === "date" && (!until.value || until.value < sendDate.value) || ending.value === "count" && (!Number.isSafeInteger(max) || max < 1 || max > Number(count.max))) || !area.value.trim() && !sendFiles.length && !retained.length) {
@@ -621,12 +661,12 @@
       var controls = Array.from(dialog.querySelectorAll("input,select,textarea,button")); controls.forEach(function (c) { c.disabled = true; });
       try {
         var body = { id: existing ? existing.id : null, revision: existing ? existing.revision : null, chat_id: chat.id, chat_name: chat.name, text: sendFiles.length || retained.length ? "" : area.value, first_caption: retained.length && !voice ? area.value : null, local_at: localAt, time_zone: zone, repeat: unit.value ? { unit: unit.value, interval: n, end_date: ending.value === "date" ? until.value : null, max_sends: ending.value === "count" ? max : null } : null, stage_id: null, keep_attachment_ids: retained };
-        if (sendFiles.length) { var cc = sendFiles.map(function (_, i) { return i === 0 ? area.value : captions[i] || ""; }); stage = await stageFiles(sendFiles.slice(), cc, voice); body.stage_id = stage; }
-        if (root.__whatrustLocked) throw new Error(L("Conta bloqueada.", "Account locked."));
+        if (sendFiles.length) { var cc = sendFiles.map(function (_, i) { return i === 0 ? area.value : captions[i] || ""; }); stage = await stageFiles(sendFiles.slice(), cc, voice, editorCurrent); body.stage_id = stage; }
+        if (!editorCurrent()) throw new Error("schedule_editor_closed");
         await invoke("schedule_save", { input: body }); stage = null;
         // Close the source preview only when it still matches the saved capture.
-        if (source && !source.fromPreview && !voice) await clearSavedDraft(source).catch(function () {});
-        if (source && source.previewContainer) {
+        if (source && !source.fromPreview && !voice) await clearSavedDraft(source, editorCurrent).catch(function () {});
+        if (editorCurrent() && source && source.previewContainer) {
           var still = verifiedPreview(preview());
           if (still && still.previewContainer === source.previewContainer && still.files[0] === source.files[0] && still.text === source.text) {
             var cancelPreview = source.previewContainer.querySelector("[data-icon='media-cancel']");
@@ -644,6 +684,7 @@
     if (text || files.length || retained.length) sendDate.focus(); else area.focus();
   }
   function openList(container, options, closePage, initialTab) {
+    var scope = scheduleScope();
     var chatOnly = options.chatOnly, current = options.chat;
     var filter = chatOnly ? current.id : "";
     var title = L("Mensagens agendadas", "Scheduled messages");
@@ -655,6 +696,7 @@
     var headerActions = el("div", undefined, header); headerActions.className = "schedule-card-actions";
     if (chatOnly) {
       var add = button("+", function () {
+        if (!canAct()) return;
         var draft = captureComposer();
         openEditor(null, draft && draft.chat.id === filter ? draft : { chat: current, text: "" });
       }, headerActions);
@@ -699,14 +741,16 @@
     var view = {
       container: container,
       close: closePage,
+      scope: scope,
       reload: function () { if (isCurrent()) openList(container, options, closePage, selected); },
       update: updateAvailability
     };
-    function isCurrent() { return listView === view && page.isConnected; }
+    function isCurrent() { return listView === view && page.isConnected && sameScheduleScope(scope); }
+    function canAct() { return isCurrent() && activeScheduleScope(scope); }
     function updateAvailability() {
       if (!isCurrent()) return;
       entries.forEach(function (entry) { entry.buttons.forEach(function (item) {
-        item.button.disabled = !reviewActionAvailable(snapshot, entry.id, item.action, entry.busy || pendingReview[entry.id], root.__whatrustLocked);
+        item.button.disabled = !canAct() || !reviewActionAvailable(snapshot, entry.id, item.action, entry.busy || pendingReview[entry.id], root.__whatrustLocked);
       });
         var live = (snapshot.review || []).find(function (item) { return item.occurrence_id === entry.id; });
         entry.notice.textContent = !live || live.state !== entry.state ? L("Este envio pendente mudou. Reabra a lista para revisar o resultado e as ações disponíveis.", "This pending send changed. Reopen the list to review its result and available actions.") : "";
@@ -720,7 +764,7 @@
     if (typeof root.__wrScheduleDeliveryRefresh === "function") root.__wrScheduleDeliveryRefresh().catch(function () {});
     refresh().then(function () {
       if (!isCurrent()) return;
-      status.textContent = "";
+      status.textContent = activeScheduleScope(scope) ? "" : L("Abra e conecte esta conta do WhatsApp para continuar.", "Open and connect this WhatsApp account to continue.");
       var reviews = latestReview(snapshot.review).filter(function (r) { return !filter || r.chat_id === filter; }).sort(function (a, b) { return b.due_ms - a.due_ms; });
       var schedules = (snapshot.schedules || []).filter(function (s) { return s.next_due_ms != null && (!filter || s.chat_id === filter); }).sort(function (a, b) { return a.next_due_ms - b.next_due_ms; });
       counts.attention.textContent = String(reviews.length); counts.upcoming.textContent = String(schedules.length);
@@ -750,7 +794,7 @@
         dateTime(r.due_ms, undefined, footer);
         var actions = el("div", undefined, footer); actions.className = "schedule-card-actions";
         reviewActions(r).forEach(function (action) { var b = button(action === "skip" ? L("Pular", "Skip") : action === "retry" ? L("Tentar novamente", "Retry") : L("Enviar agora", "Send now"), async function () {
-          if (!isCurrent() || !reviewActionAvailable(snapshot, entry.id, action, entry.busy || pendingReview[entry.id], root.__whatrustLocked)) return;
+          if (!canAct() || !reviewActionAvailable(snapshot, entry.id, action, entry.busy || pendingReview[entry.id], root.__whatrustLocked)) return;
           entry.busy = true; pendingReview[entry.id] = true; view.update();
           try { await invoke("schedule_decide", { occurrence_id: r.occurrence_id, action: action }); view.reload(); }
           catch (error) { if (isCurrent()) status.textContent = errorText(error); }
@@ -771,12 +815,12 @@
         el("p", [repeat, s.time_zone].filter(Boolean).join(" · "), metadata).className = "schedule-meta";
         if (s.repeat && (s.repeat.end_date || s.repeat.max_sends)) el("p", s.repeat.end_date ? L("Até ", "Through ") + s.repeat.end_date : (s.successful_sends || 0) + "/" + s.repeat.max_sends + L(" envios", " sends"), metadata).className = "schedule-meta";
         var actions = el("div", undefined, footer); actions.className = "schedule-card-actions";
-        button(L("Editar", "Edit"), function () { openEditor(s); }, actions);
+        button(L("Editar", "Edit"), function () { if (canAct()) openEditor(s); }, actions);
         var more = el("details", undefined, actions); more.className = "schedule-more";
         var moreLabel = el("summary", "⋯", more); moreLabel.title = L("Mais opções", "More options"); moreLabel.setAttribute("aria-label", moreLabel.title);
         var cancelling = false;
         button(L("Cancelar agendamento", "Cancel schedule"), async function (event) {
-          if (cancelling || !isCurrent() || root.__whatrustLocked) return;
+          if (cancelling || !canAct() || root.__whatrustLocked) return;
           cancelling = true; event.target.disabled = true;
           try { await invoke("schedule_cancel", { id: s.id, revision: s.revision }); view.reload(); }
           catch (error) { if (isCurrent()) { status.textContent = errorText(error); event.target.disabled = false; } }
@@ -799,14 +843,14 @@
   // Never fetch blob URLs: only identities observed at local createObjectURL.
   // The normal path is deliberately singular and rejects every edit interaction.
   function verifiedPreview(container) {
-    if (!captured || !container || !container.isConnected || Date.now() - captured.at > 300000 || !activeChat() || activeChat().id !== captured.chat.id || !originalFiles(captured.files)) return null;
+    if (!captured || !activeScheduleScope(captured.scope) || !container || !container.isConnected || Date.now() - captured.at > 300000 || !activeChat() || activeChat().id !== captured.chat.id || !originalFiles(captured.files)) return null;
     return verifyNativePreview(captured, container, originalURLs);
   }
   function captureFiles(event) {
     if (event.target && event.target.closest && event.target.closest("#__whatrust_schedule")) return;
     var files = event.type === "drop" ? event.dataTransfer && event.dataTransfer.files : event.target && event.target.type === "file" ? event.target.files : null;
     var chat = activeChat();
-    if (files && files.length && chat) captured = { files: Array.from(files), chat: chat, at: Date.now() };
+    if (files && files.length && chat) captured = { files: Array.from(files), chat: chat, at: Date.now(), scope: scheduleScope() };
   }
   function clockButton(text, fn) {
     var b = button("", fn); b.setAttribute("aria-label", text); b.title = text; b.setAttribute("data-wr-schedule", "1");
@@ -857,21 +901,36 @@
       }
     } else if (previewButton) previewButton.remove();
   }
+  function invalidateOldScope() {
+    if (editorScope && !sameScheduleScope(editorScope)) closePanel();
+    if (listView && !sameScheduleScope(listView.scope)) listView.close();
+    if (captured && !sameScheduleScope(captured.scope)) captured = null;
+    if (snapshotScope && !sameScheduleScope(snapshotScope)) {
+      snapshot = { schedules: [], review: [] }; snapshotScope = null;
+      if (nudge) nudge.remove();
+      if (typeof root.__wrScheduleAccountCountsChanged === "function") root.__wrScheduleAccountCountsChanged([]);
+    }
+  }
+  root.__wrScheduleScopeChanged = invalidateOldScope;
   async function refresh() {
     if (root.__whatrustLocked) {
       refreshApplied = ++refreshIssued;
       if (listView) listView.close();
-      closePanel(); snapshot = { schedules: [], review: [] }; captured = null;
+      closePanel(); snapshot = { schedules: [], review: [] }; snapshotScope = null; captured = null;
       if (nudge) nudge.remove(); mount();
       if (typeof root.__wrScheduleAccountCountsChanged === "function") root.__wrScheduleAccountCountsChanged([]);
       return snapshot;
     }
+    invalidateOldScope();
     var request = ++refreshIssued;
+    var scope = scheduleScope();
     var next = await invoke("schedule_snapshot");
     if (root.__whatrustLocked) return refresh();
+    if (!sameScheduleScope(scope)) return refresh();
     if (next && request > refreshApplied) {
       refreshApplied = request;
       snapshot = next;
+      snapshotScope = scope;
       if (listView) listView.update();
       if (typeof root.__whatrustScheduleSnapshot === "function") root.__whatrustScheduleSnapshot(next);
       if (typeof root.__wrScheduleAccountCountsChanged === "function") root.__wrScheduleAccountCountsChanged(next.pending_accounts || []);

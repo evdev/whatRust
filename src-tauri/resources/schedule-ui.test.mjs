@@ -14,6 +14,15 @@ const root = { __WHATRUST_TEST: true, File, btoa, Intl, Date, Map, Uint8Array,
 root.window = root;
 vm.runInNewContext(source, root);
 const api = root.__whatrustScheduleUiApi;
+root.__wrScheduleIdentity = () => "222@c.us";
+for (const command of ["schedule_snapshot", "schedule_save", "schedule_cancel", "schedule_decide", "schedule_stage_begin"]) {
+  await api.invoke(command, { id: "example" });
+  assert.equal(calls.pop()[1].expected_identity, "222@c.us", `${command} carries the live login`);
+}
+root.__wrScheduleIdentity = () => null;
+await api.invoke("schedule_save", {});
+assert.equal(calls.pop()[1].expected_identity, null, "a signed-out page cannot borrow a previously reported login");
+delete root.__wrScheduleIdentity;
 assert.equal(api.chatId("123:4@lid"), "123@lid");
 assert.equal(api.chatId("120363@g.us"), "120363@g.us");
 assert.equal(api.chatId("15551234-14159265@g.us"), "15551234-14159265@g.us");
@@ -55,7 +64,21 @@ assert.match(api.errorText("date_in_past"), /futuras/);
 const input = { innerText: "First 🙂\nhttps://example.com", isConnected: true };
 const capture = { chat: { id: "123@c.us" }, input, text: input.innerText };
 assert(await api.clearSavedDraft(capture));
-assert.deepEqual(calls.pop(), ["clear", "", "123@c.us"]);
+assert.deepEqual(calls.pop(), ["clear", ""]);
+{
+  const original = root.WPP.chat.setInputText;
+  root.WPP.chat.setInputText = (...args) => {
+    if (args.length > 1) return Promise.resolve().then(() => { input.innerText = ""; });
+    input.innerText = "";
+    return Promise.resolve();
+  };
+  const clearing = api.clearSavedDraft(capture);
+  input.innerText = "A new draft";
+  assert.equal(await clearing, true);
+  assert.equal(input.innerText, "A new draft", "a delayed chat lookup cannot erase new text");
+  root.WPP.chat.setInputText = original;
+}
+input.innerText = capture.text;
 input.innerText += " changed";
 assert.equal(await api.clearSavedDraft(capture), false);
 input.innerText = capture.text;
@@ -65,6 +88,11 @@ current = { id: "123@c.us" };
 input.isConnected = false;
 assert.equal(await api.clearSavedDraft(capture), false);
 assert.equal(await api.clearSavedDraft({ chat: capture.chat, input: null }), false);
+input.isConnected = true;
+root.__whatrustLocked = true;
+assert.equal(await api.clearSavedDraft(capture), false, "a locked account cannot clear the composer");
+root.__whatrustLocked = false;
+assert.equal(await api.clearSavedDraft(capture, () => false), false, "a stale editor cannot clear the composer");
 
 const image = new File([new Uint8Array(300000).fill(17)], "photo.png", { type: "image/png" });
 const doc = new File(["original document"], "notes.txt", { type: "text/plain" });
@@ -97,6 +125,32 @@ root.__TAURI__.core.invoke = async (cmd, args) => { calls.push([cmd, args]); if 
 await assert.rejects(api.stageFiles([image], [""]), /disk full/);
 assert.equal(calls.at(-1)[0], "schedule_stage_discard");
 assert.equal(calls.at(-1)[1].stage_id, "stage-failed");
+
+calls.length = 0;
+let releaseStage, editorCurrent = true;
+root.__TAURI__.core.invoke = async (cmd, args) => {
+  calls.push([cmd, args]);
+  if (cmd === "schedule_stage_begin") return new Promise(resolve => { releaseStage = resolve; });
+};
+const interruptedBegin = api.stageFiles([image], [""], false, () => editorCurrent);
+editorCurrent = false;
+releaseStage("stage-cancelled");
+await assert.rejects(interruptedBegin, /schedule_editor_closed/);
+assert.deepEqual(calls.map(call => call[0]), ["schedule_stage_begin", "schedule_stage_discard"]);
+
+calls.length = 0;
+let releaseChunk;
+editorCurrent = true;
+root.__TAURI__.core.invoke = async (cmd, args) => {
+  calls.push([cmd, args]);
+  if (cmd === "schedule_stage_begin") return "stage-chunk-cancelled";
+  if (cmd === "schedule_stage_chunk") return new Promise(resolve => { releaseChunk = resolve; });
+};
+const interruptedChunk = api.stageFiles([image], [""], false, () => editorCurrent);
+while (!releaseChunk) await new Promise(resolve => setImmediate(resolve));
+editorCurrent = false; releaseChunk();
+await assert.rejects(interruptedChunk, /schedule_editor_closed/);
+assert.deepEqual(calls.map(call => call[0]), ["schedule_stage_begin", "schedule_stage_chunk", "schedule_stage_discard"]);
 
 let seq = 0;
 const revoked = [];
@@ -266,7 +320,7 @@ const listRoot = { location: { origin: "https://web.whatsapp.com" }, document: l
   assert.equal(cmd, "schedule_decide"); decisions.push(args); return decideImpl();
 } } } };
 listRoot.window = listRoot;
-vm.runInNewContext(source, listRoot);
+vm.runInNewContext(source.replace("  function openList(container, options, closePage, initialTab) {", "  root.__testOpenEditor = openEditor;\n  function openList(container, options, closePage, initialTab) {"), listRoot);
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const leftColumn = listDoc.body.appendChild(new ListNode("div"));
 const pageRequests = [];
@@ -449,6 +503,108 @@ editorDialog().close();
 assert.equal(currentPage(), listPage, "closing the editor returns to the same schedule page");
 assert.equal(focused, edit, "closing the editor restores focus to the schedule action");
 
+let recording = false, recorderDisposed = 0;
+listRoot.__wrCreateScheduleRecorder = () => ({
+  button: new ListNode("button"),
+  busy: () => recording,
+  setDisabled() {},
+  dispose() { recording = false; recorderDisposed++; }
+});
+await edit.click();
+const lockDialog = editorDialog();
+assert.equal(lockDialog.open, true);
+recording = true;
+listRoot.__wrScheduleChanged();
+assert.equal(recording, true, "an ordinary schedule refresh keeps recording");
+listRoot.__whatrustLocked = true;
+listRoot.__wrScheduleChanged();
+assert.equal(recording, false, "locking immediately disposes the active microphone recording");
+assert.equal(recorderDisposed, 1);
+assert.equal(editorDialog(), undefined, "locking closes the editor and clears its sensitive contents");
+listRoot.__whatrustLocked = false;
+listRoot.__wrScheduleChanged();
+delete listRoot.__wrCreateScheduleRecorder;
+listRoot.__whatrustScheduleOpen(false); await settle();
+listPage = currentPage();
+const stagingEdit = pagePane(listPage, "upcoming").querySelector("article").querySelector("button");
+
+let finishStage;
+const editorCalls = [];
+listRoot.__TAURI__.core.invoke = (cmd, args) => {
+  editorCalls.push([cmd, args]);
+  if (cmd === "schedule_snapshot") return Promise.resolve(liveState);
+  if (cmd === "schedule_stage_begin") return new Promise(resolve => { finishStage = resolve; });
+  return Promise.resolve();
+};
+await stagingEdit.click();
+const stagingDialog = editorDialog();
+const picker = stagingDialog.querySelectorAll("input").find(node => node.type === "file");
+picker.files = [doc]; picker.onchange();
+const saving = stagingDialog.querySelector("form").events.submit({ preventDefault() {} });
+assert.equal(typeof finishStage, "function");
+stagingDialog.close();
+finishStage("closed-editor-stage");
+await saving;
+assert.equal(editorCalls.some(call => call[0] === "schedule_save"), false, "closing the editor during staging cannot save a schedule");
+assert(editorCalls.some(call => call[0] === "schedule_stage_discard" && call[1].stage_id === "closed-editor-stage"), "the abandoned upload is discarded");
+
+let finishSave, identity = "account-a", cleared = 0;
+listRoot.__wrMediaAccountIdentity = () => identity;
+listRoot.WPP = { chat: { getActiveChat: () => ({ id: "123@c.us", name: "Ada" }), setInputText: async () => { cleared++; } } };
+listRoot.__TAURI__.core.invoke = cmd => {
+  if (cmd === "schedule_save") return new Promise(resolve => { finishSave = resolve; });
+  if (cmd === "schedule_snapshot") return Promise.resolve(liveState);
+  return Promise.resolve();
+};
+const originalDraft = { innerText: "Original draft", isConnected: true };
+for (const change of [() => editorDialog().close(), () => { identity = "account-b"; }]) {
+  identity = "account-a";
+  listRoot.__testOpenEditor(null, { chat: { id: "123@c.us", name: "Ada" }, input: originalDraft, text: originalDraft.innerText, files: [], captions: [] });
+  const dialog = editorDialog();
+  const pendingSave = dialog.querySelector("form").events.submit({ preventDefault() {} });
+  assert.equal(typeof finishSave, "function");
+  change();
+  finishSave();
+  await pendingSave;
+  assert.equal(cleared, 0, "a completed save does not clear a draft after its editor or account changed");
+  finishSave = null;
+}
+identity = "account-a";
+listRoot.__testOpenEditor(null, { chat: { id: "123@c.us", name: "Ada" }, input: originalDraft, text: originalDraft.innerText, files: [], captions: [] });
+const currentSave = editorDialog().querySelector("form").events.submit({ preventDefault() {} });
+finishSave();
+await currentSave;
+assert.equal(cleared, 1, "a successful save still clears its unchanged source draft");
+
+let recordOptions;
+listRoot.__wrCreateScheduleRecorder = options => {
+  recordOptions = options;
+  return { button: new ListNode("button"), busy: () => false, setDisabled() {}, dispose() {} };
+};
+let voiceSaveCalls = 0;
+listRoot.__TAURI__.core.invoke = async cmd => {
+  if (cmd === "schedule_save" || cmd === "schedule_stage_begin") voiceSaveCalls++;
+  return {};
+};
+listRoot.__testOpenEditor(null, { chat: { id: "123@c.us", name: "Ada" }, input: originalDraft, text: originalDraft.innerText, files: [], captions: [] });
+identity = "account-b";
+recordOptions.onChange({ name: "voice-note.wav", size: 100 });
+assert.equal(editorDialog().querySelector(".schedule-attachments").hidden, true, "a recording completed for a stale account is ignored");
+identity = "account-a";
+recordOptions.onChange({ name: "voice-note.wav", size: 100 });
+const voiceDialog = editorDialog(), voiceText = voiceDialog.querySelector("textarea");
+assert.equal(voiceText.parentNode.hidden, false, "the editor does not hide text that would be discarded");
+await voiceDialog.querySelector("form").events.submit({ preventDefault() {} });
+assert.equal(voiceSaveCalls, 0, "text and voice cannot be scheduled together silently");
+assert.match(voiceDialog.textContent, /Remove the text to schedule the voice note/);
+assert.equal(voiceText.value, originalDraft.innerText, "the user's editor text is preserved");
+voiceDialog.close();
+delete listRoot.__wrCreateScheduleRecorder;
+listRoot.__TAURI__.core.invoke = (cmd, args) => {
+  if (cmd === "schedule_snapshot") return snapshotImpl();
+  assert.equal(cmd, "schedule_decide"); decisions.push(args); return decideImpl();
+};
+
 let completeRefresh;
 snapshotImpl = () => new Promise(resolve => { completeRefresh = resolve; });
 listRoot.__wrScheduleChanged();
@@ -458,4 +614,40 @@ assert.equal(leftColumn.children.length, 0, "closing the page removes its mounte
 assert.equal(listPage.isConnected, false);
 completeRefresh(liveState); await settle();
 assert.equal(currentPage(), undefined, "a late refresh cannot reopen the closed page");
+
+snapshotImpl = async () => liveState;
+identity = "account-a";
+listRoot.__wrScheduleIdentity = () => identity;
+listRoot.WPP.conn = {};
+for (const change of [() => { identity = "account-b"; }, () => { listRoot.WPP = { ...listRoot.WPP }; }, () => { listRoot.WPP.conn = {}; }]) {
+  identity = "account-a";
+  listRoot.__whatrustScheduleOpen(true, { id: "123@c.us", name: "Ada" }); await settle();
+  const stalePage = currentPage();
+  const staleAdd = stalePage.querySelector("button[aria-label='Schedule a message']");
+  const staleEdit = pagePane(stalePage, "upcoming").querySelector("article").querySelector("button");
+  change();
+  await staleAdd.click(); await staleEdit.click();
+  assert.equal(editorDialog(), undefined, "an old chat page cannot open an editor for a replacement login or connection");
+  listRoot.__wrScheduleChanged(); await settle();
+  assert.equal(currentPage(), undefined, "refresh closes a page belonging to the previous connection");
+}
+let disposedOnSwitch = 0;
+listRoot.__wrCreateScheduleRecorder = () => ({
+  button: new ListNode("button"), busy: () => false, setDisabled() {}, dispose() { disposedOnSwitch++; }
+});
+identity = "account-a";
+listRoot.__testOpenEditor(null, { chat: { id: "123@c.us", name: "Ada" }, text: "", files: [], captions: [] });
+identity = "account-b";
+listRoot.__wrScheduleScopeChanged();
+assert.equal(editorDialog(), undefined, "a login change closes the old editor immediately");
+assert.equal(disposedOnSwitch, 1, "a login change disposes the editor's recorder");
+delete listRoot.__wrCreateScheduleRecorder;
+identity = "";
+snapshotImpl = async () => ({ schedules: [], review: [], pending_accounts: [], can_send: false });
+listRoot.__whatrustScheduleOpen(true, { id: "123@c.us", name: "Ada" }); await settle();
+const signedOutPage = currentPage();
+assert(signedOutPage.textContent.includes("Open and connect this WhatsApp account"), "a signed-out page explains why scheduling is unavailable");
+await signedOutPage.querySelector("button[aria-label='Schedule a message']").click();
+assert.equal(editorDialog(), undefined, "a signed-out page cannot open a message editor");
+closePage();
 console.log("schedule-ui: passed chat, draft, recurrence, review, original-file identity and staged transfer tests");
