@@ -1,6 +1,6 @@
 # Installers
 
-The macOS installer is the unsigned [Apple Silicon disk image](https://github.com/evdev/whatRust/releases/download/v0.7.13/whatRust_0.7.13_aarch64.dmg). Open it, drag whatRust into Applications, and
+The macOS installer is the unsigned [Apple Silicon disk image](https://github.com/evdev/whatRust/releases/download/v0.7.15/whatRust_0.7.15_aarch64.dmg). Open it, drag whatRust into Applications, and
 clear the quarantine flag once with
 `xattr -dr com.apple.quarantine /Applications/whatRust.app`.
 
@@ -11,7 +11,7 @@ v0.7.4 and v0.7.14 do not include a macOS update.
 
 ## Windows installers
 
-The checked-in setup files install version 0.7.14 of this fork for the current Windows user.
+The checked-in setup files install version 0.7.15 of this fork for the current Windows user.
 Choose `arm64` for a Windows-on-ARM PC or `x64` for an Intel/AMD PC. The
 setup executable is unsigned; Windows may ask you to confirm that you trust it.
 The wizard offers to install the local transcription tools. ARM64 installs
