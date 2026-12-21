@@ -109,8 +109,32 @@ test("an unsuccessful jump still falls back to the intended chat", async () => {
   const f = fixture(() => Promise.resolve(false));
   f.api.jumpTo(item("2@c.us", "AAA"));
   for (let i = 0; i < 4; i++) await flush();
-  assert.equal(f.calls.filter(call => call[0] === "at").length, 3);
+  const attempts = f.calls.filter(call => call[0] === "at");
+  assert.ok(attempts.length >= 2, "the saved id and its direction are both tried");
+  assert.equal(new Set(attempts.map(call => call[2])).size, attempts.length, "no candidate is tried twice");
   assert.deepEqual(f.calls.at(-1), ["bottom", "2@c.us"]);
+});
+
+test("an outgoing jump tries both the suffixed and unsuffixed key", async () => {
+  const f = fixture(() => Promise.resolve(false));
+  const outgoing = { message: { chat_id: "2@c.us", msg_id: "true_2@c.us_AAA_out", msg_token: "AAA_out" } };
+  f.api.jumpTo(outgoing);
+  for (let i = 0; i < 12; i++) await flush();
+  const tried = f.calls.filter(call => call[0] === "at").map(call => call[2]);
+  assert.ok(tried.some(id => /^true_2@c\.us_/.test(id)), "the saved outgoing direction is tried");
+  assert.ok(tried.length >= 2, "a failed key is followed by another candidate");
+  assert.deepEqual(f.calls.at(-1), ["bottom", "2@c.us"]);
+});
+
+test("a jump does not highlight another message that shares the token", () => {
+  const f = fixture();
+  let highlights = 0;
+  f.setRows([{ getAttribute: () => "true_1@c.us_AAA", style: {}, scrollIntoView() { highlights++; } }]);
+  f.setChat("1@c.us");
+  // The saved item is an incoming message; the visible row is the outgoing
+  // message that happens to use the same token.
+  f.api.jumpTo({ message: { chat_id: "1@c.us", msg_id: "false_1@c.us_AAA", msg_token: "AAA" } });
+  assert.equal(highlights, 0);
 });
 
 test("removing a jump highlight preserves a newer message style", () => {

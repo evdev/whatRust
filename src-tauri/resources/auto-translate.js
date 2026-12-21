@@ -23,6 +23,9 @@
   var mountedInfo = null;
   var scopeWpp = root.WPP || null;
   var scopeIdentity = accountIdentity();
+  // A finished message is cached by its target and source text. Changing the
+  // target language must not reuse the previous language from this cache.
+  var scopeKey = "";
 
   function accountIdentity() {
     if (typeof root.__wrMediaAccountIdentity !== "function") return null;
@@ -66,14 +69,47 @@
     return typeof value === "string" ? value : value._serialized || "";
   }
   function activeChat() {
-    try { return wid(root.WPP.chat.getActiveChat().id); } catch (_) { return ""; }
+    try { return canonicalChat(wid(root.WPP.chat.getActiveChat().id)); } catch (_) { return ""; }
   }
+  // The page is told when translation settings change. A different target,
+  // provider, or model invalidates cached results and prompts a fresh scan.
+  root.__whatrustAutoTranslateScope = function (next) {
+    var key = next && typeof next === "object" ? String(next.translation_key || "") + "\u0000" + String(next.target || "") : "";
+    if (key === scopeKey) return;
+    scopeKey = key;
+    cacheEpoch++;
+    stateRevision++;
+    completed.clear();
+    pending = Object.create(null);
+    scanning = null;
+    refreshRequested = false;
+    clearPrompt();
+    refresh();
+  };
   function messageId(message) {
     return wid(message && (message.id || (message.attributes && message.attributes.id)));
   }
+  // `1555:14@lid` and `1555@lid` are the same chat. The stored key, the scan,
+  // and the open chat must agree, or a translation is saved under one id and
+  // looked up under the other.
+  function canonicalChat(value) {
+    var raw = String(value || "").trim();
+    if (!raw) return "";
+    var match = /^(?:true|false)_([^_]+@[^_]+)_/.exec(raw);
+    if (match) raw = match[1];
+    var at = raw.lastIndexOf("@");
+    if (at <= 0 || at === raw.length - 1) return "";
+    var local = raw.slice(0, at);
+    var host = raw.slice(at + 1).toLowerCase();
+    var colon = local.indexOf(":");
+    if (colon > 0) local = local.slice(0, colon);
+    if (!local || !host) return "";
+    return local + "@" + host;
+  }
   function messageChat(message, id) {
-    var match = /^(?:true|false)_([^_]+@[^_]+)_/.exec(id);
-    return match ? match[1] : wid(message && message.id && message.id.remote) || wid(message && message.chat && message.chat.id);
+    return canonicalChat(id)
+      || canonicalChat(wid(message && message.id && message.id.remote))
+      || canonicalChat(wid(message && message.chat && message.chat.id));
   }
   function messageTime(message) {
     var value = Number(message && (message.t || message.timestamp || (message.attributes && message.attributes.t))) || 0;
@@ -118,7 +154,8 @@
       if (!currentWork() || !text || !String(text).trim()) return;
       text = String(text);
       var cached = completed.get(key);
-      if (cached && cached.generation === state.generation && cached.text === text) return;
+      if (cached && cached.generation === state.generation && cached.text === text
+          && cached.scope === scopeKey) return;
       if (cached) completed.delete(key);
       var result = await invoke("auto_translate_message", { chatId: chat, id: id, text: text, timestampMs: at });
       // WhatsApp may mutate a message model in place without emitting another
@@ -134,7 +171,7 @@
         // Catch-up visits older pages repeatedly. Once full, preserve the
         // newest working set instead of evicting it on every historical scan.
         if (live && completed.size >= COMPLETED_LIMIT) completed.delete(completed.keys().next().value);
-        if (completed.size < COMPLETED_LIMIT) completed.set(key, { generation: state.generation, text: text });
+        if (completed.size < COMPLETED_LIMIT) completed.set(key, { generation: state.generation, text: text, scope: scopeKey });
       }
       if (result && result.translation && currentWork() && typeof root.__whatrustTranslationChanged === "function") root.__whatrustTranslationChanged(chat, id, result.translation);
     } finally {

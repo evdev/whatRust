@@ -836,6 +836,7 @@ pub fn claim_auto_translation(
            source_hash = excluded.source_hash, target = excluded.target, state = 'running', claimed_ms = excluded.claimed_ms
          WHERE auto_translate_job.generation != excluded.generation
            OR auto_translate_job.source_hash != excluded.source_hash
+           OR auto_translate_job.target != excluded.target
            OR (auto_translate_job.state = 'running' AND auto_translate_job.claimed_ms < ?7)",
         params![chat, token, generation, source_hash, target, now, now.saturating_sub(120_000)],
     ).map_err(|e| e.to_string())?;
@@ -851,12 +852,13 @@ pub fn auto_translation_done(
     id: &str,
     generation: u64,
     source_hash: &str,
+    target: &str,
 ) -> Result<bool, String> {
     let conn = open_account(dir, account)?;
     let token = token_of(id)?;
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM auto_translate_job WHERE chat = ?1 AND token = ?2 AND generation = ?3 AND source_hash = ?4 AND state = 'done')",
-        params![chat, token, generation, source_hash],
+        "SELECT EXISTS(SELECT 1 FROM auto_translate_job WHERE chat = ?1 AND token = ?2 AND generation = ?3 AND source_hash = ?4 AND target = ?5 AND state = 'done')",
+        params![chat, token, generation, source_hash, target],
         |row| row.get(0),
     ).map_err(|e| e.to_string())
 }
@@ -959,6 +961,7 @@ pub fn source_matched_translation(
     chat: &str,
     id: &str,
     source_hash: &str,
+    target: &str,
 ) -> Result<Option<String>, String> {
     let path = db_path(dir, account)?;
     if !path.exists() {
@@ -967,8 +970,8 @@ pub fn source_matched_translation(
     let conn = open_path(&path)?;
     let (token, alternate) = translation_tokens(id)?;
     conn.query_row(
-        "SELECT translation FROM message_translation WHERE chat = ?1 AND (token = ?2 OR token = ?3) AND source_hash = ?4 ORDER BY token = ?2 DESC LIMIT 1",
-        params![chat, token, alternate, source_hash],
+        "SELECT translation FROM message_translation WHERE chat = ?1 AND (token = ?2 OR token = ?3) AND source_hash = ?4 AND target = ?5 ORDER BY token = ?2 DESC LIMIT 1",
+        params![chat, token, alternate, source_hash, target],
         |row| row.get(0),
     )
     .optional()
@@ -995,6 +998,7 @@ pub fn message_translations(
     account: &str,
     chat: &str,
     ids: &[String],
+    target: &str,
 ) -> Result<BTreeMap<String, String>, String> {
     let path = db_path(dir, account)?;
     if !path.exists() {
@@ -1002,13 +1006,13 @@ pub fn message_translations(
     }
     let conn = open_path(&path)?;
     let mut stmt = conn
-        .prepare("SELECT translation FROM message_translation WHERE chat = ?1 AND (token = ?2 OR token = ?3) ORDER BY token = ?2 DESC LIMIT 1")
+        .prepare("SELECT translation FROM message_translation WHERE chat = ?1 AND (token = ?2 OR token = ?3) AND target = ?4 ORDER BY token = ?2 DESC LIMIT 1")
         .map_err(|err| err.to_string())?;
     let mut found = BTreeMap::new();
     for id in ids {
         let (token, alternate) = translation_tokens(id)?;
         let translation: Option<String> = stmt
-            .query_row(params![chat, token, alternate], |row| row.get(0))
+            .query_row(params![chat, token, alternate, target], |row| row.get(0))
             .optional()
             .map_err(|err| err.to_string())?;
         if let Some(translation) = translation {
@@ -1649,7 +1653,8 @@ mod tests {
         )
         .unwrap());
         assert!(
-            !auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap(),
+            !auto_translation_done(&dir, "default", chat, id, state.generation, "a", "English")
+                .unwrap(),
             "a running claim must remain retryable"
         );
         set_auto_translate_chat(&dir, "default", chat, Some(false), true, 112, &[]).unwrap();
@@ -1691,17 +1696,38 @@ mod tests {
             Some("Hi")
         )
         .unwrap());
-        assert!(auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap());
         assert!(
-            !auto_translation_done(&dir, "default", chat, id, state.generation, "changed").unwrap(),
+            auto_translation_done(&dir, "default", chat, id, state.generation, "a", "English")
+                .unwrap()
+        );
+        assert!(
+            !auto_translation_done(
+                &dir,
+                "default",
+                chat,
+                id,
+                state.generation,
+                "changed",
+                "English"
+            )
+            .unwrap(),
             "edited text must not reuse a completed result"
         );
         assert!(
-            !auto_translation_done(&dir, "default", chat, id, state.generation + 1, "a").unwrap(),
+            !auto_translation_done(
+                &dir,
+                "default",
+                chat,
+                id,
+                state.generation + 1,
+                "a",
+                "English"
+            )
+            .unwrap(),
             "a different generation must not reuse a completed job"
         );
         assert!(
-            !claim_auto_translation(
+            claim_auto_translation(
                 &dir,
                 "default",
                 chat,
@@ -1712,7 +1738,12 @@ mod tests {
                 123
             )
             .unwrap(),
-            "changing target does not retranslate a completed message"
+            "changing the target language must translate the message again"
+        );
+        assert!(
+            !auto_translation_done(&dir, "default", chat, id, state.generation, "a", "Spanish")
+                .unwrap(),
+            "the previous language must not count as finished for the new target"
         );
         assert!(!claim_auto_translation(
             &dir,
@@ -1815,7 +1846,8 @@ mod tests {
         )
         .unwrap());
         assert!(
-            !auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap(),
+            !auto_translation_done(&dir, "default", chat, id, state.generation, "a", "English")
+                .unwrap(),
             "a manual translation must not hide a later target-language change"
         );
         assert!(claim_auto_translation(
@@ -1829,7 +1861,16 @@ mod tests {
             111
         )
         .unwrap());
-        assert!(!auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap());
+        assert!(!auto_translation_done(
+            &dir,
+            "default",
+            chat,
+            id,
+            state.generation,
+            "a",
+            "English"
+        )
+        .unwrap());
         assert!(finish_auto_translation(
             &dir,
             "default",
@@ -1843,8 +1884,14 @@ mod tests {
         )
         .unwrap());
         assert!(
-            auto_translation_done(&dir, "default", chat, id, state.generation, "a").unwrap(),
-            "a completed no-translation decision is cacheable"
+            auto_translation_done(&dir, "default", chat, id, state.generation, "a", "Spanish")
+                .unwrap(),
+            "a completed no-translation decision is cacheable for its target"
+        );
+        assert!(
+            !auto_translation_done(&dir, "default", chat, id, state.generation, "a", "English")
+                .unwrap(),
+            "the previous target's decision must not be reused"
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -1857,19 +1904,20 @@ mod tests {
         let row_id = "true_1555@c.us_ABCDEFGHIJKLMNOP";
         save_message_translation(&dir, "default", chat, old_id, "hash", "English", "Hello")
             .unwrap();
-        let found = message_translations(&dir, "default", chat, &[row_id.to_string()]).unwrap();
+        let found =
+            message_translations(&dir, "default", chat, &[row_id.to_string()], "English").unwrap();
         assert_eq!(
             found.get("ABCDEFGHIJKLMNOP").map(String::as_str),
             Some("Hello")
         );
         assert_eq!(
-            source_matched_translation(&dir, "default", chat, row_id, "hash")
+            source_matched_translation(&dir, "default", chat, row_id, "hash", "English")
                 .unwrap()
                 .as_deref(),
             Some("Hello")
         );
         assert!(
-            source_matched_translation(&dir, "default", chat, row_id, "changed")
+            source_matched_translation(&dir, "default", chat, row_id, "changed", "English")
                 .unwrap()
                 .is_none()
         );
@@ -1877,7 +1925,8 @@ mod tests {
             &dir,
             "default",
             chat,
-            &["false_1555@c.us_ABCDEFGHIJKLMNOP".to_string()]
+            &["false_1555@c.us_ABCDEFGHIJKLMNOP".to_string()],
+            "English"
         )
         .unwrap()
         .is_empty());
@@ -1886,7 +1935,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            source_matched_translation(&dir, "default", chat, old_id, "new-hash")
+            source_matched_translation(&dir, "default", chat, old_id, "new-hash", "English")
                 .unwrap()
                 .as_deref(),
             Some("Updated")
@@ -1902,39 +1951,43 @@ mod tests {
         save_message_translation(&dir, "default", "1555@c.us", id, "hash", "English", "Hello")
             .unwrap();
         assert_eq!(
-            source_matched_translation(&dir, "default", "1555@c.us", id, "hash")
+            source_matched_translation(&dir, "default", "1555@c.us", id, "hash", "English")
                 .unwrap()
                 .as_deref(),
             Some("Hello")
         );
         assert!(
-            source_matched_translation(&dir, "default", "1555@c.us", id, "edited")
+            source_matched_translation(&dir, "default", "1555@c.us", id, "edited", "English")
                 .unwrap()
                 .is_none()
         );
         assert!(
-            source_matched_translation(&dir, "acct-1", "1555@c.us", id, "hash")
+            source_matched_translation(&dir, "acct-1", "1555@c.us", id, "hash", "English")
                 .unwrap()
                 .is_none()
         );
         assert!(
-            source_matched_translation(&dir, "default", "1666@c.us", id, "hash")
+            source_matched_translation(&dir, "default", "1666@c.us", id, "hash", "English")
                 .unwrap()
                 .is_none()
         );
         assert_eq!(
-            message_translations(&dir, "default", "1555@c.us", &ids)
+            message_translations(&dir, "default", "1555@c.us", &ids, "English")
                 .unwrap()
                 .get("ABCDEFGHIJKLMNOP")
                 .map(String::as_str),
             Some("Hello")
         );
-        assert!(message_translations(&dir, "default", "1666@c.us", &ids)
-            .unwrap()
-            .is_empty());
-        assert!(message_translations(&dir, "acct-1", "1555@c.us", &ids)
-            .unwrap()
-            .is_empty());
+        assert!(
+            message_translations(&dir, "default", "1666@c.us", &ids, "English")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            message_translations(&dir, "acct-1", "1555@c.us", &ids, "English")
+                .unwrap()
+                .is_empty()
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

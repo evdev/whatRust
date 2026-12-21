@@ -369,7 +369,12 @@ pub fn delete_account(app: &AppHandle, id: &str) -> Result<(), String> {
 }
 
 fn delete_account_file(path: &Path) -> Result<(), String> {
-    for file in std::iter::once(path.to_path_buf()).chain(crate::jsonfile::sidecar_paths(path)) {
+    // Sidecars are removed before the list itself. Removing the main file
+    // first and then failing on a backup would leave an account whose to-do
+    // list is gone while its recovery copy still sits next to it.
+    let mut files = crate::jsonfile::sidecar_paths(path);
+    files.push(path.to_path_buf());
+    for file in files {
         if let Err(error) = std::fs::remove_file(&file) {
             if error.kind() != std::io::ErrorKind::NotFound {
                 return Err(format!(
@@ -2077,7 +2082,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn failed_account_deletion_preserves_todo_backup() {
+    fn failed_account_deletion_keeps_the_todo_list() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("default.json");
         std::fs::create_dir(&path).unwrap();
@@ -2085,7 +2090,10 @@ mod tests {
         std::fs::write(&backup, b"recovery data").unwrap();
         let error = delete_account_file(&path).unwrap_err();
         assert!(error.contains(&path.display().to_string()));
-        assert_eq!(std::fs::read(backup).unwrap(), b"recovery data");
+        // The backup is removed first, so a failure on the list itself never
+        // leaves an account whose list is gone but whose backup remains.
+        assert!(!backup.exists());
+        assert!(path.exists());
     }
 
     #[test]

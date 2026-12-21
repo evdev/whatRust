@@ -32,6 +32,9 @@ const FILE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(45);
 const ACK_TIMEOUT: Duration = Duration::from_secs(75);
 const CLOCK_RECHECK: Duration = Duration::from_secs(60);
+/// How long to wait before looking again for a prepared message whose outcome
+/// WhatsApp has not reported yet. The store stops asking after a few lookups.
+const RECONCILE_RETRY_MS: i64 = 20_000;
 
 #[derive(Default)]
 pub struct Scheduler {
@@ -48,7 +51,10 @@ struct Inner {
     jobs: HashMap<String, Job>,
     warmed: HashMap<String, Instant>,
     warm_attempts: HashMap<String, i64>,
-    reconciled: HashMap<(String, u32), String>,
+    /// Delivery lookups already made for a prepared part, with the earliest
+    /// wall time for the next one. A chat whose history is still loading can
+    /// answer "not found" the first time, so one lookup is not evidence.
+    reconciled: HashMap<(String, u32), (String, i64)>,
     started: i64,
     blocked_until: i64,
     unlocked: bool,
@@ -537,7 +543,16 @@ fn tick(app: &AppHandle, inner: &mut Inner, now: i64, mono: Instant) -> Result<T
         .filter(|candidate| candidate.reconciliation)
         .map(|candidate| (candidate.occurrence_id.clone(), candidate.position))
         .collect();
+    // A part leaves review once it was sent, failed, or skipped; only then is
+    // it gone from the candidate list. Every other part keeps its lookup slot.
     inner.reconciled.retain(|part, _| uncertain.contains(part));
+    let mut retry_lookup = false;
+    for (part, (_, next)) in inner.reconciled.iter_mut() {
+        if uncertain.contains(part) && *next <= now {
+            *next = now.saturating_add(RECONCILE_RETRY_MS);
+            retry_lookup = true;
+        }
+    }
 
     let mut jobs = vec![];
     for candidate in candidates {
@@ -565,10 +580,20 @@ fn tick(app: &AppHandle, inner: &mut Inner, now: i64, mono: Instant) -> Result<T
         };
         if candidate.reconciliation {
             let part = (candidate.occurrence_id.clone(), candidate.position);
-            if inner.reconciled.contains_key(&part) {
-                continue;
+            if let Some((_, next)) = inner.reconciled.get(&part) {
+                // Keep the retry wakeup pending while this lookup is due.
+                if *next > now {
+                    continue;
+                }
+                retry_lookup = true;
             }
-            inner.reconciled.insert(part, candidate.account.clone());
+            inner.reconciled.insert(
+                part,
+                (
+                    candidate.account.clone(),
+                    now.saturating_add(RECONCILE_RETRY_MS),
+                ),
+            );
         }
         let job = Job {
             session,
@@ -641,6 +666,9 @@ fn tick(app: &AppHandle, inner: &mut Inner, now: i64, mono: Instant) -> Result<T
     }
     for stage in inner.stages.values().filter(|stage| !stage.cancelled) {
         earlier(&mut next_mono, stage.expires);
+    }
+    if retry_lookup {
+        earlier(&mut next_wall, now.saturating_add(RECONCILE_RETRY_MS));
     }
     let next_clock = next_wall
         .map(|due| Duration::from_millis(due.saturating_sub(now).max(0) as u64).min(CLOCK_RECHECK));
@@ -852,7 +880,9 @@ pub fn schedule_report(
             ready_since: ready.then(now_ms),
         },
     );
-    inner.reconciled.retain(|_, profile| profile != &account);
+    inner
+        .reconciled
+        .retain(|_, (profile, _)| profile != &account);
     inner.notify = true;
     state.signal(&mut inner);
     Ok(())

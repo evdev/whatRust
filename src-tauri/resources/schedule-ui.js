@@ -169,7 +169,13 @@
     });
     return Object.keys(out).map(function (key) { return out[key]; }).concat(unresolved);
   }
-  function reviewActions(row) { return row.state === "uncertain" ? ["skip"] : row.state === "failed" ? ["retry", "skip"] : ["send", "skip"]; }
+  // An uncertain send may already have been delivered. Retry only appears once
+  // the automatic lookups are used up, and the row warns before it is used.
+  function reviewActions(row) {
+    if (row.state === "uncertain") return (row.checks || 0) >= 4 ? ["retry", "skip"] : ["skip"];
+    return row.state === "failed" ? ["retry", "skip"] : ["send", "skip"];
+  }
+  function uncertainRetryable(row) { return row.state === "uncertain" && (row.checks || 0) >= 4; }
   function reviewActionAvailable(state, occurrenceId, action, busy, locked) {
     var row = (state.review || []).find(function (item) { return item.occurrence_id === occurrenceId; });
     return !busy && !locked && !!row && reviewActions(row).indexOf(action) !== -1 && (action === "skip" || !!state.can_send);
@@ -787,11 +793,12 @@
         el("strong", r.chat_name || r.chat_id, top).title = r.chat_name || r.chat_id;
         el("span", r.state === "uncertain" ? L("Verificar envio", "Check delivery") : r.state === "failed" ? L("Incompleto", "Incomplete") : L("Perdido", "Missed"), top).className = "schedule-pill";
         previewText(r, row);
-        if (r.state === "uncertain") el("p", L("Verifique a conversa antes de agendar outro envio.", "Check the chat before scheduling another send."), row).className = "schedule-meta";
+        if (uncertainRetryable(r)) el("p", L("A mensagem pode já ter sido entregue. Tentar novamente pode duplicá-la.", "The message may already have been delivered. Retrying could send it twice."), row).className = "schedule-meta";
+        else if (r.state === "uncertain") el("p", L("Verifique a conversa antes de agendar outro envio.", "Check the chat before scheduling another send."), row).className = "schedule-meta";
         if (r.state === "failed") el("p", L("Só as partes pendentes serão reenviadas.", "Retry sends only the remaining parts."), row).className = "schedule-meta";
         entry.notice = el("p", "", row); entry.notice.className = "schedule-meta"; entry.notice.setAttribute("role", "status");
         var footer = el("div", undefined, row); footer.className = "schedule-card-footer";
-        dateTime(r.due_ms, undefined, footer);
+        dateTime(r.due_ms, r.time_zone, footer);
         var actions = el("div", undefined, footer); actions.className = "schedule-card-actions";
         reviewActions(r).forEach(function (action) { var b = button(action === "skip" ? L("Pular", "Skip") : action === "retry" ? L("Tentar novamente", "Retry") : L("Enviar agora", "Send now"), async function () {
           if (!canAct() || !reviewActionAvailable(snapshot, entry.id, action, entry.busy || pendingReview[entry.id], root.__whatrustLocked)) return;

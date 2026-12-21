@@ -32,12 +32,22 @@
     return -new Date().getTimezoneOffset();
   }
 
+  // The start of the local day is the computer's real midnight, not midnight
+  // shifted by the offset in force now: on a daylight-saving day the offset at
+  // midnight differs, and subtracting the current one would include an hour of
+  // yesterday or drop the first hour of today. A caller that passes a different
+  // offset is asking about a fixed zone, so its day boundary stays a plain
+  // 24-hour offset from midnight.
   function dayStart(now, offsetMin) {
     var offsetMinutes = Math.max(-840, Math.min(840, Number(offsetMin) || 0));
     var offset = offsetMinutes * 60000;
-    var local = now + offset;
-    var startLocal = local - ((local % DAY) + DAY) % DAY;
-    return Math.max(0, startLocal - offset);
+    if (offsetMinutes === tzOffset()) {
+      var local = new Date(now);
+      var midnight = new Date(local.getFullYear(), local.getMonth(), local.getDate());
+      if (isFinite(midnight.getTime())) return Math.max(0, midnight.getTime());
+    }
+    var shifted = now + offset;
+    return Math.max(0, shifted - ((shifted % DAY) + DAY) % DAY - offset);
   }
 
   function windowBounds(range, now, offsetMin) {

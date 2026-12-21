@@ -167,7 +167,13 @@ pub fn push_prefs(app: &AppHandle, settings: &Settings) {
     let Ok(json) = serde_json::to_string(&prefs) else {
         return;
     };
-    let script = format!("window.__whatrustVoicePrefs&&window.__whatrustVoicePrefs({json})");
+    // The translation cache in the page is keyed by provider, model, and
+    // target, so it has to learn about a change even when the rest of the
+    // voice preferences stay the same.
+    let script = format!(
+        "window.__whatrustVoicePrefs&&window.__whatrustVoicePrefs({json});\
+         window.__whatrustAutoTranslateScope&&window.__whatrustAutoTranslateScope({json});"
+    );
     for (label, view) in app.webviews() {
         if label.starts_with("wa-") {
             let _ = view.eval(&script);
@@ -760,6 +766,7 @@ pub async fn auto_translate_message(
                 &id,
                 state.generation,
                 &hash,
+                target,
             )?;
             return Ok(AutoTranslationResult {
                 done,
@@ -955,7 +962,14 @@ pub async fn message_translations(
         return Err("bad_request".into());
     }
     let _account_guard = active_account_guard(&app, &account)?;
-    transcript_store::message_translations(&transcripts_dir(&app)?, &account, &chat_id, &ids)
+    let target = settings::load(&app).translate_target_lang;
+    transcript_store::message_translations(
+        &transcripts_dir(&app)?,
+        &account,
+        &chat_id,
+        &ids,
+        &target,
+    )
 }
 
 #[tauri::command]
@@ -980,12 +994,14 @@ pub async fn matching_translation(
     }
     let _account_guard = active_account_guard(&app, &account)?;
     let hash = format!("{:x}", Sha256::digest(text.as_bytes()));
+    let target = settings::load(&app).translate_target_lang;
     transcript_store::source_matched_translation(
         &transcripts_dir(&app)?,
         &account,
         &chat_id,
         &id,
         &hash,
+        &target,
     )
 }
 

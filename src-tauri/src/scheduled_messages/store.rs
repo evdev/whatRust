@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS part (
     caption TEXT NOT NULL DEFAULT '',
     message_id TEXT,
     state TEXT NOT NULL CHECK (state IN ('pending','inflight','acked','failed','unknown')),
+    checks INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (occurrence_id, position)
 );
 CREATE INDEX IF NOT EXISTS part_attachment ON part(file_id) WHERE file_id IS NOT NULL;
@@ -129,7 +130,18 @@ pub struct Review {
     pub attachments: Vec<Attachment>,
     pub due_ms: i64,
     pub state: String,
+    /// The zone saved with the schedule, so a missed time is not shown in
+    /// whatever zone the computer happens to use now.
+    pub time_zone: String,
+    /// Automatic delivery lookups already made for this occurrence. Once the
+    /// limit is reached an uncertain send offers Retry, with a warning that
+    /// the message may already have arrived.
+    pub checks: u32,
 }
+
+/// Automatic lookups made for one occurrence before an uncertain send offers
+/// an explicit retry.
+const MAX_LOOKUPS: u32 = 4;
 
 #[derive(Serialize)]
 pub struct PendingAccount {
@@ -186,8 +198,28 @@ impl Store {
         db.execute_batch(SCHEMA).map_err(db_error)?;
         let mut store = Self { db };
         store.migrate_captions()?;
+        store.migrate_checks()?;
         store.restore()?;
         Ok(store)
+    }
+
+    fn migrate_checks(&mut self) -> Result<(), String> {
+        // Databases created before delivery lookups were retried have no
+        // counter, so an uncertain part could never leave review.
+        let legacy: bool = self
+            .db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM pragma_table_info('part') WHERE name='checks')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(db_error)?;
+        if !legacy {
+            return Ok(());
+        }
+        self.db
+            .execute_batch("ALTER TABLE part ADD COLUMN checks INTEGER NOT NULL DEFAULT 0")
+            .map_err(db_error)
     }
 
     fn migrate_captions(&mut self) -> Result<(), String> {
@@ -261,10 +293,17 @@ impl Store {
                     row.get(0)
                 })
                 .map_err(db_error)?;
-            let (index, due) = if old.local_at == input.local_at && old.time_zone == input.time_zone
-            {
+            // A series that has already started keeps its original date, so
+            // editing only the clock time or the zone must not be rejected for
+            // an anchor in the past. The next occurrence is then the first one
+            // after now at the new wall time.
+            let restarted = old.local_at != input.local_at && first_due > now;
+            let same_clock = clock(&old.local_at) == clock(&input.local_at);
+            let (index, due) = if restarted {
+                (0, Some(first_due))
+            } else if same_repeat(old.repeat.as_ref(), input.repeat.as_ref()) {
                 let index = calendar.latest_due(0, now).map_or(0, |last| last + 1);
-                let index = if same_repeat(old.repeat.as_ref(), input.repeat.as_ref()) {
+                let index = if same_clock && old.time_zone == input.time_zone {
                     index.max(old_index)
                 } else {
                     index
@@ -442,7 +481,26 @@ impl Store {
                 .map_err(db_error)?;
                 tx.execute("UPDATE part SET state='pending',message_id=NULL WHERE occurrence_id=? AND state='failed'", [id]).map_err(db_error)?;
             }
-            (Action::Send, "missed") | (Action::Retry, "failed") => {
+            // An uncertain send may already have reached the chat. Retry is
+            // offered only after the automatic lookups are exhausted, and the
+            // page warns about a possible duplicate before calling this.
+            (Action::Retry, "uncertain") if ready && exhausted_checks(&tx, id)? => {
+                let schedule = lookup(&tx, account, identity, &schedule_id)?;
+                if !may_queue(&tx, &schedule)? {
+                    return Err("repeat_limit_pending".into());
+                }
+                tx.execute(
+                    "UPDATE occurrence SET state='queued',approved_at=? WHERE id=?",
+                    params![now, id],
+                )
+                .map_err(db_error)?;
+                tx.execute(
+                    "UPDATE part SET state='pending',message_id=NULL,checks=0 WHERE occurrence_id=? AND state='unknown'",
+                    [id],
+                )
+                .map_err(db_error)?;
+            }
+            (Action::Send, "missed") | (Action::Retry, "failed" | "uncertain") => {
                 return Err("account_unavailable".into())
             }
             _ => return Err("schedule_changed".into()),
@@ -471,7 +529,8 @@ impl Store {
         let mut query = self
             .db
             .prepare(
-                "SELECT o.id,o.schedule_id,o.chat_id,o.chat_name,o.text,o.due,o.state
+                "SELECT o.id,o.schedule_id,o.chat_id,o.chat_name,o.text,o.due,o.state,s.time_zone,
+                        (SELECT MAX(p.checks) FROM part p WHERE p.occurrence_id=o.id)
              FROM occurrence o JOIN schedule s ON s.id=o.schedule_id
              WHERE s.profile=? AND s.identity=? AND o.state IN ('missed','failed','uncertain')
              ORDER BY o.due,o.id",
@@ -488,6 +547,8 @@ impl Store {
                     attachments: vec![],
                     due_ms: row.get(5)?,
                     state: row.get(6)?,
+                    time_zone: row.get(7)?,
+                    checks: row.get(8)?,
                 })
             })
             .map_err(db_error)?;
@@ -674,6 +735,26 @@ impl Store {
             (Outcome::Unavailable, false, false) => "pending",
             _ => "failed",
         };
+        if part_state == "unknown" {
+            // Count the lookups that left this part unresolved. A stable
+            // WhatsApp session reports no change, so without a bound the part
+            // would be looked up forever. The part stays unknown either way:
+            // the message may have been delivered, so it must never be
+            // re-sent automatically. The count only unlocks an explicit Retry
+            // that the review explains before the user chooses it.
+            let checks: u32 = tx
+                .query_row(
+                    "SELECT checks FROM part WHERE occurrence_id=? AND position=?",
+                    params![id, candidate.position],
+                    |row| row.get(0),
+                )
+                .map_err(db_error)?;
+            tx.execute(
+                "UPDATE part SET checks=? WHERE occurrence_id=? AND position=?",
+                params![checks.saturating_add(1), id, candidate.position],
+            )
+            .map_err(db_error)?;
+        }
         tx.execute(
             "UPDATE part SET state=? WHERE occurrence_id=? AND position=?",
             params![part_state, id, candidate.position],
@@ -851,6 +932,23 @@ fn attachments(db: &Connection, id: &str, sql: &str) -> Result<Vec<Attachment>, 
         .query_map([id], |row| map_attachment(row, 0))
         .map_err(db_error)?;
     rows.collect::<rusqlite::Result<_>>().map_err(db_error)
+}
+
+/// Whether every unresolved part of an occurrence has used up its automatic
+/// delivery lookups.
+fn exhausted_checks(tx: &Transaction<'_>, id: &str) -> Result<bool, String> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM part WHERE occurrence_id=? AND state='unknown')
+            AND NOT EXISTS(SELECT 1 FROM part WHERE occurrence_id=? AND state='unknown' AND checks<?)",
+        params![id, id, MAX_LOOKUPS],
+        |row| row.get(0),
+    )
+    .map_err(db_error)
+}
+
+/// The wall-clock part of a saved local time, ignoring its date.
+fn clock(local_at: &str) -> &str {
+    local_at.split_once('T').map_or(local_at, |(_, time)| time)
 }
 
 fn same_repeat(left: Option<&Repeat>, right: Option<&Repeat>) -> bool {
@@ -1422,5 +1520,156 @@ mod tests {
         assert_eq!(saved.attachments[0].file.caption, "caption 0");
         assert_eq!(missed.attachments[1].id, files[1].id);
         assert_eq!(missed.attachments[1].file.caption, "caption 1");
+    }
+
+    #[test]
+    fn an_unresolved_delivery_lookup_stays_uncertain_but_offers_an_explicit_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lookups.sqlite");
+        let mut draft = input();
+        draft.text.clear();
+        let at = due(&draft, 0);
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .save(PROFILE, IDENTITY, &draft, &attachments(), at - 10)
+                .unwrap();
+            store.due(at, |_, _, _| true).unwrap();
+            let jobs = store.candidates().unwrap();
+            claim_ack(&mut store, &jobs[0]);
+            let jobs = store.candidates().unwrap();
+            assert_eq!(jobs[0].position, 1);
+            store.dispatch(&jobs[0]).unwrap();
+            store.prepare(&jobs[0], "prepared-video-message").unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let review = store.review(PROFILE, IDENTITY).unwrap();
+        assert_eq!(review[0].state, "uncertain");
+        assert_eq!(review[0].time_zone, "UTC");
+
+        // Each lookup that cannot confirm the send counts once.
+        for _ in 0..MAX_LOOKUPS {
+            let jobs = store.candidates().unwrap();
+            assert_eq!(jobs[0].position, 1);
+            assert!(jobs[0].reconciliation);
+            store.finish(&jobs[0], Outcome::Unknown, true).unwrap();
+        }
+        let review = store.review(PROFILE, IDENTITY).unwrap();
+        assert_eq!(
+            review[0].state, "uncertain",
+            "a send that may have been delivered must never read as a plain failure"
+        );
+        assert_eq!(review[0].checks, MAX_LOOKUPS);
+        store
+            .decide(
+                PROFILE,
+                IDENTITY,
+                &review[0].occurrence_id,
+                Action::Retry,
+                true,
+                at + 5,
+            )
+            .unwrap();
+        let jobs = store.candidates().unwrap();
+        assert_eq!(jobs[0].position, 1);
+        assert!(
+            !jobs[0].reconciliation,
+            "an explicit retry sends again instead of looking the old key up"
+        );
+        assert!(jobs[0].message_id.is_none());
+    }
+
+    #[test]
+    fn an_uncertain_send_is_not_retryable_before_its_lookups_are_exhausted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("early-retry.sqlite");
+        let mut draft = input();
+        draft.text.clear();
+        let at = due(&draft, 0);
+        {
+            let mut store = Store::open(&path).unwrap();
+            store
+                .save(PROFILE, IDENTITY, &draft, &attachments(), at - 10)
+                .unwrap();
+            store.due(at, |_, _, _| true).unwrap();
+            let jobs = store.candidates().unwrap();
+            claim_ack(&mut store, &jobs[0]);
+            let jobs = store.candidates().unwrap();
+            store.dispatch(&jobs[0]).unwrap();
+            store.prepare(&jobs[0], "prepared-video-message").unwrap();
+        }
+        let mut store = Store::open(&path).unwrap();
+        let review = store.review(PROFILE, IDENTITY).unwrap();
+        assert_eq!(review[0].checks, 0);
+        assert_eq!(
+            store.decide(
+                PROFILE,
+                IDENTITY,
+                &review[0].occurrence_id,
+                Action::Retry,
+                true,
+                at + 5,
+            ),
+            Err("account_unavailable".into()),
+            "the first lookups must be tried before a duplicate is even possible"
+        );
+        assert_eq!(
+            store.decide(
+                PROFILE,
+                IDENTITY,
+                &review[0].occurrence_id,
+                Action::Skip,
+                true,
+                at + 6,
+            ),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn changing_only_the_clock_time_of_a_started_series_keeps_it_going() {
+        let mut store = Store::open(Path::new(":memory:")).unwrap();
+        let mut draft = input();
+        draft.repeat = Some(Repeat {
+            unit: Unit::Day,
+            interval: 1,
+            end_date: None,
+            max_sends: None,
+        });
+        let first = due(&draft, 0);
+        store
+            .save(PROFILE, IDENTITY, &draft, &[], first - 1)
+            .unwrap();
+        store.due(first, |_, _, _| false).unwrap();
+        let saved = store.schedules(PROFILE, IDENTITY).unwrap().pop().unwrap();
+        assert_eq!(saved.successful_sends, 0);
+
+        draft.id = Some(saved.id);
+        draft.revision = Some(saved.revision);
+        draft.local_at = "2030-01-01T10:00".into();
+        // Later the same morning, the original 09:00 anchor is already past.
+        let now = first + 60 * 60 * 1000;
+        store.save(PROFILE, IDENTITY, &draft, &[], now).unwrap();
+        let moved = store.schedules(PROFILE, IDENTITY).unwrap().pop().unwrap();
+        assert_eq!(moved.local_at, "2030-01-01T10:00");
+        let expected = Calendar::new(&draft.local_at, &draft.time_zone, draft.repeat.as_ref())
+            .unwrap()
+            .due(1)
+            .unwrap();
+        assert_eq!(moved.next_due_ms, Some(expected));
+        assert_eq!(moved.successful_sends, 0);
+
+        // Moving the clock earlier than the current time rolls forward to the
+        // next occurrence rather than restarting the series or being rejected.
+        draft.revision = Some(moved.revision);
+        draft.local_at = "2030-01-01T08:00".into();
+        store.save(PROFILE, IDENTITY, &draft, &[], now).unwrap();
+        let earlier = store.schedules(PROFILE, IDENTITY).unwrap().pop().unwrap();
+        let expected = Calendar::new(&draft.local_at, &draft.time_zone, draft.repeat.as_ref())
+            .unwrap()
+            .due(1)
+            .unwrap();
+        assert_eq!(earlier.next_due_ms, Some(expected));
+        assert_eq!(earlier.successful_sends, 0);
     }
 }

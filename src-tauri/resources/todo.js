@@ -42,6 +42,43 @@
     return match ? match[1] : "";
   }
 
+  // WhatsApp sometimes appends `_out` to an outgoing id while the row keeps
+  // the unsuffixed token. The direction and the group participant decide
+  // whether two ids are the same message; the token alone does not.
+  function tokenBase(value) {
+    var token = messageToken(value);
+    if (!token) {
+      // A row can carry a short bare token that is not a full message key.
+      var raw = String(value || "").trim();
+      if (/^[0-9A-Za-z_]{1,80}$/.test(raw)) token = raw;
+    }
+    return /_out$/.test(token) ? token.slice(0, -4) : token;
+  }
+
+  function idParts(id) {
+    var match = /^(true|false)_([^_]+)_(.+)$/.exec(id || "");
+    if (!match) return null;
+    var participant = /_([^_@]+@[^_]+)$/.exec(match[3]);
+    return { direction: match[1], chat: match[2], participant: participant ? participant[1] : "" };
+  }
+
+  function rowMatchesMessage(row, item) {
+    var message = item && item.message;
+    if (!message) return false;
+    var token = tokenBase(message.msg_token || message.msg_id);
+    var id = attr(row, "data-id");
+    if (!token || tokenBase(id) !== token) return false;
+    var saved = idParts(message.msg_id);
+    if (!saved) return true;
+    if (message.chat_id && !sameWatchChat(message.chat_id, saved.chat, lookupChat)) return false;
+    var rowParts = idParts(id);
+    if (!rowParts) return true;
+    if (rowParts.direction !== saved.direction) return false;
+    if (rowParts.participant && saved.participant
+        && !sameWatchChat(rowParts.participant, saved.participant, lookupChat)) return false;
+    return true;
+  }
+
   // WhatsApp Web now puts only the message id on the row. The chat is the open
   // conversation. A device suffix (`1555:14@lid`) is the same chat as `1555@lid`.
   function normalizeChatId(value) {
@@ -3309,16 +3346,21 @@
       operation = Promise.resolve().then(function () { return record("pending"); });
     } else {
       var ref = star.message || {};
-      var loaded = loadedMessage(ref.msg_token || messageToken(ref.msg_id));
+      var saved = idParts(ref.msg_id);
+      var loaded = loadedMessage(ref.msg_token || messageToken(ref.msg_id), saved && saved.direction);
       var lookup = (loaded && serializedOf(loaded.id)) || ref.msg_id || "";
       operation = Promise.resolve().then(function () {
         ensureConnection();
         if (/^(?:true|false)_/.test(lookup)) return;
         if (!ref.chat_id || typeof wpp.chat.getMessages !== "function") throw new Error("Message is not available yet");
         return Promise.resolve(wpp.chat.getMessages(ref.chat_id, { count: 100 })).then(function (messages) {
-          var token = ref.msg_token || messageToken(ref.msg_id);
+          var token = tokenBase(ref.msg_token || ref.msg_id);
+          var saved = idParts(ref.msg_id);
           var match = (messages || []).find(function (message) {
-            return messageToken(serializedOf(message.id)) === token;
+            var id = serializedOf(message.id);
+            if (tokenBase(id) !== token) return false;
+            var parts = idParts(id);
+            return !saved || !parts || parts.direction === saved.direction;
           });
           if (match) lookup = serializedOf(match.id);
         });
@@ -3646,21 +3688,24 @@
     return chooseOpenChat(modelId, header, selected);
   }
 
-  function loadedMessage(token) {
+  function loadedMessage(token, direction) {
     if (!token) return null;
+    var wanted = tokenBase(token);
     var chat = activeChatModel();
     var list = modelList(chat && chat.msgs);
+    var fallback = null;
     for (var i = 0; i < list.length; i++) {
       var msg = list[i];
       var id = msg && msg.id;
       var bare = id && typeof id.id === "string" ? id.id : "";
       var serialized = serializedOf(id);
-      var serializedToken = serialized && messageToken(serialized);
-      if (bare === token || serializedToken === token) return msg;
-      if ((id && id.fromMe || serialized.indexOf("true_") === 0)
-          && (bare === token + "_out" || serializedToken === token + "_out")) return msg;
+      if (tokenBase(bare) !== wanted && tokenBase(serialized) !== wanted) continue;
+      // Prefer the message that matches the direction the item was saved with.
+      var outgoing = !!(id && id.fromMe) || serialized.indexOf("true_") === 0;
+      if (!direction || direction === (outgoing ? "true" : "false")) return msg;
+      if (!fallback) fallback = msg;
     }
-    return null;
+    return fallback;
   }
 
   function applyWppMessage(extract, msg) {
@@ -4900,13 +4945,20 @@
     var chat = item.message.chat_id;
     if (chat && !sameWatchChat(chat, openChatId(), lookupChat)) return null;
     var rows = main.querySelectorAll("[data-id]");
-    var token = item.message.msg_token;
     var id = item.message.msg_id;
+    var token = tokenBase(item.message.msg_token || id);
+    if (!token) return null;
+    // The exact saved id wins. A bare row id carries no direction, so the
+    // token alone must not decide between two messages that share it.
+    var loose = null;
     for (var i = 0; i < rows.length; i++) {
       var data = attr(rows[i], "data-id");
-      if ((id && data === id) || (token && (data === token || messageToken(data) === token))) return rows[i];
+      if (id && data === id) return rows[i];
+      if (tokenBase(data) !== token) continue;
+      if (rowMatchesMessage(rows[i], item)) return rows[i];
+      if (!loose && !idParts(data)) loose = rows[i];
     }
-    return null;
+    return loose;
   }
 
   function highlight(row) {
@@ -4923,9 +4975,18 @@
     var msg = item.message || {};
     var ids = [];
     if (msg.msg_id) ids.push(msg.msg_id);
-    if (msg.chat_id && msg.msg_token) {
-      ids.push("false_" + msg.chat_id + "_" + msg.msg_token);
-      ids.push("true_" + msg.chat_id + "_" + msg.msg_token);
+    var token = tokenBase(msg.msg_token || msg.msg_id);
+    if (msg.chat_id && token) {
+      var saved = idParts(msg.msg_id);
+      // Try the saved direction first. WA-JS has used both the suffixed and
+      // the unsuffixed key for the same outgoing message, so both are tried.
+      var directions = saved ? [saved.direction, saved.direction === "true" ? "false" : "true"] : ["false", "true"];
+      directions.forEach(function (direction) {
+        [token, token + "_out"].forEach(function (value) {
+          var id = direction + "_" + msg.chat_id + "_" + value;
+          if (ids.indexOf(id) === -1) ids.push(id);
+        });
+      });
     }
     return ids;
   }

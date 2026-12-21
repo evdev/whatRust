@@ -150,7 +150,9 @@ test('replacing the connection model invalidates an in-flight delivery', async (
   await sending;
   assert.equal(f.sends.length, 0);
   assert.equal(f.calls.some(call => call.cmd === 'schedule_delivery_prepare'), false);
-  assert.equal(f.result().outcome, 'unavailable');
+  // Nothing was sent, so the occurrence stays retryable instead of reading as
+  // an uncertain delivery that only offers Skip.
+  assert.equal(f.result().outcome, 'rejected');
 });
 test('cached identity is hidden on QR or unauthenticated sessions, retained when authenticated offline', async () => {
   for (const [authenticated, mode, expected] of [[false, 'MAIN', null], [true, 'QR', null], [true, 'OFFLINE', '111@c.us']]) {
@@ -207,7 +209,7 @@ test('lock, identity, document session, readiness and existing chat gate submiss
 });
 test('locking after durable prepare prevents WPP invocation', async () => {
   const f = fixture({ invoke: async (cmd, _, root) => { if (cmd === 'schedule_delivery_prepare') root.__whatrustLocked = true; } });
-  await f.root.__wrScheduleDeliver(f.job); assert.equal(f.sends.length, 0); assert.equal(f.result().outcome, 'unavailable');
+  await f.root.__wrScheduleDeliver(f.job); assert.equal(f.sends.length, 0); assert.equal(f.result().outcome, 'rejected');
 });
 
 test('a replacement connection invalidates an old job before durable prepare', async () => {
@@ -222,7 +224,7 @@ test('a replacement connection invalidates an old job before durable prepare', a
   await sending;
   assert.equal(f.sends.length, 0);
   assert.equal(f.calls.some(call => call.cmd === 'schedule_delivery_prepare'), false);
-  assert.equal(f.result().outcome, 'unavailable');
+  assert.equal(f.result().outcome, 'rejected');
   await f.root.__wrScheduleDeliveryRefresh();
   await new Promise(resolve => setImmediate(resolve));
   const reports = f.calls.filter(call => call.cmd === 'schedule_report');

@@ -349,7 +349,17 @@ struct Transfer {
     due_at: Option<u64>,
     remind_at: Option<u64>,
     existing_id: Option<String>,
+    /// When the move started. A transfer whose receipt never appeared is
+    /// dropped after a short grace period, so a crash or a lock between the
+    /// two writes cannot leave the item unable to change state.
+    #[serde(default)]
+    started_at: u64,
 }
+
+/// How long a move may wait for its receipt before the transfer is treated as
+/// abandoned. The store write itself takes milliseconds; this only has to
+/// cover an app that stopped between the two transactions.
+const TRANSFER_GRACE: u64 = 60_000;
 
 fn reusable_transfer(transfer: &Option<Transfer>, identity: Option<[u8; 32]>) -> Option<Transfer> {
     transfer
@@ -2019,12 +2029,24 @@ fn recover_move(
     if transfer.identity != Some(identity) {
         return false;
     }
-    let receipt = receipts
-        .get(&transfer.operation)
-        .filter(|receipt| receipt.belongs_to(identity));
+    let receipt = receipts.get(&transfer.operation);
+    if receipt.is_some_and(|receipt| !receipt.belongs_to(identity)) {
+        // The operation belongs to another login. Leave the transfer alone;
+        // this login cannot decide what happened to it.
+        return false;
+    }
     if item.state != Status::Moved {
         if let Some(receipt) = receipt.filter(|receipt| !receipt.undone) {
             finish_move(item, receipt.destination_id.clone());
+            return true;
+        }
+        if receipt.is_none() && now().saturating_sub(transfer.started_at) >= TRANSFER_GRACE {
+            // The pending transfer never produced a to-do and the grace period
+            // is over, so the move stopped before creating it. Drop the
+            // transfer so the inbox actions work again and the next move uses
+            // the current form instead of the old one.
+            item.transfer = None;
+            item.state_version += 1;
             return true;
         }
     } else if receipt.is_some_and(|receipt| receipt.undone) {
@@ -2092,7 +2114,16 @@ pub fn attention_move(
         if !matches!(item.state, Status::Open | Status::Review) {
             return Err("item_unavailable".into());
         }
-        let t = if let Some(t) = reusable_transfer(&item.transfer, Some(identity)) {
+        // Reuse the earlier operation only while it still matches this form.
+        // A retry after a failed attempt must use the title, reminder, and
+        // destination the user just chose.
+        let t = if let Some(t) = reusable_transfer(&item.transfer, Some(identity)).filter(|t| {
+            t.kind == draft.kind.unwrap_or_default()
+                && t.title == draft.title.clone().unwrap_or_else(|| item.title.clone())
+                && t.due_at == draft.due_at
+                && t.remind_at == draft.remind_at
+                && t.existing_id == existing_id
+        }) {
             t
         } else {
             Transfer {
@@ -2103,11 +2134,14 @@ pub fn attention_move(
                 due_at: draft.due_at,
                 remind_at: draft.remind_at,
                 existing_id,
+                started_at: now(),
             }
         };
+        // A reused operation keeps its original start time, so a stale transfer
+        // is still dropped instead of being revived by this request.
         item.transfer = Some(t.clone());
-        item.pending_resolution = None;
         item.state_version += 1;
+        item.pending_resolution = None;
         let source = item.message.clone();
         c.edit_revision += 1;
         save_chat(tx, &account_id, &key, &c)?;
@@ -2773,6 +2807,7 @@ mod tests {
             due_at: None,
             remind_at: None,
             existing_id: None,
+            started_at: 0,
         });
         let mut original = Chat::default();
         original.items.push(item);
@@ -3425,6 +3460,7 @@ mod tests {
             due_at: None,
             remind_at: None,
             existing_id: None,
+            started_at: 0,
         });
         chat.items.push(item);
         let mut edit = source;
@@ -3446,6 +3482,7 @@ mod tests {
             due_at: None,
             remind_at: None,
             existing_id: None,
+            started_at: 0,
         });
         assert!(reusable_transfer(&transfer, Some([1; 32])).is_some());
         assert!(reusable_transfer(&transfer, Some([2; 32])).is_none());
@@ -3473,6 +3510,7 @@ mod tests {
             due_at: None,
             remind_at: None,
             existing_id: None,
+            started_at: 0,
         });
         item.state_version = 7;
         let receipt = serde_json::from_value(serde_json::json!({
@@ -3500,6 +3538,43 @@ mod tests {
         assert!(recover_move(&mut item, &undone, [1; 32]));
         assert!(item.state == Status::Open);
         assert_eq!(item.state_version, 9);
+    }
+
+    #[test]
+    fn a_transfer_that_never_wrote_a_receipt_is_dropped_after_the_grace_period() {
+        let source = message(1, "Send the invoice.");
+        let mut item = new_item(
+            source.message,
+            "source:0".into(),
+            Kind::Reply,
+            "Invoice".into(),
+            1_000,
+        )
+        .unwrap();
+        item.state_version = 7;
+        item.transfer = Some(Transfer {
+            operation: "operation".into(),
+            identity: Some([1; 32]),
+            kind: ItemKind::default(),
+            title: item.title.clone(),
+            due_at: None,
+            remind_at: None,
+            existing_id: None,
+            started_at: now(),
+        });
+        // The move that wrote this transfer may still be creating the to-do.
+        assert!(!recover_move(&mut item, &BTreeMap::new(), [1; 32]));
+        assert!(item.transfer.is_some());
+        assert_eq!(item.state_version, 7);
+        // Past the grace period the attempt is abandoned, so the inbox actions
+        // work again instead of answering `move_pending` forever.
+        if let Some(transfer) = &mut item.transfer {
+            transfer.started_at = now().saturating_sub(TRANSFER_GRACE);
+        }
+        assert!(recover_move(&mut item, &BTreeMap::new(), [1; 32]));
+        assert!(item.transfer.is_none());
+        assert_eq!(item.state_version, 8);
+        assert!(item.state == Status::Open);
     }
 
     #[test]

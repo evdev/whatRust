@@ -48,6 +48,8 @@ assert.equal(api.joinLocal("2026-12-04", "08:00:00"), "2026-12-04T08:00");
 assert.equal(api.joinLocal("2026-12-04", ""), "");
 assert.equal(api.validTime(api.joinLocal("2026-12-04", "08:00:00"), "America/Denver"), true);
 assert.deepEqual(Array.from(api.reviewActions({ state: "uncertain" })), ["skip"]);
+assert.deepEqual(Array.from(api.reviewActions({ state: "uncertain", checks: 3 })), ["skip"], "an uncertain send is not retryable while lookups remain");
+assert.deepEqual(Array.from(api.reviewActions({ state: "uncertain", checks: 4 })), ["retry", "skip"], "an exhausted uncertain send offers an explicit retry");
 assert.deepEqual(Array.from(api.reviewActions({ state: "failed" })), ["retry", "skip"]);
 assert.deepEqual(Array.from(api.reviewActions({ state: "missed" })), ["send", "skip"]);
 assert.equal(api.messagePreview({ text: "Schedule this\nmessage" }), "Schedule this\nmessage");
@@ -439,8 +441,9 @@ for (const label of ["Missed", "Incomplete", "Check delivery"]) assert(attention
 assert(!upcomingPane.textContent.includes("Send now"), "future schedules never inherit missed-send actions");
 assert(!attentionPane.textContent.includes("Cancel schedule"), "review rows remain independent from schedule management");
 const uncertainRow = attentionPane.querySelectorAll("article").find(row => row.textContent.includes("Check delivery"));
-assert.equal(uncertainRow.querySelectorAll("button").length, 1, "uncertain review offers only Skip");
+assert.equal(uncertainRow.querySelectorAll("button").length, 1, "uncertain review offers only Skip until lookups run out");
 assert.equal(uncertainRow.querySelector("button").textContent, "Skip");
+
 const savedAttentionRow = attentionPane.querySelector("article"), savedUpcomingRow = upcomingPane.querySelector("article");
 await upcomingTab.click();
 assert.equal(upcomingTab.getAttribute("aria-selected"), "true");
@@ -466,6 +469,17 @@ assert.equal(focused, upcomingTab); assert.equal(upcomingPane.hidden, false);
 keyTab(upcomingTab, "End");
 assert.equal(focused, attentionTab); assert.equal(attentionTab.getAttribute("aria-selected"), "true");
 assert.equal(decisions.length, beforeStale, "tab navigation never approves a send");
+
+// Once the automatic lookups are exhausted, an uncertain send offers Retry
+// with a warning that the message may already have arrived.
+const exhausted = { ...uncertain, occurrence_id: "exhausted", checks: 4 };
+liveState = { ...liveState, can_send: true, review: [missed, failed, exhausted, unrelated] };
+listRoot.__whatrustScheduleMissed(); await settle();
+listPage = currentPage();
+const exhaustedRow = pagePane(listPage, "attention").querySelectorAll("article").find(row => row.textContent.includes("Check delivery"));
+assert.equal(exhaustedRow.querySelectorAll("button").length, 2, "an exhausted uncertain review offers Retry and Skip");
+assert.equal(exhaustedRow.querySelectorAll("button")[0].textContent, "Retry");
+assert.match(exhaustedRow.textContent, /may already have been delivered/, "the retry warns about a possible duplicate");
 
 listRoot.__whatrustScheduleMissed(); await settle();
 listPage = currentPage();

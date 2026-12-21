@@ -285,9 +285,12 @@
       if (!allowed(job, generation)) return;
       messageId = wid(await bounded(root.WPP.chat.generateMessageID(chat)));
       if (!keyMatches(messageId, chat)) { messageId = null; outcome = "rejected"; return; }
-      if (!allowed(job, generation)) { messageId = null; return; }
+      // Nothing has been sent yet. If the connection changes from here, the
+      // prepared key must not read as an uncertain delivery: reporting
+      // "unavailable" would store it as unknown and hide Retry.
+      if (!allowed(job, generation)) { messageId = null; outcome = "rejected"; return; }
       await bounded(invoke("schedule_delivery_prepare", { token: job.token, message_id: messageId }));
-      if (!allowed(job, generation)) return;
+      if (!allowed(job, generation)) { outcome = "rejected"; return; }
       var opts = { messageId: messageId, createChat: false, markIsRead: false, waitForAck: true };
       var sending;
       submitted = true;

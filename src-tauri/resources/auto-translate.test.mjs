@@ -533,4 +533,46 @@ await newSessionScan; await flush();
 assert.equal(newScanReads, 2, "a refresh requested during the new scan is still applied");
 root.__whatrustAutoTranslateTest.arm();
 assert.equal(handlers["chat.new_message"].length, 1, "periodic arming does not duplicate listeners");
+
+// A chat id with a device suffix is the same conversation as its plain form.
+// The stored key and the lookup key must agree or a translation is saved under
+// one id and never found under the other.
+let deviceJobs = 0, deviceChats = [];
+chat = "123@lid";
+root.__whatrustLocked = false;
+root.__wrAutoTranslateLockChanged();
+await flush();
+root.WPP = { isReady: true, chat: {
+  getActiveChat: () => ({ id: { _serialized: "123@lid" } }),
+  getMessages: () => Promise.resolve([]),
+}, on() {} };
+root.__TAURI__.core.invoke = (command, args = {}) => {
+  if (command === "auto_translate_chats") return Promise.resolve({ [chat]: oldState });
+  if (command === "auto_translate_message") { deviceJobs++; deviceChats.push(args.chatId); return Promise.resolve({ done: true, translation: null }); }
+  return Promise.resolve(null);
+};
+await root.__whatrustAutoTranslateTest.refresh();
+await root.__whatrustAutoTranslateTest.processMessage(
+  { id: { _serialized: "false_123:14@lid_DEVICESUFFIX00001", fromMe: false }, t: 5, type: "chat", body: "Olá" },
+  chat
+);
+assert.equal(deviceJobs, 1);
+assert.equal(deviceChats[0], "123@lid", "a device-suffixed message id is stored under the canonical chat");
+
+// Changing the translation settings clears the completed cache so the new
+// target language is fetched instead of the previous result being reused.
+let scopeJobs = 0;
+root.__TAURI__.core.invoke = (command) => {
+  if (command === "auto_translate_chats") return Promise.resolve({ [chat]: oldState });
+  if (command === "auto_translate_message") { scopeJobs++; return Promise.resolve({ done: true, translation: "Hola" }); }
+  return Promise.resolve(null);
+};
+const scopeMessage = { id: { _serialized: "false_123@lid_SCOPECHANGE000001", fromMe: false }, t: 6, type: "chat", body: "Olá" };
+await root.__whatrustAutoTranslateTest.processMessage(scopeMessage, chat);
+await root.__whatrustAutoTranslateTest.processMessage(scopeMessage, chat);
+assert.equal(scopeJobs, 1, "an unchanged target reuses the completed result");
+root.__whatrustAutoTranslateScope({ target: "Spanish", translation_key: "gemini|g|Spanish" });
+await flush();
+await root.__whatrustAutoTranslateTest.processMessage(scopeMessage, chat);
+assert.equal(scopeJobs, 2, "a changed target language translates the message again");
 console.log("automatic translation controls and listener passed");
