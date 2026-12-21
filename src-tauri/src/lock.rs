@@ -301,6 +301,15 @@ fn unlock_on_main(app: &AppHandle) {
     }
     crate::integration::broadcast(app);
     crate::mention::on_unlock(app);
+    // Unread counts kept updating while locked but were not shown. Paint the
+    // tray now so it reflects what arrived during the lock.
+    let total = {
+        let state = app.state::<crate::accounts::UnreadMap>();
+        let map = guard(&state);
+        crate::accounts::aggregate_unread(&map)
+    };
+    crate::tray::update_badge(app, total);
+    crate::tray::rebuild_menu(app);
 }
 
 /// Create-or-show the dedicated lock window. `content_protected` blocks screen

@@ -2001,24 +2001,20 @@ pub fn ensure_isolation_supported() -> Result<(), String> {
 /// Clear the website data store that holds an account's WhatsApp login. The
 /// store is bound to a webview, so a hidden one is opened when the account's
 /// window is already gone. macOS only; other platforms delete a profile folder.
+///
+/// The caller must pass the account as it was before removal: it is already
+/// gone from `accounts.json` by the time cleanup runs.
 #[cfg(target_os = "macos")]
-pub(crate) fn clear_account_data_store(app: &AppHandle, id: &str) -> Result<(), String> {
-    let label = accounts::window_label(id);
+pub(crate) fn clear_account_data_store(
+    app: &AppHandle,
+    account: &crate::accounts::Account,
+) -> Result<(), String> {
+    let label = accounts::window_label(&account.id);
     if let Some(view) = app.get_webview(&label) {
         view.clear_all_browsing_data()
             .map_err(|error| error.to_string())?;
         return Ok(());
     }
-    let file = crate::accounts::load(app);
-    let account = file
-        .accounts
-        .iter()
-        .find(|account| account.id == id)
-        .cloned();
-    let Some(account) = account else {
-        // The profile is already gone from the account list.
-        return Ok(());
-    };
     let temp = format!(
         "wa-clear-{}",
         std::time::SystemTime::now()
@@ -2035,7 +2031,7 @@ pub(crate) fn clear_account_data_store(app: &AppHandle, id: &str) -> Result<(), 
         .visible(false)
         .skip_taskbar(true)
         .decorations(false);
-        builder = apply_isolation(builder, &account, app);
+        builder = apply_isolation(builder, account, app);
         builder.build()
     };
     let result = match built {

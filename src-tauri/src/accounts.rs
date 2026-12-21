@@ -193,10 +193,10 @@ pub fn profile_dir(app: &AppHandle, id: &str) -> tauri::Result<PathBuf> {
 }
 
 /// Delete an account's profile directory. No-op (and no error) when it does not
-/// exist. On macOS the per-identifier WKWebsiteDataStore is left to the system.
+/// exist. The account is passed in because it has already left the list.
 #[cfg(not(target_os = "macos"))]
-pub fn delete_profile(app: &AppHandle, id: &str) -> Result<(), String> {
-    let dir = profile_dir(app, id).map_err(|error| error.to_string())?;
+pub fn delete_profile(app: &AppHandle, account: &Account) -> Result<(), String> {
+    let dir = profile_dir(app, &account.id).map_err(|error| error.to_string())?;
     // WebView2 can still hold files briefly after its window is destroyed.
     for attempt in 0..5 {
         match std::fs::remove_dir_all(&dir) {
@@ -215,11 +215,12 @@ pub fn delete_profile(app: &AppHandle, id: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-pub fn delete_profile(app: &AppHandle, id: &str) -> Result<(), String> {
+pub fn delete_profile(app: &AppHandle, account: &Account) -> Result<(), String> {
     // The login lives in that account's WKWebsiteDataStore, which the system
     // owns. It can only be cleared through a webview bound to it, so removal
-    // opens a hidden window on that store when none is open.
-    crate::window::clear_account_data_store(app, id)
+    // opens a hidden window on that store when none is open. The account is
+    // passed in because it has already left the account list by now.
+    crate::window::clear_account_data_store(app, account)
 }
 
 // ---------------------------------------------------------------------------

@@ -125,6 +125,11 @@ fn restore_staged(app: &AppHandle) {
     let keep = (|| {
         let kind = AssetKind::from_id(&record.kind)?;
         let rel: Release = serde_json::from_str(&record.release).ok()?;
+        // The copy may have been updated by other means since this was staged.
+        // Offering an older archive would be a downgrade.
+        if rel.version <= updater::current_version() {
+            return None;
+        }
         let path = std::path::PathBuf::from(&record.path);
         if !path.is_file() || !updater::verify_staged(&rel, &path, kind) {
             return None;

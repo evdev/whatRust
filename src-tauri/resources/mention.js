@@ -501,10 +501,11 @@
       var inChat = chat.length > 1 && head.indexOf(chat) !== -1;
       var key = fold(row.key);
       // The toast must name this sender or chat, and its body must be this
-      // message. WhatsApp may shorten the preview, so a prefix counts too;
-      // a long body alone must not swallow another chat's notification.
+      // message. WhatsApp may shorten the preview, so a body that is a prefix
+      // of the stored text counts too; a long body alone must not swallow
+      // another chat's notification.
       if (key && (named || inChat)
-          && (text.indexOf(key) !== -1 || (text && key.indexOf(text) === 0))) hit = true;
+          && (text.indexOf(key) !== -1 || (text.length >= 8 && key.indexOf(text) === 0))) hit = true;
       // A picture's ordinary notification may quote the caption, say "Foto",
       // or carry only a duration. A later text from the same person is left
       // alone, because that popup is for the picture.

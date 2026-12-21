@@ -334,6 +334,8 @@ pub struct RecoveredChat {
     pub count: u32,
     pub senders: Vec<String>,
     pub latest_at: u64,
+    /// Known only from a grown unread count, with no message timestamp.
+    pub count_only: bool,
 }
 
 /// The single notice for a recovery: a title naming how much came back and a
@@ -1671,6 +1673,7 @@ mod tests {
             count,
             senders: vec![name.into()],
             latest_at: at,
+            count_only: false,
         }
     }
 

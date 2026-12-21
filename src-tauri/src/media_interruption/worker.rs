@@ -178,9 +178,9 @@ fn command(
 ///
 /// A player is only played once the platform still reports it as the same
 /// paused session, so a session the user resumed in the meantime is left
-/// alone. `force` is used by cancel and shutdown: the interruption is gone, so
-/// a listing that fails must not strand the pause. The player is kept and the
-/// play command is still sent.
+/// alone. A listing that fails proves nothing, so the player is still played:
+/// dropping it there would leave the app paused forever. A title that could not
+/// be read is not treated as a different track.
 fn resume_players(
     helper: &mut Option<platform::Helper>,
     targets: &mut TargetRecords,
@@ -189,33 +189,27 @@ fn resume_players(
     if players.is_empty() {
         return;
     }
-    let mut generation = None;
-    for key in targets.keys() {
-        if players.contains(&key.1) {
-            generation = Some(key.0);
-            break;
-        }
-    }
-    let Some(generation) = generation else {
-        // A cancel resume has no target records left; there is nothing to
-        // identify on the platform.
+    // A cancel resume carries no generation of its own, so look each player up
+    // by its own record instead of assuming one generation for the batch.
+    let records: Vec<((Generation, Player), platform::Target, Option<String>)> = players
+        .iter()
+        .filter_map(|player| {
+            targets
+                .iter()
+                .find(|entry| &(entry.0).1 == player)
+                .map(|(key, (target, title, _))| (key.clone(), target.clone(), title.clone()))
+        })
+        .collect();
+    if records.is_empty() {
         return;
-    };
-    let current = {
-        let sought: Vec<_> = players
-            .iter()
-            .filter_map(|player| {
-                targets
-                    .get(&(generation, player.clone()))
-                    .map(|(target, _, _)| target.clone())
-            })
-            .collect();
-        list_target_sources(helper, &sought)
-    };
-    for player in players {
-        let Some((target, title, _)) = targets.remove(&(generation, player)) else {
-            continue;
-        };
+    }
+    let sought: Vec<_> = records
+        .iter()
+        .map(|(_, target, _)| target.clone())
+        .collect();
+    let current = list_target_sources(helper, &sought);
+    for (key, target, title) in records {
+        targets.remove(&key);
         let still_paused = current.as_ref().is_none_or(|sources| {
             sources.iter().any(|source| {
                 source.target().as_ref() == Some(&target)
@@ -223,9 +217,6 @@ fn resume_players(
                     && (source.title == title || source.title.is_none() || title.is_none())
             })
         });
-        // A failed listing (`None`) proves nothing. Keep the player and play it
-        // anyway; dropping it here would leave the app paused forever, and a
-        // title that could not be read is not a different track.
         if still_paused {
             let _ = command(helper, false, &target);
         }
@@ -272,16 +263,18 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
         match message {
             Message::Shutdown(done) => {
                 // Play back anything this interruption paused before the helper
-                // is dropped, so quitting never leaves another app paused.
+                // is dropped, so quitting never leaves another app paused. The
+                // target records identify what to play, so they are only
+                // cleared after the resume has used them.
                 let effects = coordinator.cancel();
-                targets.clear();
-                deferred.clear();
-                coverage.0.clear();
                 for effect in effects {
                     if let Effect::Resume { players, .. } = effect {
                         resume_players(&mut helper, &mut targets, players);
                     }
                 }
+                targets.clear();
+                deferred.clear();
+                coverage.0.clear();
                 drop(helper.take());
                 let _ = done.send(());
                 break;
@@ -316,30 +309,32 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
             Message::Event(Event::Cancel) => {
                 applied_cancel_epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
                 let effects = coordinator.cancel();
-                targets.clear();
                 deferred.clear();
                 coverage.0.clear();
-                helper = None;
-                // Resume after the helper is gone so a stale helper cannot
-                // apply the play command to the wrong session; a fresh helper
-                // is started for this one pass.
+                // Resume with the helper that made the pauses. Its browser
+                // records and mute handles are what identify those sessions;
+                // dropping it first would silently skip them.
                 for effect in effects {
                     if let Effect::Resume { players, .. } = effect {
                         resume_players(&mut helper, &mut targets, players);
                     }
                 }
+                targets.clear();
+                // Dropping the helper now releases any mute or tap this
+                // interruption still owned.
+                helper = None;
             }
             Message::Event(Event::AbandonView(view)) => {
                 if let Some(effects) = coordinator.abandon_view(&view) {
-                    targets.clear();
                     deferred.clear();
                     coverage.0.clear();
-                    helper = None;
                     for effect in effects {
                         if let Effect::Resume { players, .. } = effect {
                             resume_players(&mut helper, &mut targets, players);
                         }
                     }
+                    targets.clear();
+                    helper = None;
                 }
             }
             Message::Event(Event::ClosePopup(view)) => {
@@ -568,6 +563,33 @@ mod tests {
         coverage.record(generation, "example.player".into(), false);
         assert!(!coverage.all_paused(generation, "example.player"));
         assert!(!coverage.all_paused(Generation(2), "example.player"));
+    }
+
+    #[test]
+    fn a_cancel_resume_finds_its_targets_by_player_not_by_generation() {
+        // A cancel resume carries Generation(0), which no record has. It must
+        // still locate the paused player, or the pause is never played back.
+        let mut targets = TargetRecords::new();
+        let target = platform::Target {
+            pid: 7,
+            client_bundle: "com.example.player".into(),
+        };
+        targets.insert(
+            (Generation(3), Player("7:com.example.player".into())),
+            (target, None, None),
+        );
+        // Without a helper nothing can be listed or played, but the record must
+        // be consumed rather than left behind as an owned pause.
+        let mut helper = None;
+        resume_players(
+            &mut helper,
+            &mut targets,
+            vec![Player("7:com.example.player".into())],
+        );
+        assert!(
+            targets.is_empty(),
+            "the player's record is used, not skipped"
+        );
     }
 
     #[test]

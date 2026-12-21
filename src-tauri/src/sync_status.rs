@@ -118,6 +118,10 @@ pub struct RecoveredChat {
     senders: Vec<String>,
     #[serde(default)]
     latest_at: u64,
+    /// True when this chat is known only from a grown unread count, so it has
+    /// no message timestamp and must not be dropped by a time-based cap.
+    #[serde(default)]
+    count_only: bool,
 }
 
 /// Bound and order a page's report. Pure, so the "the newest conversation
@@ -146,11 +150,13 @@ fn prepare_report(chats: Vec<RecoveredChat>) -> PreparedReport {
                 .map(|name| name.chars().take(48).collect())
                 .collect(),
             latest_at: chat.latest_at,
+            count_only: chat.count_only,
         })
         .collect();
-    // Newest first *before* trimming, so the conversation that moved most
-    // recently is never the one the cap drops.
-    out.sort_by_key(|chat| std::cmp::Reverse(chat.latest_at));
+    // Chats known only from a grown unread count are named first: they have no
+    // timestamp, so sorting by time alone would drop them at the cap. Within
+    // each group the most recently moved chat comes first.
+    out.sort_by_key(|chat| (!chat.count_only, std::cmp::Reverse(chat.latest_at)));
     let extra_chats = out.len().saturating_sub(40);
     let extra_messages = out.iter().skip(40).fold(0u64, |total, chat| {
         total.saturating_add(u64::from(chat.count))
@@ -303,6 +309,7 @@ mod tests {
             count: 1,
             senders: Vec::new(),
             latest_at: at,
+            count_only: false,
         }
     }
 
@@ -352,6 +359,24 @@ mod tests {
         assert!(
             out.chats.iter().any(|chat| chat.chat_name == "chat-0"),
             "the newest conversation must never be the one trimmed"
+        );
+    }
+
+    #[test]
+    fn a_count_only_chat_is_never_trimmed_by_the_cap() {
+        // 50 chats that moved, all newer than a count-only chat with no
+        // timestamp. Time order alone would drop the count-only one.
+        let mut chats: Vec<_> = (0..50)
+            .map(|i| report(&format!("c{i}@c.us"), 1000 + i))
+            .collect();
+        let mut growth = report("growth@c.us", 0);
+        growth.count_only = true;
+        chats.push(growth);
+        let out = prepare_report(chats);
+        assert_eq!(out.chats.len(), 40);
+        assert_eq!(
+            out.chats[0].chat_name, "growth@c.us",
+            "the chat known only from unread growth is named first"
         );
     }
 

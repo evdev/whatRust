@@ -617,6 +617,7 @@
             return String(name).slice(0, 48);
           }),
           latest_at: row.latest_at,
+          count_only: row.certain !== true,
         };
       }),
     }).then(function (ok) {

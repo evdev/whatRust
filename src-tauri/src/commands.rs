@@ -129,11 +129,6 @@ pub fn set_unread(
     if crate::integration::remote(&window).is_err() {
         return;
     }
-    // A locked app keeps the WhatsApp pages running. Their unread counts and
-    // account names must not reach the tray, which is visible without unlocking.
-    if !crate::lock::is_unlocked(&app) {
-        return;
-    }
     let count = crate::unread::parse_unread(&title);
     // A menu-bar panel carries its account's own `wa-<id>` label, so the
     // count is attributed to that account.
@@ -151,6 +146,12 @@ pub fn set_unread(
         (previous, accounts::aggregate_unread(&map))
     };
 
+    // A locked app keeps the WhatsApp pages running. Keep the map current, but
+    // do not paint account names or counts on the tray or dock, which are
+    // visible without unlocking. The tray is rebuilt on unlock.
+    if !crate::lock::is_unlocked(&app) {
+        return;
+    }
     crate::tray::update_badge(&app, total);
     crate::tray::rebuild_menu(&app);
     if previous != Some(count) {
@@ -1514,7 +1515,7 @@ pub async fn remove_account(
         || {
             let state = app.state::<UnreadMap>();
             crate::lock::guard(&state).remove(&removed.id);
-            let profile_cleanup = accounts::delete_profile(&app, &removed.id);
+            let profile_cleanup = accounts::delete_profile(&app, &removed);
             let _ = crate::settings::load(&app);
             let settings_cleanup =
                 crate::settings::update_mention_account(&app, &removed.id, false)
