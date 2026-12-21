@@ -396,11 +396,71 @@ pub fn test_notification(window: Webview, app: AppHandle) -> Result<String, Stri
     );
     Ok(tr("Teste solicitado. Confira o banner e a central do Windows; aceitação não confirma exibição.").into_owned())
 }
+/// System Settings URL for one allowlisted permission pane.
+/// `macos_major` chooses the Monterey URLs (12) or the Ventura-and-later
+/// extension URLs (13+). The bundle id is appended to the notifications pane
+/// only when it is a plain reverse-DNS token, so a caller cannot inject a URL.
+#[cfg_attr(all(not(test), not(target_os = "macos")), allow(dead_code))]
+fn settings_pane_url(pane: &str, macos_major: i64, bundle_id: &str) -> Result<String, String> {
+    let modern = macos_major >= 13;
+    let privacy = |anchor: &str| {
+        if modern {
+            format!(
+                "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?{anchor}"
+            )
+        } else {
+            format!("x-apple.systempreferences:com.apple.preference.security?{anchor}")
+        }
+    };
+    let url = match pane {
+        "notifications" => {
+            let mut url = if modern {
+                String::from("x-apple.systempreferences:com.apple.Notifications-Settings.extension")
+            } else {
+                String::from("x-apple.systempreferences:com.apple.preference.notifications")
+            };
+            if modern && safe_bundle_id(bundle_id) {
+                url.push_str("?id=");
+                url.push_str(bundle_id);
+            }
+            url
+        }
+        // Monterey keeps Do Not Disturb inside Notifications.
+        "focus" if !modern => {
+            String::from("x-apple.systempreferences:com.apple.preference.notifications")
+        }
+        "focus" => String::from("x-apple.systempreferences:com.apple.Focus-Settings.extension"),
+        "camera" => privacy("Privacy_Camera"),
+        "microphone" => privacy("Privacy_Microphone"),
+        "automation" => privacy("Privacy_Automation"),
+        // System audio joined Screen Recording in macOS 14.
+        "audio" if macos_major >= 14 => privacy("Privacy_AudioCapture"),
+        "audio" => privacy("Privacy_ScreenCapture"),
+        _ => return Err(tr("Não foi possível abrir os Ajustes do Sistema").into()),
+    };
+    Ok(url)
+}
+
+#[cfg_attr(all(not(test), not(target_os = "macos")), allow(dead_code))]
+fn safe_bundle_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && id.contains('.')
+}
+
 #[tauri::command]
-pub fn open_notification_settings(window: Webview, app: AppHandle) -> Result<(), String> {
+pub fn open_notification_settings(
+    window: Webview,
+    app: AppHandle,
+    pane: Option<String>,
+) -> Result<(), String> {
     local(&window, &app)?;
     #[cfg(windows)]
     {
+        let _ = pane;
         use windows::core::w;
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -417,6 +477,25 @@ pub fn open_notification_settings(window: Webview, app: AppHandle) -> Result<(),
         if result.0 as isize <= 32 {
             return Err(tr("Não foi possível abrir as configurações do Windows").into());
         }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let pane = pane.as_deref().unwrap_or("");
+        let major = objc2_foundation::NSProcessInfo::processInfo()
+            .operatingSystemVersion()
+            .majorVersion;
+        let url = settings_pane_url(pane, major as i64, &app.config().identifier)?;
+        let status = std::process::Command::new("/usr/bin/open")
+            .arg(&url)
+            .status()
+            .map_err(|_| String::from(tr("Não foi possível abrir os Ajustes do Sistema")))?;
+        if !status.success() {
+            return Err(tr("Não foi possível abrir os Ajustes do Sistema").into());
+        }
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (pane, &app);
     }
     Ok(())
 }
@@ -438,5 +517,60 @@ mod tests {
         ] {
             assert!(!local_url(&u.parse().unwrap()));
         }
+    }
+
+    #[test]
+    fn settings_panes_use_versioned_urls_and_reject_unknown_ids() {
+        let bundle = "com.karem.whatrust";
+        assert_eq!(
+            settings_pane_url("camera", 12, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+        );
+        assert_eq!(
+            settings_pane_url("microphone", 13, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
+        );
+        assert_eq!(
+            settings_pane_url("automation", 14, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Automation"
+        );
+        assert_eq!(
+            settings_pane_url("audio", 13, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_ScreenCapture"
+        );
+        assert_eq!(
+            settings_pane_url("audio", 14, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_AudioCapture"
+        );
+        assert_eq!(
+            settings_pane_url("audio", 12, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        );
+        assert_eq!(
+            settings_pane_url("focus", 12, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.preference.notifications"
+        );
+        assert_eq!(
+            settings_pane_url("focus", 15, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.Focus-Settings.extension"
+        );
+        assert_eq!(
+            settings_pane_url("notifications", 12, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.preference.notifications"
+        );
+        assert_eq!(
+            settings_pane_url("notifications", 14, bundle).unwrap(),
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension?id=com.karem.whatrust"
+        );
+        assert_eq!(
+            settings_pane_url("notifications", 14, "com.karem.whatrust?Privacy_Camera").unwrap(),
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        );
+        assert_eq!(
+            settings_pane_url("notifications", 14, "https://evil.test").unwrap(),
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        );
+        assert!(settings_pane_url("notifications&x=1", 14, bundle).is_err());
+        assert!(settings_pane_url("https://evil.test", 14, bundle).is_err());
     }
 }

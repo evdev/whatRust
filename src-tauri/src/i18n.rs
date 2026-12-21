@@ -281,6 +281,7 @@ static EN_TABLE: &[(&str, &str)] = &[
     ("Ative as notificações antes do teste.", "Turn on notifications before the test."),
     ("Teste solicitado. Confira o banner e a central do Windows; aceitação não confirma exibição.", "Test requested. Check the banner and the Windows notification center; acceptance does not confirm it was shown."),
     ("Não foi possível abrir as configurações do Windows", "Could not open the Windows settings"),
+    ("Não foi possível abrir os Ajustes do Sistema", "Could not open System Settings"),
     ("Disponível no Windows", "Available on Windows"),
     // settings side effects
     ("Não foi possível atualizar a inicialização automática: {0}", "Could not update automatic startup: {0}"),
