@@ -10,13 +10,13 @@ whatRust is a desktop app for WhatsApp Web, built with Rust and Tauri. It uses y
 
 ## Install whatRust
 
-These **0.7.15** installers are built from this fork. Pick the one for your computer.
+These **0.7.16** installers are built from this fork. Pick the one for your computer.
 
 | Your computer | Download |
 | --- | --- |
-| Windows 10 or 11, Intel or AMD | [Windows x64 installer](https://github.com/evdev/whatRust/raw/refs/heads/master/installers/whatRust_0.7.15_x64-setup.exe) |
-| Windows 10 or 11, ARM64 | [Windows ARM64 installer](https://github.com/evdev/whatRust/raw/refs/heads/master/installers/whatRust_0.7.15_arm64-setup.exe) |
-| Mac with Apple Silicon | [macOS disk image](https://github.com/evdev/whatRust/releases/download/v0.7.15/whatRust_0.7.15_aarch64.dmg) |
+| Windows 10 or 11, Intel or AMD | [Windows x64 installer](https://github.com/evdev/whatRust/raw/refs/heads/master/installers/whatRust_0.7.16_x64-setup.exe) |
+| Windows 10 or 11, ARM64 | [Windows ARM64 installer](https://github.com/evdev/whatRust/raw/refs/heads/master/installers/whatRust_0.7.16_arm64-setup.exe) |
+| Mac with Apple Silicon | [macOS disk image](https://github.com/evdev/whatRust/releases/download/v0.7.16/whatRust_0.7.16_aarch64.dmg) |
 
 [SHA-256 checksums](installers/SHA256SUMS)
 
