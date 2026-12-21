@@ -437,13 +437,9 @@ fn finish(app: &AppHandle, rel: &Release, outcome: Outcome, auto: bool) {
             });
             publish(app);
             BUSY.store(false, Ordering::SeqCst);
-            // Let the installer take over: it closes whatRust itself if we are still
-            // running, then starts the new version.
-            let app = app.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(1500));
-                quit(&app);
-            });
+            // Exit promptly so the installer can replace the executable without
+            // needing permission to terminate this process.
+            quit(app);
             return;
         }
         Outcome::OpenFile(path) => {

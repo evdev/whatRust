@@ -697,6 +697,30 @@ Section Install
     !insertmacro NSIS_HOOK_PREINSTALL
   !endif
 
+  ; The running version starts this installer before it exits. Give it time to
+  ; close normally, including when it is elevated and this installer cannot
+  ; shut it down. Older versions wait 1.5 seconds before requesting exit.
+  ${If} $UpdateMode == 1
+    StrCpy $R5 0
+    wait_for_update_exit:
+      !insertmacro RestartManager_StartSession $R0
+      StrCpy $R4 0
+      ${If} $R0 != ""
+        !insertmacro RestartManager_RegisterFile $R0 "$INSTDIR\${MAINBINARYNAME}.exe"
+        ${If} $0 == 0
+          System::Call 'RSTRTMGR::RmGetList(p R0, *i .r1, *i .r2, p 0, *i .r3) i .r0'
+          StrCpy $R4 $0
+        ${EndIf}
+        !insertmacro RestartManager_EndSession $R0
+      ${EndIf}
+      ${If} $R4 == ${ERROR_MORE_DATA}
+      ${AndIf} $R5 < 120
+        IntOp $R5 $R5 + 1
+        Sleep 250
+        Goto wait_for_update_exit
+      ${EndIf}
+  ${EndIf}
+
   !insertmacro CheckIfAppIsRunning "$INSTDIR\${MAINBINARYNAME}.exe" "${PRODUCTNAME}"
 
   ; Copy main executable
