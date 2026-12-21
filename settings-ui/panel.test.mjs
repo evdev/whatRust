@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 function harness(platform = 'Win32') {
   const elements = new Map(), listeners = new Map(), calls = [];
   const element = (id) => {
-    if (!elements.has(id)) elements.set(id, { id, hidden: false, open: false, addEventListener(type, fn) { this[type] = fn; }, closest() { return null; }, querySelectorAll() { return this.buttons || []; }, contains(node) { return node === this || (this.buttons || []).includes(node); } });
+    if (!elements.has(id)) elements.set(id, { id, hidden: false, open: false, addEventListener(type, fn) { this[type] = fn; }, closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return this.buttons || []; }, contains(node) { return node === this || (this.buttons || []).includes(node); } });
     return elements.get(id);
   };
   const prefs = element('prefs');

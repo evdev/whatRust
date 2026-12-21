@@ -134,7 +134,7 @@ select option { background: var(--bg); color: var(--fg); }
 #mac-permissions > summary { cursor: pointer; list-style: none; border-radius: 22px; padding: 9px 18px; color: var(--green); font-weight: 500; }
 #mac-permissions > summary::-webkit-details-marker { display: none; }
 #mac-permissions > summary:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
-.mac-permissions-menu { position: absolute; inset-inline-end: 0; top: calc(100% + 6px); z-index: 20; min-width: 220px; padding: 6px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--fg); box-shadow: 0 2px 12px #0004; }
+.mac-permissions-menu { position: fixed; z-index: 30; min-width: 220px; max-width: calc(100vw - 24px); padding: 6px 0; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--fg); box-shadow: 0 2px 12px #0004; overflow-y: auto; overscroll-behavior: contain; }
 .mac-permissions-menu button { display: block; width: 100%; border-radius: 0; background: transparent; color: inherit; text-align: start; font-size: 14px; font-weight: 400; padding: 12px 22px; }
 .mac-permissions-menu button:hover, .mac-permissions-menu button:focus-visible { background: var(--hover); }
 .add-row { display: flex; gap: 10px; margin-top: 20px; }

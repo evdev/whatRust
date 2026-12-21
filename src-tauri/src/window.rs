@@ -2047,9 +2047,9 @@ pub(crate) fn clear_account_data_store(
     result
 }
 
-/// The reply popup records a voice note in its own webview. macOS grants capture
-/// from the app's microphone usage string. Linux and Windows deny it unless this
-/// window asks, and this window only loads our popup page.
+/// The reply popup records a voice note in its own webview. macOS asks with the
+/// system microphone prompt. Linux and Windows deny it unless this window asks,
+/// and this window only loads our popup page.
 pub(crate) fn allow_popup_microphone(win: &tauri::WebviewWindow) {
     #[cfg(target_os = "linux")]
     {
@@ -2070,9 +2070,11 @@ pub(crate) fn allow_popup_microphone(win: &tauri::WebviewWindow) {
     {
         let _ = win.with_webview(allow_popup_microphone_windows);
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(target_os = "macos")]
     {
+        // The popup records a voice note. Same system prompt as a call.
         let _ = win;
+        crate::capture_prompt::install();
     }
 }
 
@@ -2145,8 +2147,10 @@ fn enable_webview_media(win: &tauri::Webview) {
     }
     #[cfg(target_os = "macos")]
     {
-        // wry already installs a WKUIDelegate that auto-grants requestMediaCapturePermission;
-        // mic/camera are gated only by the Info.plist usage-description keys (see src-tauri/Info.plist).
+        // Wry grants capture without asking macOS. That skips the system dialog,
+        // and a second account's own WebContent process then cannot open the
+        // devices. `install` asks AVCaptureDevice first, which is the prompt.
+        crate::capture_prompt::install();
         // `background_throttling(Disabled)` covers a webview that WebKit treats as
         // inactive. A minimized or ordered-out window can still be "in a window"
         // and then hit the older hidden-page timer stretch, which grows the

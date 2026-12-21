@@ -487,6 +487,9 @@ pub fn open_notification_settings(
         let url = settings_pane_url(pane, major as i64, &app.config().identifier)?;
         let status = std::process::Command::new("/usr/bin/open")
             .arg(&url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map_err(|_| String::from(tr("Não foi possível abrir os Ajustes do Sistema")))?;
         if !status.success() {

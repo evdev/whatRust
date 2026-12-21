@@ -77,6 +77,8 @@ mod updater;
 mod voice;
 mod voice_ogg;
 #[cfg(target_os = "macos")]
+mod capture_prompt;
+#[cfg(target_os = "macos")]
 mod webcrypto;
 mod window;
 

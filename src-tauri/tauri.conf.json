@@ -37,7 +37,8 @@
       "msi"
     ],
     "macOS": {
-      "minimumSystemVersion": "12.1"
+      "minimumSystemVersion": "12.1",
+      "entitlements": "Entitlements.plist"
     },
     "linux": {
       "deb": {
