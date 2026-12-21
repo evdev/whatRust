@@ -831,6 +831,57 @@ pub fn todo_add(
     finish(&app, &account_id, snapshot)
 }
 
+pub(crate) fn attention_linked_messages(
+    app: &AppHandle,
+    account_id: &str,
+    identity: [u8; 32],
+) -> Result<Vec<TodoMessageRef>, String> {
+    let state = app.state::<TodoState>();
+    let _gate = crate::lock::guard(&state.gate);
+    crate::lock::require_unlocked(app)?;
+    require_registered_account(&crate::accounts::load_checked(app)?, account_id)?;
+    let file = read_file(&account_path(app, account_id)?)?;
+    require_identity(&file, Some(identity)).map_err(EditError::message)?;
+    Ok(linked_messages_for_identity(&file, identity))
+}
+
+fn linked_messages_for_identity(file: &TodoFile, identity: [u8; 32]) -> Vec<TodoMessageRef> {
+    file.items
+        .iter()
+        .filter(|item| file.message_owners.get(&item.id) == Some(&identity))
+        .filter_map(|item| item.message.clone())
+        .collect()
+}
+
+pub(crate) fn same_linked_message(a: &TodoMessageRef, b: &TodoMessageRef) -> bool {
+    let normalize_chat =
+        |value: &str| canonical_chat_id(value).map(|id| id.replace("@s.whatsapp.net", "@c.us"));
+    let a_chat = a.chat_id.as_deref().and_then(normalize_chat);
+    let b_chat = b.chat_id.as_deref().and_then(normalize_chat);
+    if a_chat.is_none() || a_chat != b_chat {
+        return false;
+    }
+    if !a.msg_id.is_empty()
+        && a.msg_id.replace("@s.whatsapp.net", "@c.us")
+            == b.msg_id.replace("@s.whatsapp.net", "@c.us")
+    {
+        return true;
+    }
+    let a_token = if a.msg_token.is_empty() {
+        message_token(&a.msg_id)
+    } else {
+        a.msg_token.clone()
+    };
+    let b_token = if b.msg_token.is_empty() {
+        message_token(&b.msg_id)
+    } else {
+        b.msg_token.clone()
+    };
+    !a_token.is_empty()
+        && a_token == b_token
+        && (!a.msg_id.contains('_') || !b.msg_id.contains('_'))
+}
+
 pub(crate) fn attention_destinations(
     app: &AppHandle,
     account_id: &str,
@@ -1887,6 +1938,24 @@ fn same_message(item: &TodoItem, msg: &TodoMessageRef) -> bool {
         || (!msg.msg_token.is_empty() && existing.msg_token == msg.msg_token)
 }
 
+pub(crate) fn schedule_message_ref(
+    raw: TodoMessageRef,
+    chat: &str,
+) -> Result<TodoMessageRef, String> {
+    let message = sanitize_message(raw).map_err(EditError::message)?;
+    let normalize =
+        |id: &str| canonical_chat_id(id).map(|id| id.replace("@s.whatsapp.net", "@c.us"));
+    let chat = normalize(chat).ok_or("invalid_chat")?;
+    if message.chat_id.as_deref().and_then(normalize).as_deref() != Some(chat.as_str())
+        || chat_from_compound(&message.msg_id)
+            .and_then(|id| normalize(&id))
+            .is_some_and(|id| id != chat)
+    {
+        return Err("invalid_message".into());
+    }
+    Ok(message)
+}
+
 fn sanitize_message(raw: TodoMessageRef) -> Result<TodoMessageRef, EditError> {
     let msg_id = one_line(&raw.msg_id, 180);
     if !valid_stored_msg_id(&msg_id) {
@@ -2408,6 +2477,39 @@ mod tests {
             kind: "text".into(),
             msg_epoch: None,
         }
+    }
+
+    #[test]
+    fn scheduled_link_must_match_the_schedule_chat() {
+        let mut source = message("false_123@c.us_ABCDEF1234567890");
+        source.chat_id = Some("123@c.us".into());
+        assert!(schedule_message_ref(source.clone(), "123@c.us").is_ok());
+        assert!(schedule_message_ref(source.clone(), "123@s.whatsapp.net").is_ok());
+        assert!(schedule_message_ref(source.clone(), "456@c.us").is_err());
+        source.chat_id = Some("456@c.us".into());
+        assert!(schedule_message_ref(source, "456@c.us").is_err());
+    }
+
+    #[test]
+    fn linked_messages_match_only_the_same_chat_and_message() {
+        let mut source = message("false_123@c.us_ABCDEF1234567890");
+        source.chat_id = Some("123@c.us".into());
+        let mut bare = message("ABCDEF1234567890");
+        bare.chat_id = source.chat_id.clone();
+        assert!(same_linked_message(&source, &bare));
+        let mut alias = source.clone();
+        alias.chat_id = Some("123@s.whatsapp.net".into());
+        alias.msg_id = alias.msg_id.replace("@c.us", "@s.whatsapp.net");
+        assert!(same_linked_message(&source, &alias));
+        bare.chat_id = Some("456@c.us".into());
+        assert!(!same_linked_message(&source, &bare));
+        bare.chat_id = source.chat_id.clone();
+        bare.msg_id.clear();
+        bare.msg_token.clear();
+        assert!(!same_linked_message(&source, &bare));
+        let mut other = source.clone();
+        other.msg_id = "true_123@c.us_ABCDEF1234567890".into();
+        assert!(!same_linked_message(&source, &other));
     }
 
     fn draft_message(id: &str) -> TodoDraft {

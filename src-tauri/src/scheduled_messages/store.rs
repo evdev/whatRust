@@ -24,6 +24,25 @@ CREATE TABLE IF NOT EXISTS schedule (
 );
 CREATE INDEX IF NOT EXISTS schedule_deadline ON schedule(next_due) WHERE next_due IS NOT NULL;
 CREATE INDEX IF NOT EXISTS schedule_profile ON schedule(profile, identity);
+CREATE TABLE IF NOT EXISTS schedule_source_history (
+    schedule_id TEXT PRIMARY KEY,
+    profile TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    message TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS schedule_source_history_profile ON schedule_source_history(profile);
+CREATE TABLE IF NOT EXISTS schedule_source_handled (
+    schedule_id TEXT NOT NULL,
+    profile TEXT NOT NULL,
+    identity TEXT NOT NULL,
+    message TEXT NOT NULL,
+    PRIMARY KEY (schedule_id, message)
+);
+CREATE INDEX IF NOT EXISTS schedule_source_handled_profile ON schedule_source_handled(profile);
+CREATE TABLE IF NOT EXISTS schedule_source (
+    schedule_id TEXT PRIMARY KEY REFERENCES schedule(id) ON DELETE CASCADE,
+    message TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS file (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -50,6 +69,10 @@ CREATE TABLE IF NOT EXISTS occurrence (
     state TEXT NOT NULL CHECK (state IN ('missed','queued','sending','failed','uncertain'))
 );
 CREATE INDEX IF NOT EXISTS occurrence_schedule ON occurrence(schedule_id, state);
+CREATE TABLE IF NOT EXISTS occurrence_source (
+    occurrence_id TEXT PRIMARY KEY REFERENCES occurrence(id) ON DELETE CASCADE,
+    message TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS occurrence_state ON occurrence(state, due);
 CREATE TABLE IF NOT EXISTS part (
     occurrence_id TEXT NOT NULL REFERENCES occurrence(id) ON DELETE CASCADE,
@@ -103,6 +126,8 @@ pub struct SaveInput {
     pub stage_id: Option<String>,
     pub keep_attachment_ids: Vec<String>,
     pub first_caption: Option<String>,
+    #[serde(default)]
+    pub addressed_message: Option<crate::todo::TodoMessageRef>,
 }
 
 #[derive(Debug, Serialize)]
@@ -118,6 +143,7 @@ pub struct Schedule {
     pub repeat: Option<Repeat>,
     pub next_due_ms: Option<i64>,
     pub successful_sends: u32,
+    pub addressed_message: Option<crate::todo::TodoMessageRef>,
 }
 
 #[derive(Serialize)]
@@ -195,8 +221,13 @@ impl Store {
             .map_err(db_error)?;
         db.pragma_update(None, "synchronous", "FULL")
             .map_err(db_error)?;
+        let had_occurrence_sources: bool = db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='occurrence_source')", [], |row| row.get(0)).map_err(db_error)?;
         db.execute_batch(SCHEMA).map_err(db_error)?;
+        if !had_occurrence_sources {
+            db.execute("INSERT OR IGNORE INTO occurrence_source (occurrence_id,message) SELECT o.id,src.message FROM occurrence o JOIN schedule_source src ON src.schedule_id=o.schedule_id", []).map_err(db_error)?;
+        }
         let mut store = Self { db };
+        store.db.execute("INSERT OR IGNORE INTO schedule_source_handled (schedule_id,profile,identity,message) SELECT schedule_id,profile,identity,message FROM schedule_source_history", []).map_err(db_error)?;
         store.migrate_captions()?;
         store.migrate_checks()?;
         store.restore()?;
@@ -398,6 +429,16 @@ impl Store {
             params![id, account, identity, revision, input.chat_id, input.chat_name, input.text,
                 input.local_at, input.time_zone, repeat, next_due, next_index],
         ).map_err(db_error)?;
+        tx.execute("DELETE FROM schedule_source WHERE schedule_id=?", [&id])
+            .map_err(db_error)?;
+        if let Some(message) = &input.addressed_message {
+            let encoded = serde_json::to_string(message).map_err(|_| "invalid_message")?;
+            tx.execute(
+                "INSERT INTO schedule_source (schedule_id,message) VALUES (?,?)",
+                params![id, encoded],
+            )
+            .map_err(db_error)?;
+        }
         tx.execute("DELETE FROM schedule_file WHERE schedule_id=?", [&id])
             .map_err(db_error)?;
         for attachment in new_attachments {
@@ -508,6 +549,27 @@ impl Store {
         tx.commit().map_err(db_error)
     }
 
+    pub fn linked_messages(
+        &self,
+        profile: &str,
+        identity: [u8; 32],
+    ) -> Result<Vec<crate::todo::TodoMessageRef>, String> {
+        let mut query = self.db.prepare("SELECT s.identity, src.message FROM schedule s JOIN schedule_source src ON src.schedule_id=s.id WHERE s.profile=?1 UNION ALL SELECT s.identity, src.message FROM occurrence_source src JOIN occurrence o ON o.id=src.occurrence_id JOIN schedule s ON s.id=o.schedule_id WHERE s.profile=?1 UNION ALL SELECT identity,message FROM schedule_source_handled WHERE profile=?1").map_err(db_error)?;
+        let rows = query
+            .query_map([profile], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(db_error)?;
+        let mut messages = Vec::new();
+        for row in rows {
+            let (owner, message) = row.map_err(db_error)?;
+            if crate::todo::identity_digest(&owner).ok() == Some(identity) {
+                messages.push(serde_json::from_str(&message).map_err(|_| "schedule_storage")?);
+            }
+        }
+        Ok(messages)
+    }
+
     pub fn schedules(&self, profile: &str, identity: &str) -> Result<Vec<Schedule>, String> {
         let mut query = self.db.prepare(
             "SELECT id,revision,chat_id,chat_name,text,local_at,time_zone,repeat,next_due,successful
@@ -520,6 +582,7 @@ impl Store {
             .map(|row| {
                 let mut schedule = row.map_err(db_error)?;
                 schedule.attachments = attachments_for_schedule(&self.db, &schedule.id)?;
+                schedule.addressed_message = source_for_schedule(&self.db, &schedule.id)?;
                 Ok(schedule)
             })
             .collect()
@@ -805,9 +868,20 @@ impl Store {
     }
 
     pub fn remove_account(&mut self, profile: &str) -> Result<(), String> {
-        self.db
-            .execute("DELETE FROM schedule WHERE profile=?", [profile])
+        let tx = self.db.transaction().map_err(db_error)?;
+        tx.execute(
+            "DELETE FROM schedule_source_handled WHERE profile=?",
+            [profile],
+        )
+        .map_err(db_error)?;
+        tx.execute(
+            "DELETE FROM schedule_source_history WHERE profile=?",
+            [profile],
+        )
+        .map_err(db_error)?;
+        tx.execute("DELETE FROM schedule WHERE profile=?", [profile])
             .map_err(db_error)?;
+        tx.commit().map_err(db_error)?;
         Ok(())
     }
 
@@ -852,6 +926,22 @@ fn db_error(_error: rusqlite::Error) -> String {
     "schedule_storage".into()
 }
 
+fn source_for_schedule(
+    db: &Connection,
+    id: &str,
+) -> Result<Option<crate::todo::TodoMessageRef>, String> {
+    let raw: Option<String> = db
+        .query_row(
+            "SELECT message FROM schedule_source WHERE schedule_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    raw.map(|value| serde_json::from_str(&value).map_err(|_| "schedule_storage".to_string()))
+        .transpose()
+}
+
 fn lookup(db: &Connection, profile: &str, identity: &str, id: &str) -> Result<Schedule, String> {
     db.query_row(
         "SELECT id,revision,chat_id,chat_name,text,local_at,time_zone,repeat,next_due,successful
@@ -889,6 +979,7 @@ fn map_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<Schedule> {
         repeat,
         next_due_ms: row.get(8)?,
         successful_sends: row.get(9)?,
+        addressed_message: None,
     })
 }
 
@@ -1013,6 +1104,7 @@ fn insert_occurrence(
         ],
     )
     .map_err(db_error)?;
+    tx.execute("INSERT INTO occurrence_source (occurrence_id,message) SELECT ?,message FROM schedule_source WHERE schedule_id=?", params![id, schedule.id]).map_err(db_error)?;
     if tx
         .execute(
             "INSERT INTO part(occurrence_id,position,file_id,caption,state)
@@ -1036,6 +1128,31 @@ fn complete_occurrence(tx: &Transaction<'_>, id: &str) -> Result<(), String> {
         "SELECT s.id,s.repeat,s.successful FROM occurrence o JOIN schedule s ON s.id=o.schedule_id WHERE o.id=?",
         [id], |row| Ok((row.get(0)?,row.get(1)?,row.get(2)?)),
     ).map_err(db_error)?;
+    let raw_source: Option<String> = tx
+        .query_row(
+            "SELECT message FROM occurrence_source WHERE occurrence_id=?",
+            [id],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db_error)?;
+    if let Some(raw_source) = raw_source {
+        let source: crate::todo::TodoMessageRef =
+            serde_json::from_str(&raw_source).map_err(|_| "schedule_storage")?;
+        let reference = crate::todo::TodoMessageRef {
+            msg_id: source.msg_id,
+            msg_token: source.msg_token,
+            chat_id: source.chat_id,
+            ..Default::default()
+        };
+        let encoded = serde_json::to_string(&reference).map_err(|_| "schedule_storage")?;
+        tx.execute(
+            "INSERT OR IGNORE INTO schedule_source_handled (schedule_id,profile,identity,message)
+             SELECT id,profile,identity,? FROM schedule WHERE id=?",
+            params![encoded, schedule_id],
+        )
+        .map_err(db_error)?;
+    }
     let new_successful = successful.saturating_add(1);
     let rule = raw_repeat
         .map(|raw| serde_json::from_str::<Repeat>(&raw))
@@ -1091,6 +1208,7 @@ mod tests {
             stage_id: None,
             keep_attachment_ids: vec![],
             first_caption: None,
+            addressed_message: None,
         }
     }
 
@@ -1120,6 +1238,146 @@ mod tests {
         store.dispatch(candidate).unwrap();
         store.prepare(candidate, "test-message-id").unwrap();
         store.finish(candidate, Outcome::Sent, true).unwrap();
+    }
+
+    #[test]
+    fn linked_source_is_scoped_editable_and_survives_successful_delivery() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("linked.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let mut draft = input();
+        let message = crate::todo::TodoMessageRef {
+            msg_id: "false_17771234567@c.us_ABCDEF1234567890".into(),
+            msg_token: "ABCDEF1234567890".into(),
+            chat_id: Some(draft.chat_id.clone()),
+            snippet: "Original request".into(),
+            ..Default::default()
+        };
+        draft.addressed_message = Some(message.clone());
+        let now = due(&draft, 0) - 1000;
+        store.save(PROFILE, IDENTITY, &draft, &[], now).unwrap();
+        let saved = store.schedules(PROFILE, IDENTITY).unwrap().pop().unwrap();
+        assert_eq!(saved.addressed_message, Some(message.clone()));
+        let owner = crate::todo::identity_digest(IDENTITY).unwrap();
+        assert_eq!(
+            store.linked_messages(PROFILE, owner).unwrap(),
+            vec![message.clone()]
+        );
+        assert!(store.linked_messages("other", owner).unwrap().is_empty());
+        assert!(store.linked_messages(PROFILE, [2; 32]).unwrap().is_empty());
+        draft.id = Some(saved.id.clone());
+        draft.revision = Some(saved.revision);
+        draft.text = "Edited response".into();
+        store.save(PROFILE, IDENTITY, &draft, &[], now).unwrap();
+        assert_eq!(
+            store.schedules(PROFILE, IDENTITY).unwrap()[0].addressed_message,
+            Some(message.clone())
+        );
+        store.due(due(&draft, 0), |_, _, _| true).unwrap();
+        let candidate = store.candidates().unwrap().into_iter().next().unwrap();
+        claim_ack(&mut store, &candidate);
+        assert!(store.schedules(PROFILE, IDENTITY).unwrap().is_empty());
+        drop(store);
+        let mut store = Store::open(&path).unwrap();
+        let retained = store.linked_messages(PROFILE, owner).unwrap();
+        assert_eq!(retained.len(), 1);
+        assert!(crate::todo::same_linked_message(&retained[0], &message));
+        assert!(retained[0].snippet.is_empty());
+        store.remove_account(PROFILE).unwrap();
+        assert!(store.linked_messages(PROFILE, owner).unwrap().is_empty());
+    }
+
+    #[test]
+    fn recurring_edits_preserve_each_occurrences_link_and_success_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("recurring-links.sqlite");
+        let mut store = Store::open(&path).unwrap();
+        let mut draft = input();
+        draft.repeat = Some(Repeat {
+            unit: Unit::Day,
+            interval: 1,
+            end_date: None,
+            max_sends: Some(2),
+        });
+        let first = crate::todo::TodoMessageRef {
+            msg_id: "FIRSTMESSAGE123456".into(),
+            chat_id: Some(draft.chat_id.clone()),
+            ..Default::default()
+        };
+        let second = crate::todo::TodoMessageRef {
+            msg_id: "SECONDMESSAGE12345".into(),
+            chat_id: Some(draft.chat_id.clone()),
+            ..Default::default()
+        };
+        draft.addressed_message = Some(first.clone());
+        let first_due = due(&draft, 0);
+        store
+            .save(PROFILE, IDENTITY, &draft, &[], first_due - 1000)
+            .unwrap();
+        store.due(first_due, |_, _, _| false).unwrap();
+        let missed = store.review(PROFILE, IDENTITY).unwrap().pop().unwrap();
+        let saved = store.schedules(PROFILE, IDENTITY).unwrap().pop().unwrap();
+        draft.id = Some(saved.id);
+        draft.revision = Some(saved.revision);
+        draft.addressed_message = Some(second.clone());
+        store
+            .save(PROFILE, IDENTITY, &draft, &[], first_due + 1)
+            .unwrap();
+        let owner = crate::todo::identity_digest(IDENTITY).unwrap();
+        let linked = store.linked_messages(PROFILE, owner).unwrap();
+        assert!(linked
+            .iter()
+            .any(|m| crate::todo::same_linked_message(m, &first)));
+        assert!(linked
+            .iter()
+            .any(|m| crate::todo::same_linked_message(m, &second)));
+        store
+            .decide(
+                PROFILE,
+                IDENTITY,
+                &missed.occurrence_id,
+                Action::Send,
+                true,
+                first_due + 2,
+            )
+            .unwrap();
+        let candidate = store.candidates().unwrap().remove(0);
+        claim_ack(&mut store, &candidate);
+        store.due(due(&draft, 1), |_, _, _| true).unwrap();
+        let candidate = store.candidates().unwrap().remove(0);
+        claim_ack(&mut store, &candidate);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let linked = store.linked_messages(PROFILE, owner).unwrap();
+        assert!(linked
+            .iter()
+            .any(|m| crate::todo::same_linked_message(m, &first)));
+        assert!(linked
+            .iter()
+            .any(|m| crate::todo::same_linked_message(m, &second)));
+    }
+
+    #[test]
+    fn cancelling_an_unsent_link_removes_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("cancel.sqlite")).unwrap();
+        let mut draft = input();
+        draft.addressed_message = Some(crate::todo::TodoMessageRef {
+            msg_id: "ABCDEF1234567890".into(),
+            chat_id: Some(draft.chat_id.clone()),
+            ..Default::default()
+        });
+        store
+            .save(PROFILE, IDENTITY, &draft, &[], due(&draft, 0) - 1)
+            .unwrap();
+        let saved = store.schedules(PROFILE, IDENTITY).unwrap().pop().unwrap();
+        store
+            .cancel(PROFILE, IDENTITY, &saved.id, saved.revision)
+            .unwrap();
+        assert!(store
+            .linked_messages(PROFILE, crate::todo::identity_digest(IDENTITY).unwrap())
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

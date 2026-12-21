@@ -70,6 +70,17 @@ struct View {
     ready_since: Option<i64>,
 }
 
+pub(crate) fn linked_messages(
+    app: &AppHandle,
+    account: &str,
+    identity: [u8; 32],
+) -> Result<Vec<crate::todo::TodoMessageRef>, String> {
+    let state = app.state::<Scheduler>();
+    let mut inner = state.acquire();
+    lock::require_unlocked(app)?;
+    inner.storage(app)?.linked_messages(account, identity)
+}
+
 fn matching_identity<'a>(view: Option<&'a View>, expected: Option<&str>) -> Option<&'a str> {
     view.and_then(|view| view.identity.as_deref())
         .filter(|identity| Some(*identity) == expected)
@@ -931,7 +942,7 @@ pub fn schedule_snapshot(
 pub fn schedule_save(
     window: Webview,
     app: AppHandle,
-    input: SaveInput,
+    mut input: SaveInput,
     expected_identity: Option<String>,
 ) -> Result<(), String> {
     if !chat_valid(&input.chat_id)
@@ -940,6 +951,9 @@ pub fn schedule_save(
         || input.keep_attachment_ids.len() > MAX_FILES
     {
         return Err("invalid_message".into());
+    }
+    if let Some(message) = input.addressed_message.take() {
+        input.addressed_message = Some(crate::todo::schedule_message_ref(message, &input.chat_id)?);
     }
     let generation = lock::unlocked_generation(&app)?;
     let state = app.state::<Scheduler>();

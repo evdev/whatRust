@@ -66,7 +66,7 @@
       if (!await ensureAttentionIdentity(scope.identity) || !sameAttentionScope(scope)) throw new Error("identity_unavailable");
       const undoMove = command === "attention_action" && args.action === "undo"
         && snapshot?.items?.some(item => item.id === args.id && item.state === "moved");
-      if ((command === "attention_matches" || command === "attention_move" || undoMove) && typeof root.__wrTodoEnsureIdentity === "function") {
+      if ((command === "attention_list" || command === "attention_action" || command === "attention_matches" || command === "attention_move" || undoMove) && typeof root.__wrTodoEnsureIdentity === "function") {
         if (!await root.__wrTodoEnsureIdentity() || !sameAttentionScope(scope)) throw new Error("identity_unavailable");
       }
       const result = await root.__TAURI__.core.invoke(command, scope.identity === null ? args : { ...args, identity: scope.identity });
@@ -246,6 +246,7 @@
     .attention .due{color:#b9543c;font-weight:650}
     .attention .empty{padding:16px 0;color:var(--dim)}
     .attention label{display:grid;gap:4px}
+    .attention .sort{padding:0 12px 10px;font-size:12px;color:var(--dim)}
     .attention .check-search{margin-bottom:10px}
     .attention form{margin:2px 0 0}
     .attention form input,.attention form select{width:100%}
@@ -289,6 +290,7 @@
 
   function mount(slot, options) {
     let section = "review";
+    let sortOrder = "newest";
     let editor = null;
     let statusKey, scopeRenderKey, bodySection;
     let active = true;
@@ -309,8 +311,22 @@
     scope.append(scopeBody);
     const nav = el("nav");
     nav.setAttribute("aria-label", L("Seções da caixa de entrada", "Inbox sections"));
+    const sortLabel = el("label", L("Ordenar por", "Sort by"), "sort");
+    const sortSelect = el("select");
+    for (const [value, label] of [
+      ["newest", L("Mais recentes primeiro", "Newest first")],
+      ["oldest", L("Mais antigas primeiro", "Oldest first")],
+      ["sender", L("Remetente", "Sender")],
+    ]) {
+      const option = el("option", label);
+      option.value = value;
+      sortSelect.append(option);
+    }
+    sortSelect.value = sortOrder;
+    sortSelect.addEventListener("change", () => { sortOrder = sortSelect.value; render(); });
+    sortLabel.append(sortSelect);
     const body = el("div", null, "body");
-    frame.append(head, status, scope, nav, body);
+    frame.append(head, status, scope, nav, sortLabel, body);
     slot.replaceChildren(style, frame);
 
     const tabs = new Map([
@@ -575,7 +591,10 @@
       box.setAttribute("data-attention-id", item.id);
       const time = detailTime(item, now);
       box.append(el("p", kindLabel(item.kind) + (time ? " · " + time : ""), time && item.due_at < now ? "muted due" : "muted"));
-      box.append(el("h3", item.title || kindLabel(item.kind)));
+      const title = item.title || kindLabel(item.kind);
+      const normalizedTitle = title.replace(/\s+/g, " ").trim();
+      const normalizedSnippet = (item.message?.snippet || "").replace(/\s+/g, " ").trim();
+      if (!normalizedTitle || !normalizedSnippet.includes(normalizedTitle)) box.append(el("h3", title));
       const row = el("div", null, "actions");
       if (showSource) appendSource(box, row, item);
       const doAction = (label, name, className, pressed, accessibleLabel, target = row) => {
@@ -686,6 +705,7 @@
         no_followup: L("Nenhum lembrete foi criado.", "No reminder was created."),
         already_resolved: L("Uma mensagem posterior respondeu ou cancelou o pedido.", "A later message answered or canceled the request."),
         low_confidence: L("Confiança insuficiente para criar um lembrete.", "Confidence was too low to create a reminder."),
+        already_tracked: L("Esta mensagem já está acompanhada em outra lista.", "This message is already tracked elsewhere."),
         existing_reminder: L("Já existe um lembrete para esta mensagem ou tarefa.", "This message or task already has a reminder."),
         question_for_review: L("Enviado à Revisão porque pode haver uma pergunta sem resposta.", "Sent to Review because the question may be unanswered."),
         review: L("Enviado à Revisão porque a decisão foi incerta.", "Sent to Review because the decision was uncertain."),
@@ -770,6 +790,7 @@
         const pressed = String(section === key || (section === "decisions" && key === "rules"));
         if (tab.getAttribute("aria-pressed") !== pressed) tab.setAttribute("aria-pressed", pressed);
       }
+      sortLabel.hidden = !state || section === "rules" || section === "decisions";
       const nextSection = state ? section : null;
       if (nextSection !== bodySection) {
         bodySection = nextSection;
@@ -851,11 +872,20 @@
         return;
       }
       visible.sort((a, b) => {
-        const aDue = a.due_at || Infinity;
-        const bDue = b.due_at || Infinity;
-        if (aDue !== bDue) return aDue - bDue;
-        if ((a.rank || 0) !== (b.rank || 0)) return (b.rank || 0) - (a.rank || 0);
-        return (b.message?.msg_epoch || 0) - (a.message?.msg_epoch || 0);
+        const time = item => {
+          const epoch = Number(item.message?.msg_epoch);
+          if (Number.isFinite(epoch) && epoch > 0) return epoch;
+          const parsed = Date.parse(item.message?.msg_timestamp || "");
+          return Number.isFinite(parsed) ? parsed : 0;
+        };
+        if (sortOrder === "sender") {
+          const sender = item => item.message?.sender || item.message?.chat_name || "";
+          const comparison = sender(a).localeCompare(sender(b), root.__WR_LANG === "en" ? "en" : "pt-BR", { sensitivity: "base" });
+          if (comparison) return comparison;
+        }
+        const aTime = time(a), bTime = time(b);
+        if (!aTime || !bTime) return aTime ? -1 : bTime ? 1 : 0;
+        return sortOrder === "oldest" ? aTime - bTime : bTime - aTime;
       });
       const previousPosition = body.scrollTop;
       const focusRoot = slot.getRootNode?.();
@@ -864,10 +894,12 @@
       const cards = new Map();
       for (const [messageKey, items] of groupByMessage(visible)) {
         const item = items[0];
-        const key = item.message?.chat_id || "";
+        const key = messageKey;
         if (!groups.has(key)) {
           const group = groupsByChat.get(key) || { node: el("section"), heading: el("h2") };
-          const name = item.message?.chat_name || L("Conversa", "Chat");
+          const chat = item.message?.chat_name || L("Conversa", "Chat");
+          const sender = item.message?.sender;
+          const name = sender && sender !== chat ? `${chat} · ${sender}` : chat;
           if (group.heading.textContent !== name) group.heading.textContent = name;
           groups.set(key, { ...group, children: [group.heading] });
         }

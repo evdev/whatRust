@@ -200,6 +200,7 @@ enum CheckOutcome {
     AlreadyResolved,
     LowConfidence,
     ExistingReminder,
+    AlreadyTracked,
     QuestionForReview,
     Review,
     Reminder,
@@ -1882,6 +1883,18 @@ pub fn attention_action(
                     item.vote = Some("useful".into());
                     item.correction = Some("missed".into());
                 } else {
+                    let mut linked = todo::attention_linked_messages(&app, &account_id, identity)?;
+                    linked.extend(crate::scheduled_messages::linked_messages(
+                        &app,
+                        &account_id,
+                        identity,
+                    )?);
+                    if linked
+                        .iter()
+                        .any(|linked| todo::same_linked_message(linked, &source))
+                    {
+                        return Err("message_already_handled".into());
+                    }
                     let title = clean(&source.snippet, 180);
                     let mut item = new_item(source, String::new(), Kind::Action, title, at)?;
                     item.manual = true;
@@ -2491,19 +2504,21 @@ fn apply_provider_result(
     provider: Provider,
     at: u64,
     auto_clear: bool,
+    linked: &[TodoMessageRef],
 ) -> Result<(), String> {
     if result.failure.is_some() {
         for item in &mut chat.items {
             item.pending_resolution = None;
         }
     }
-    model::apply_with_auto(
+    model::apply_with_auto_excluding(
         chat,
         batch,
         &result.answers,
         provider,
         at,
         auto_clear && result.failure.is_none(),
+        linked,
     )
 }
 
@@ -2680,7 +2695,20 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
             defer = true;
             return Ok(true);
         }
-        apply_provider_result(&mut c, &batch, &result, work.provider, at, auto_clear)?;
+        let identity = a.identity.ok_or("identity_unavailable")?;
+        let mut linked = todo::attention_linked_messages(app, &run.id, identity)?;
+        linked.extend(crate::scheduled_messages::linked_messages(
+            app, &run.id, identity,
+        )?);
+        apply_provider_result(
+            &mut c,
+            &batch,
+            &result,
+            work.provider,
+            at,
+            auto_clear,
+            &linked,
+        )?;
         c.checked = batch.through;
         c.pending_since = if c.checked < c.revision { at } else { 0 };
         prune(&mut c, at);
@@ -2895,6 +2923,42 @@ mod tests {
             at_ms: index * 1000,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn tracked_passages_are_not_created_or_reported_as_reminders() {
+        let source = message(1, "Please send the file?");
+        let mut chat = Chat::default();
+        merge_message(&mut chat, source.clone(), 1_000);
+        let existing = new_item(
+            source.message.clone(),
+            "old-anchor".into(),
+            Kind::Action,
+            "Existing".into(),
+            1_000,
+        )
+        .unwrap();
+        let old_id = existing.id.clone();
+        let old_version = existing.state_version;
+        chat.items.push(existing);
+        let batch = model::prepare(&chat, 4);
+        model::apply_with_auto_excluding(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "reply", 0.99)]),
+            Provider::Openai,
+            5_000,
+            false,
+            &[source.message],
+        )
+        .unwrap();
+        assert_eq!(chat.items.len(), 1);
+        assert_eq!(chat.items[0].id, old_id);
+        assert_eq!(chat.items[0].state_version, old_version);
+        assert_eq!(
+            chat.decisions[0].outcome,
+            Some(CheckOutcome::AlreadyTracked)
+        );
     }
 
     fn answers(rows: &[(&str, &str, f64)]) -> BTreeMap<String, Answer> {
@@ -3715,6 +3779,7 @@ mod tests {
             Provider::Openai,
             3_000,
             true,
+            &[],
         )
         .unwrap();
         assert!(incomplete.items[0].state == Status::Open);
@@ -3723,7 +3788,16 @@ mod tests {
             failure: None,
             ..result
         };
-        apply_provider_result(&mut chat, &batch, &complete, Provider::Openai, 3_000, true).unwrap();
+        apply_provider_result(
+            &mut chat,
+            &batch,
+            &complete,
+            Provider::Openai,
+            3_000,
+            true,
+            &[],
+        )
+        .unwrap();
         assert!(chat.items[0].state == Status::Done);
     }
 

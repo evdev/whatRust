@@ -590,6 +590,33 @@ finishSave();
 await currentSave;
 assert.equal(cleared, 1, "a successful save still clears its unchanged source draft");
 
+// Scheduling from a message keeps the explicit link in the saved payload.
+{
+  const saved = [];
+  listRoot.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === "schedule_save") saved.push(args.input);
+    if (cmd === "schedule_snapshot") return liveState;
+    return {};
+  };
+  const linked = { msg_id: "false_123@c.us_ABCDEF1234567890", msg_token: "ABCDEF1234567890", chat_id: "123@c.us", chat_name: "Ada", snippet: "Please send it" };
+  const alias = { ...linked, chat_id: "123@s.whatsapp.net" };
+  listRoot.__wrScheduleAddressMessage(alias);
+  assert.equal(editorDialog()?.open, true, "alternate direct-chat domains open the editor");
+  editorDialog().close();
+  listRoot.__wrScheduleAddressMessage(linked);
+  let dialog = editorDialog();
+  assert.match(dialog.textContent, /Please send it/);
+  dialog.querySelector("textarea").value = "I will send it";
+  await dialog.querySelector("form").events.submit({ preventDefault() {} });
+  assert.equal(saved[0].addressed_message.msg_id, linked.msg_id);
+  listRoot.__wrScheduleAddressMessage(linked);
+  dialog = editorDialog();
+  await dialog.querySelectorAll("button").find(node => /Remove link/.test(node.textContent)).click();
+  dialog.querySelector("textarea").value = "Independent message";
+  await dialog.querySelector("form").events.submit({ preventDefault() {} });
+  assert.equal(saved[1].addressed_message, null);
+}
+
 let recordOptions;
 listRoot.__wrCreateScheduleRecorder = options => {
   recordOptions = options;

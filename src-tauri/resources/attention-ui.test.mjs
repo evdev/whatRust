@@ -120,7 +120,7 @@ for (const [language, history, resolved, reopen] of [
   assert.equal(find("Review (2)"), review, "refresh preserves tab controls");
   api.setSnapshot({ ...state, items: [{ ...first, rank: 0 }, second, similar] });
   assert.equal(find("first").parentNode, oldCard, "a rank-only change moves the existing card");
-  assert.equal(oldCard.parentNode.firstElementChild.nextElementSibling, expandable.parentNode);
+  assert.equal(body.children[0], oldCard.parentNode, "rank changes do not override chronological order");
   assert.equal(find("See suggestions").parentNode, expandable);
   assert.equal(body.scrollTop, 100);
   api.setSnapshot({ ...state, items: [{ ...first, title: "updated", state_version: 2 }, second, similar] });
@@ -164,4 +164,34 @@ for (const [label, expected] of [["Useful", "useful"], ["Not useful", "not_usefu
   await Promise.resolve();
   await Promise.resolve();
   assert.equal(calls.find(call => call.command === "attention_action").args.action, expected);
+}
+
+{
+  const root = { __WHATRUST_TEST: true, __WR_LANG: "en", dispatchEvent() {},
+    __TAURI__: { core: { invoke: async () => {} } } };
+  const document = { createElement: tag => new Element(tag), addEventListener() {} };
+  runInNewContext(readFileSync(new URL("./attention.js", import.meta.url), "utf8"), {
+    window: root, document, location: { origin: "https://web.whatsapp.com" }, setTimeout, clearTimeout, Event: class {},
+  });
+  const item = (id, chat, sender, time, title, snippet) => ({ id, state: "review", kind: "reply", title,
+    message: { chat_id: chat, chat_name: chat, msg_id: id, sender, msg_epoch: time, snippet } });
+  root.__whatrustAttentionApi.setSnapshot({ enabled: true, key_configured: true, items: [
+    item("old", "A", "Zoe", 1000, "Same message", "Same message"),
+    item("new", "A", "Amy", 3000, "A distinct title", "New message"),
+    item("middle", "B", "Bob", 2000, "Middle", "Middle message"),
+    item("long", "C", "Cat", 4000, "A long repeated excerpt", "A long repeated excerpt followed by the rest of the message"),
+  ] });
+  const slot = new Element("div"); slot.root = true;
+  root.__whatrustAttentionApi.mount(slot, { close() {}, toast() {}, activeChat: () => null });
+  const body = descendants(slot).find(node => node.className === "body");
+  const ids = () => body.children.map(section => descendants(section).find(node => node.getAttribute("data-attention-id"))?.getAttribute("data-attention-id"));
+  assert.deepEqual(ids(), ["long", "new", "middle", "old"], "newest first across chats by default");
+  assert.equal(descendants(slot).filter(node => node.textContent === "A long repeated excerpt").length, 0, "an excerpt repeated inside the message is not rendered twice");
+  assert.equal(descendants(slot).filter(node => node.textContent === "Same message").length, 1, "identical title and message appear once");
+  assert.ok(descendants(slot).some(node => node.textContent === "A distinct title"));
+  const select = descendants(slot).find(node => node.tag === "select");
+  select.value = "oldest"; select.handlers.change();
+  assert.deepEqual(ids(), ["old", "middle", "new", "long"]);
+  select.value = "sender"; select.handlers.change();
+  assert.deepEqual(ids(), ["new", "middle", "long", "old"]);
 }

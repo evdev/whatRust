@@ -559,6 +559,13 @@
     el("p", chat.name, dialog).className = "schedule-recipient";
     var form = el("form", undefined, dialog);
     form.noValidate = true;
+    var addressedMessage = existing ? existing.addressed_message : source && source.addressed_message;
+    if (addressedMessage) {
+      var linked = el("div", undefined, form);
+      linked.className = "schedule-source";
+      el("p", L("Mensagem vinculada:", "Linked message:") + " " + (addressedMessage.snippet || addressedMessage.msg_id), linked);
+      button(L("Remover vínculo", "Remove link"), function () { addressedMessage = null; linked.remove(); }, linked);
+    }
     var label = el("label", undefined, form), messageLabel = el("span", "", label);
     var area = el("textarea", undefined, label); area.value = text;
     var zone = existing ? existing.time_zone : Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -666,7 +673,7 @@
       // Freeze the form and payload during staging so a second selection cannot change bytes.
       var controls = Array.from(dialog.querySelectorAll("input,select,textarea,button")); controls.forEach(function (c) { c.disabled = true; });
       try {
-        var body = { id: existing ? existing.id : null, revision: existing ? existing.revision : null, chat_id: chat.id, chat_name: chat.name, text: sendFiles.length || retained.length ? "" : area.value, first_caption: retained.length && !voice ? area.value : null, local_at: localAt, time_zone: zone, repeat: unit.value ? { unit: unit.value, interval: n, end_date: ending.value === "date" ? until.value : null, max_sends: ending.value === "count" ? max : null } : null, stage_id: null, keep_attachment_ids: retained };
+        var body = { id: existing ? existing.id : null, revision: existing ? existing.revision : null, chat_id: chat.id, chat_name: chat.name, text: sendFiles.length || retained.length ? "" : area.value, first_caption: retained.length && !voice ? area.value : null, local_at: localAt, time_zone: zone, repeat: unit.value ? { unit: unit.value, interval: n, end_date: ending.value === "date" ? until.value : null, max_sends: ending.value === "count" ? max : null } : null, stage_id: null, keep_attachment_ids: retained, addressed_message: addressedMessage || null };
         if (sendFiles.length) { var cc = sendFiles.map(function (_, i) { return i === 0 ? area.value : captions[i] || ""; }); stage = await stageFiles(sendFiles.slice(), cc, voice, editorCurrent); body.stage_id = stage; }
         if (!editorCurrent()) throw new Error("schedule_editor_closed");
         await invoke("schedule_save", { input: body }); stage = null;
@@ -979,6 +986,15 @@
     refreshPending = true;
     setTimeout(function () { refreshPending = false; mount(); }, 100);
   }
+  root.__wrScheduleAddressMessage = function (message) {
+    if (root.__whatrustLocked || !message || !message.chat_id || !message.msg_id) return;
+    var chat = activeChat();
+    if (!chat || chat.id.replace(/@s\.whatsapp\.net$/, "@c.us") !== message.chat_id.replace(/@s\.whatsapp\.net$/, "@c.us")) return;
+    var linked = { msg_id: message.msg_id, msg_token: message.msg_token || "", chat_id: message.chat_id,
+      chat_name: message.chat_name || chat.name || "", sender: message.sender || "", snippet: message.snippet || "",
+      msg_timestamp: message.msg_timestamp || null, msg_epoch: message.msg_epoch || null, kind: message.kind || "other" };
+    openEditor(null, { chat: chat, text: "", files: [], captions: [], addressed_message: linked });
+  };
   root.__wrScheduleChanged = function () { scheduleMount(); refresh().catch(function () {}); };
   doc.addEventListener("change", captureFiles, true); doc.addEventListener("drop", captureFiles, true);
   doc.addEventListener("click", function (event) {

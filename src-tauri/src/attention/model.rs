@@ -872,6 +872,7 @@ pub(super) fn apply(
     apply_with_auto(c, batch, answers, provider, at, false)
 }
 
+#[cfg(test)]
 pub(super) fn apply_with_auto(
     c: &mut Chat,
     batch: &Batch,
@@ -879,6 +880,18 @@ pub(super) fn apply_with_auto(
     provider: Provider,
     at: u64,
     auto_clear: bool,
+) -> Result<(), String> {
+    apply_with_auto_excluding(c, batch, answers, provider, at, auto_clear, &[])
+}
+
+pub(super) fn apply_with_auto_excluding(
+    c: &mut Chat,
+    batch: &Batch,
+    answers: &BTreeMap<String, Answer>,
+    provider: Provider,
+    at: u64,
+    auto_clear: bool,
+    linked: &[TodoMessageRef],
 ) -> Result<(), String> {
     let (_, close) = threshold(provider);
     // A candidate must be evaluated against every subsequent batch. If it
@@ -916,7 +929,14 @@ pub(super) fn apply_with_auto(
             continue;
         }
         let answer = answers.get(&format!("work_{}", p.label));
-        let outcome = apply_passage(c, batch, index, answers, &mut created, provider, at)?;
+        let outcome = if linked
+            .iter()
+            .any(|source| todo::same_linked_message(source, &p.msg.message))
+        {
+            CheckOutcome::AlreadyTracked
+        } else {
+            apply_passage(c, batch, index, answers, &mut created, provider, at)?
+        };
         c.decisions.push(DecisionRecord {
             message_id: p.msg.message.msg_id.clone(),
             passage: p.text.clone(),

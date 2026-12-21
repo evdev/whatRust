@@ -3826,6 +3826,7 @@
     if (action === "reply-open") return L("Abrir em Respostas", "Open in Replies");
     if (action === "reply-clear") return L("Marcar como resolvida", "Mark cleared");
     if (action === "attention") return L("Marcar para atenção", "Mark as needs attention");
+    if (action === "schedule-address") return L("Agendar resposta…", "Schedule a response…");
     return L("Concluir tarefa", "Mark done");
   }
 
@@ -3860,6 +3861,7 @@
     if (extract && extract.msg_token && typeof root.__wrBookmarkAdd === "function") actions.push("bookmark");
     if (extract && (extract.kind === "text" || extract.kind === "voice" || extract.kind === "other")) actions.unshift("summarize", "translate");
     if (root.__wrAttention) actions.push("attention");
+    if (extract && extract.msg_id && typeof root.__wrScheduleAddressMessage === "function") actions.push("schedule-address");
     return actions.flatMap(function (action) {
       var isTaskAction = action === "open" || action === "complete";
       var isWatchAction = action === "reply-open" || action === "reply-clear";
@@ -3902,6 +3904,11 @@
     else if (action === "add") withExtract(extract, function (next) { addExtract(next, null); });
     else if (action === "remind") withExtract(extract, function (next) { addExtract(next, { remind: true }); });
     else if (action === "waiting" || action === "owe") withExtract(extract, function (next) { addWatch(next, action); });
+    else if (action === "schedule-address" && typeof root.__wrScheduleAddressMessage === "function") withExtract(extract, function (next) {
+      next.chat_id = chatForMark(next.chat_id, "") || null;
+      next.chat_name = next.chat_name || activeChatName();
+      root.__wrScheduleAddressMessage(next);
+    });
     else if (action === "attention" && root.__wrAttention) withExtract(extract, function (next) {
       next.chat_id = chatForMark(next.chat_id, "") || null;
       next.chat_name = next.chat_name || activeChatName();
