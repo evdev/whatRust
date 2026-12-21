@@ -104,6 +104,9 @@ pub(super) struct Helper {
     manager: Option<SessionManager>,
     manager_failure: Option<Instant>,
     sessions: HashMap<i32, (String, Session)>,
+    /// A pause whose effect had not landed when it was reported. It stays owned
+    /// so a short note cannot resume before the session is actually paused.
+    pending_pauses: std::collections::HashSet<i32>,
     next_id: i32,
     muted_sessions: mute::MuteControl,
     // This is dropped after the COM session objects on the same worker thread.
@@ -142,6 +145,7 @@ impl Helper {
             manager: None,
             manager_failure: None,
             sessions: HashMap::new(),
+            pending_pauses: std::collections::HashSet::new(),
             next_id: 0,
             muted_sessions: mute::MuteControl::default(),
             _apartment: apartment,
@@ -225,6 +229,29 @@ impl Helper {
     // objects returned by a second GetSessions call. WinRT does not promise
     // that separate enumerations return the same COM wrapper identities.
     pub fn list_for_targets(&mut self, targets: &[Target]) -> Result<Vec<Source>, String> {
+        // A pause reported as pending is re-checked here. Once the session is
+        // actually paused it is reported normally; until then it is reported as
+        // paused too, so restore owns it and plays it back instead of leaving a
+        // late pause with no owner.
+        let pending: Vec<i32> = self
+            .pending_pauses
+            .iter()
+            .copied()
+            .filter(|pid| {
+                targets
+                    .iter()
+                    .any(|target| target.pid == *pid && !mute::MuteControl::owns(target))
+            })
+            .collect();
+        for pid in &pending {
+            if let Some((_, session)) = self.sessions.get(pid) {
+                if state(session) == Some("Paused") {
+                    self.pending_pauses.remove(pid);
+                }
+            } else {
+                self.pending_pauses.remove(pid);
+            }
+        }
         let mut sources = Vec::new();
         for target in targets
             .iter()
@@ -246,11 +273,16 @@ impl Helper {
                     },
                 )
                 .map(|value| value.to_string_lossy());
+            let pending_pause = self.pending_pauses.contains(&target.pid);
             sources.push(Source {
                 pid: target.pid,
                 client_bundle: Some(client.clone()),
                 app_bundle: Some(client.to_ascii_lowercase()),
-                state: state(session).unwrap_or("Other").to_owned(),
+                state: if pending_pause {
+                    "Paused".into()
+                } else {
+                    state(session).unwrap_or("Other").to_owned()
+                },
                 title,
             });
         }
@@ -287,7 +319,10 @@ impl Helper {
             }
             let expected_before = if pause { "Playing" } else { "Paused" };
             let expected_after = if pause { "Paused" } else { "Playing" };
-            if state(session) != Some(expected_before) {
+            // A session whose pause had not landed yet is still owned by this
+            // interruption, so it is played back even though it reads Playing.
+            let still_owned = self.pending_pauses.contains(&target.pid);
+            if state(session) != Some(expected_before) && !(pause == false && still_owned) {
                 results.push(CommandResult {
                     pid: target.pid,
                     outcome: "skipped".into(),
@@ -310,6 +345,14 @@ impl Helper {
                 std::thread::sleep(Duration::from_millis(20));
             }
             let after = state(session);
+            if pause && attempted && after != Some(expected_after) {
+                self.pending_pauses.insert(target.pid);
+            }
+            if !pause {
+                // A played-back session is no longer owned, whether or not the
+                // play had landed when this call returned.
+                self.pending_pauses.remove(&target.pid);
+            }
             results.push(CommandResult {
                 pid: target.pid,
                 outcome: if attempted && after == Some(expected_after) {

@@ -306,6 +306,11 @@ function setActionPending(pending) {
   markReadButton.disabled = pending;
   sendButton.disabled = pending;
   document.getElementById("react").disabled = pending;
+  // Closing the window while a reply is in flight would leave the user with a
+  // send whose outcome they cannot see. The native close button is blocked the
+  // same way on the Rust side.
+  const close = document.getElementById("close");
+  if (close) close.disabled = pending;
   updateEmojiAvailability();
 }
 
@@ -518,6 +523,9 @@ async function payload() {
 async function send(event) {
   event.preventDefault();
   if (sendButton.disabled) return;
+  // Capture the message on screen now. A new alert can replace the card while
+  // a voice note is being decoded, and the reply must stay on this message.
+  const target = currentMessage;
   setActionPending(true);
   showError("");
   const text = document.getElementById("text");
@@ -525,7 +533,7 @@ async function send(event) {
     if (recorder && recorder.state === "recording") await finishRecording();
     const body = await payload();
     if (body.kind === "text" && !body.text) throw new Error("Write a reply.");
-    await invoke("mention_reply", body);
+    await invoke("mention_reply", { ...body, targetMsgId: target });
   } catch (error) {
     showError(String(error?.message || error));
     setActionPending(false);

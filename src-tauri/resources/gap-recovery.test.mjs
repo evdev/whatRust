@@ -654,6 +654,41 @@ test("overlapping recovery remembers reported IDs across a reload and retains ol
   assert.deepEqual(JSON.parse(f.storage.get("__wr_gap:111@c.us")).reported, {}, "reported IDs are cleared when recovery finishes");
 });
 
+test("a provisional chat without a timestamp does not move the watermark to now", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  // The unread count grew, but the chat carries no message timestamp and its
+  // history is not in the store yet.
+  f.unread(2);
+  f.root.WPP.chat.list = async () => [{ id: "111@c.us", t: 0, unreadCount: 2, formattedTitle: "Ana" }];
+  f.read(() => Promise.resolve([]));
+  f.report(async args => { f.reports.push(args); });
+  await f.root.__wrGapSweep();
+  f.advance(121_000);
+  await f.root.__wrGapSweep();
+  await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 1);
+  assert.equal(f.reports[0].chats[0].count, 2, "the growth is still reported");
+  assert.equal(f.root.__wrGapInspect().watermark, WATERMARK,
+    "an unread chat with no timestamp must not move the watermark to now");
+});
+
+test("a provisional chat is named before chats whose messages were read", async () => {
+  const f = reconnectFixture();
+  await new Promise(resolve => setImmediate(resolve));
+  f.root.__wrGapMark();
+  f.history(WATERMARK + 5000, [msg(WATERMARK + 5000, "Ana")]);
+  f.unread(1);
+  f.report(async args => { f.reports.push(args); });
+  await f.root.__wrGapSweep();
+  f.advance(46_000); await f.root.__wrGapSweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(f.reports.length, 1);
+  assert.equal(f.reports[0].chats[0].count, 1);
+});
+
 test("overlapping provisional reports count only new unread growth", async () => {
   const f = reconnectFixture();
   await new Promise(resolve => setImmediate(resolve));

@@ -260,25 +260,21 @@ impl Coordinator {
     }
 
     /// Remove a closed view while preserving interruptions in other views.
-    /// Return true only when the final source was abandoned and cancellation
-    /// must also release any platform-owned mutes.
-    fn abandon_view(&mut self, view: &str) -> bool {
-        let Some(state) = self
+    /// Return the effects to run only when the final source was abandoned and
+    /// cancellation must also release any platform-owned mutes and play back
+    /// the players this interruption paused.
+    fn abandon_view(&mut self, view: &str) -> Option<Vec<Effect>> {
+        let state = self
             .current
-            .and_then(|generation| self.generations.get_mut(&generation))
-        else {
-            return false;
-        };
+            .and_then(|generation| self.generations.get_mut(&generation))?;
         let previous = state.sources.len();
         state.sources.retain(|source| source.view != view);
         state.paused_voices.retain(|source| source.view != view);
         if state.sources.len() == previous || !state.sources.is_empty() {
-            return false;
+            return None;
         }
-        self.cancel();
-        true
+        Some(self.cancel())
     }
-
     fn contains(&self, source: &Source) -> bool {
         self.current
             .and_then(|generation| self.generations.get(&generation))
@@ -382,16 +378,27 @@ impl Coordinator {
         self.finish_if_ready(generation)
     }
 
-    /// An abandoned view, disabled setting, or app exit drops pending resumes.
-    pub fn cancel(&mut self) {
+    /// An abandoned view, disabled setting, or app exit must not leave other
+    /// apps paused. Every player this interruption paused is handed back as a
+    /// resume effect; the worker plays them before the helper is dropped.
+    pub fn cancel(&mut self) -> Vec<Effect> {
         self.current = None;
+        let mut paused = Vec::new();
         for interruption in self.generations.values_mut() {
             interruption.cancelled = true;
             interruption.ended = true;
-            interruption.paused.clear();
+            paused.extend(interruption.paused.drain());
         }
         self.generations
             .retain(|_, state| !state.pending.is_empty());
+        if paused.is_empty() {
+            return Vec::new();
+        }
+        // The generation is only a tag here; resume does not need a live one.
+        vec![Effect::Resume {
+            generation: Generation(0),
+            players: paused,
+        }]
     }
 
     fn finish_if_ready(&mut self, generation: Generation) -> Vec<Effect> {
@@ -506,7 +513,7 @@ mod tests {
         c.snapshot(generation, vec![player("music")]);
         c.pause_result(generation, player("music"), true);
         assert!(c.begin(video.clone()).is_none());
-        assert!(!c.abandon_view("account-one"));
+        assert!(c.abandon_view("account-one").is_none());
         assert_eq!(
             c.end(&video),
             vec![Effect::Resume {
@@ -636,13 +643,36 @@ mod tests {
     }
 
     #[test]
-    fn abandoning_the_only_view_cancels_its_pending_resume() {
+    fn abandoning_the_only_view_resumes_what_it_paused() {
         let mut c = Coordinator::default();
         let generation = start(&mut c, "voice");
         c.snapshot(generation, vec![player("music")]);
         c.pause_result(generation, player("music"), true);
-        assert!(c.abandon_view("account"));
+        // The abandoned view must not leave the other app paused.
+        let effects = c.abandon_view("account").unwrap();
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Resume { players, .. }] if players == &vec![player("music")]
+        ));
         assert!(c.end(&source("voice")).is_empty());
+    }
+
+    #[test]
+    fn turning_the_feature_off_resumes_what_it_paused() {
+        let mut c = Coordinator::default();
+        let generation = start(&mut c, "voice");
+        c.snapshot(generation, vec![player("music")]);
+        c.pause_result(generation, player("music"), true);
+        // Settings save and lock both cancel; neither may strand a pause.
+        let effects = c.cancel();
+        assert!(matches!(
+            effects.as_slice(),
+            [Effect::Resume { players, .. }] if players == &vec![player("music")]
+        ));
+        assert!(
+            c.cancel().is_empty(),
+            "a second cancel has nothing left to resume"
+        );
     }
 
     #[test]

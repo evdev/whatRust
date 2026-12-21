@@ -533,7 +533,10 @@
       chat_name: chat.name || "",
       count: Math.min(count, LIMITS.maxCounted),
       senders: [],
-      latest_at: chat.latest || Date.now(),
+      // Never invent "now" here. This chat's messages were not read, so a
+      // made-up time would name it as the newest chat and move the watermark
+      // past messages that are still arriving with real, older timestamps.
+      latest_at: Number(chat.latest) || 0,
       certain: false,
       message_ids: [],
       unread: chat.unread,
@@ -558,7 +561,10 @@
     var rows = [];
     for (var id in found) if (found[id]) rows.push(found[id]);
     rows.sort(function (a, b) {
-      return b.latest_at - a.latest_at;
+      // A chat whose count grew is named first: it is what the user most needs
+      // to see. Chats whose messages were actually read keep their time order.
+      if (a.certain !== b.certain) return a.certain ? 1 : -1;
+      return (b.latest_at || 0) - (a.latest_at || 0);
     });
     return rows;
   }

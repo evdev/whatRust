@@ -500,7 +500,11 @@
       var named = sender.length > 1 && head.indexOf(sender) !== -1;
       var inChat = chat.length > 1 && head.indexOf(chat) !== -1;
       var key = fold(row.key);
-      if (key && text.indexOf(key) !== -1 && (key.length >= 8 || named || inChat)) hit = true;
+      // The toast must name this sender or chat, and its body must be this
+      // message. WhatsApp may shorten the preview, so a prefix counts too;
+      // a long body alone must not swallow another chat's notification.
+      if (key && (named || inChat)
+          && (text.indexOf(key) !== -1 || (text && key.indexOf(text) === 0))) hit = true;
       // A picture's ordinary notification may quote the caption, say "Foto",
       // or carry only a duration. A later text from the same person is left
       // alone, because that popup is for the picture.
@@ -843,6 +847,10 @@
       }
       send = requirePending().then(function () {
         if (!mentionSessionMatches(identity, wpp)) throw new Error("identity_changed");
+        // From here WhatsApp may apply the reaction. A later failure must not
+        // read as "nothing happened", because retrying the same emoji would
+        // toggle the reaction off.
+        submitted = true;
         return wpp.chat.sendReactionToMessage(msgId, text);
       }).then(function (result) {
         // wa-js resolves even when WhatsApp returns a failure code.
@@ -970,8 +978,10 @@
     }).catch(function (err) {
       var code = (err && (err.code || err.name)) || "send_failed";
       try { invoke("dlog", { msg: ("mention: send failed " + String(code)).slice(0, 180) }); } catch (e) {}
-      finish(false, submitted && kind !== "reaction"
-        ? "Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente."
+      finish(false, submitted
+        ? (kind === "reaction"
+          ? "Não foi possível confirmar a reação. Confira a conversa antes de tentar novamente."
+          : "Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente.")
         : "Não foi possível enviar.");
     });
   };
@@ -1150,7 +1160,14 @@
   root.__whatrustMentionFilter = function (token, rows, identity) {
     var dropIds = [];
     if (!identity || typeof root.__wrScheduleIdentity !== "function" || root.__wrScheduleIdentity() !== identity) {
-      invoke("mention_filter", { token: token, dropIds: [] }).catch(function () {});
+      // This page is a different login, so it cannot vouch for these alerts.
+      // Showing them would put the previous login's messages on screen, where
+      // they cannot even be answered. Drop all of them instead.
+      for (var j = 0; j < (rows || []).length; j++) {
+        var parked = rows[j] || {};
+        if (parked.msgId) dropIds.push(String(parked.msgId));
+      }
+      invoke("mention_filter", { token: token, dropIds: dropIds }).catch(function () {});
       return;
     }
     for (var i = 0; i < (rows || []).length; i++) {

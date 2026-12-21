@@ -202,11 +202,14 @@ fn lock_on_main(app: &AppHandle, prompt: bool) {
         }
         return;
     }
+    // The page has to learn it is locked before popup waiters are failed and
+    // their windows destroyed. A send already handed to WhatsApp then reports
+    // "could not confirm" instead of a hard failure that invites a duplicate.
+    sync_scheduled_lock(app, true);
     crate::notify::on_lock(app);
     crate::todo::on_lock(app);
     crate::attention::on_lock(app);
     crate::mention::on_lock(app);
-    sync_scheduled_lock(app, true);
     for (label, view) in app.webviews() {
         if label.starts_with("wa-") {
             let _ = view.eval("window.__whatrustCloseTranscriptSearch?.()");

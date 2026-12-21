@@ -13,7 +13,7 @@
 //! chosen in Settings → Network. An explicit feed override can use other URLs.
 
 use crate::i18n::{tr, trf};
-use crate::updater::{self, Kind, Method, Outcome, Relaunch, Release, Staged};
+use crate::updater::{self, AssetKind, Kind, Method, Outcome, Relaunch, Release, Staged};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,6 +37,21 @@ struct Persisted {
     last_check_ms: i64,
     /// the newest version the user was already told about
     notified: String,
+    /// A verified update waiting for "Restart and install". Kept on disk so a
+    /// quit, crash, or logout does not silently discard a downloaded update.
+    staged: Option<PersistedStaged>,
+}
+
+/// The on-disk form of a staged update. The path is re-hashed before it is
+/// used, so a file swapped on disk cannot be installed unverified.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedStaged {
+    path: String,
+    name: String,
+    kind: String,
+    cleanup: Option<String>,
+    version: String,
+    release: String,
 }
 
 fn state_path(app: &AppHandle) -> Option<std::path::PathBuf> {
@@ -76,6 +91,70 @@ fn edit_persisted_at<R>(
         let _ = crate::jsonfile::save(p, &state);
     }
     result
+}
+
+/// Remember a verified update so it survives a quit or crash before install.
+fn remember_staged(app: &AppHandle, staged: &Staged, rel: &Release) {
+    let record = PersistedStaged {
+        path: staged.path.display().to_string(),
+        name: staged.name.clone(),
+        kind: staged.kind.id().to_string(),
+        cleanup: staged.cleanup.as_ref().map(|p| p.display().to_string()),
+        version: rel.version.to_string(),
+        release: serde_json::to_string(rel).unwrap_or_default(),
+    };
+    edit_persisted_at(state_path(app).as_deref(), |state| {
+        state.staged = Some(record);
+    });
+}
+
+fn forget_staged(app: &AppHandle) {
+    edit_persisted_at(state_path(app).as_deref(), |state| {
+        state.staged = None;
+    });
+}
+
+/// Restore a staged update recorded by a previous run. The file is re-hashed
+/// against the release's `SHA256SUMS` before it is offered again, and a record
+/// whose file is gone or fails the hash is discarded.
+fn restore_staged(app: &AppHandle) {
+    let persisted = load_persisted(app);
+    let Some(record) = persisted.staged else {
+        return;
+    };
+    let keep = (|| {
+        let kind = AssetKind::from_id(&record.kind)?;
+        let rel: Release = serde_json::from_str(&record.release).ok()?;
+        let path = std::path::PathBuf::from(&record.path);
+        if !path.is_file() || !updater::verify_staged(&rel, &path, kind) {
+            return None;
+        }
+        Some((kind, rel, path))
+    })();
+    let Some((kind, rel, path)) = keep else {
+        // The download is unusable now; drop the record and the leftover file.
+        let staged = Staged {
+            path: std::path::PathBuf::from(&record.path),
+            name: record.name.clone(),
+            kind: AssetKind::from_id(&record.kind).unwrap_or(AssetKind::MacTar),
+            cleanup: record.cleanup.as_ref().map(std::path::PathBuf::from),
+        };
+        staged.discard();
+        forget_staged(app);
+        return;
+    };
+    let staged = Staged {
+        path,
+        name: record.name,
+        kind,
+        cleanup: record.cleanup.map(std::path::PathBuf::from),
+    };
+    set(|s| {
+        s.state = "staged";
+        s.staged = Some(staged);
+        s.latest = Some(rel);
+    });
+    publish(app);
 }
 
 fn now_ms() -> i64 {
@@ -474,6 +553,7 @@ fn run_install(app: &AppHandle, intent: InstallIntent) {
     // Replacing a running macOS bundle can disconnect AppKit services from the
     // process. Keep the verified archive staged until the user can restart.
     if wait_for_restart(auto, m, staged.kind) {
+        remember_staged(app, &staged, &rel);
         set(|s| {
             s.state = "staged";
             s.staged = Some(staged);
@@ -491,6 +571,9 @@ fn run_install(app: &AppHandle, intent: InstallIntent) {
 }
 
 fn apply_staged(app: &AppHandle, rel: &Release, staged: Staged, auto: bool) {
+    // The staged record is consumed by this install; a leftover entry would be
+    // restored after a restart and offer an update that was already applied.
+    forget_staged(app);
     // `Env::current().exe` survives a package upgrade replacing the file (" (deleted)" is stripped).
     let ctx = updater::ApplyCtx::current(downloads_dir(app), updater::Env::current().exe);
     set(|s| s.state = "installing");
@@ -662,6 +745,9 @@ fn background_result(
 pub fn start(app: &AppHandle) {
     updater::clean_stale();
     method(); // decide while the executable is still the one we started from
+              // A verified update downloaded by a previous run is offered again instead
+              // of being lost when that run quit before installing it.
+    restore_staged(app);
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("update-check".into())

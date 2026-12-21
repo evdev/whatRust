@@ -124,6 +124,14 @@ pub(super) struct BrowserScan(
     )>,
 );
 
+/// The answer a shared probe will publish, or `None` while it is still running.
+type ProbeAnswer = std::sync::Arc<std::sync::Mutex<Option<Option<Value>>>>;
+
+/// A read-only probe that is still waiting for the user's Automation answer.
+/// It is shared so the next scan does not open a second prompt while the first
+/// dialog is still on screen.
+static PROBE: std::sync::Mutex<Option<ProbeAnswer>> = std::sync::Mutex::new(None);
+
 /// Keep the worker responsive if a browser is unavailable or holds an Apple
 /// Event. Read stdout concurrently so a long response cannot fill the pipe.
 fn run(request: Value) -> Option<Value> {
@@ -155,24 +163,48 @@ fn run(request: Value) -> Option<Value> {
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(20)),
             Ok(None) if may_request_permission => {
                 // A first Automation prompt can take longer than the worker's
-                // deadline. Leave the read-only probe alive briefly so the
-                // user can answer; never detach a pause or play command.
+                // deadline. Leave the read-only probe alive so the user can
+                // answer, and let the next scan reuse that answer instead of
+                // opening a second prompt while this one is still up.
+                let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+                {
+                    let mut probe = PROBE.lock().unwrap_or_else(|err| err.into_inner());
+                    *probe = Some(slot.clone());
+                }
                 std::thread::spawn(move || {
                     let deadline = Instant::now() + Duration::from_secs(30);
+                    let mut answer = None;
                     loop {
                         match child.try_wait() {
-                            Ok(Some(_)) => break,
+                            Ok(Some(status)) => {
+                                if status.success() {
+                                    answer = reader.join().ok().and_then(|bytes| {
+                                        serde_json::from_slice::<Value>(&bytes).ok()
+                                    });
+                                }
+                                break;
+                            }
                             Ok(None) if Instant::now() < deadline => {
                                 std::thread::sleep(Duration::from_millis(100));
                             }
                             _ => {
                                 let _ = child.kill();
                                 let _ = child.wait();
+                                let _ = reader.join();
                                 break;
                             }
                         }
                     }
-                    let _ = reader.join();
+                    if let Ok(mut slot) = slot.lock() {
+                        *slot = Some(answer);
+                    }
+                    let mut probe = PROBE.lock().unwrap_or_else(|err| err.into_inner());
+                    if probe
+                        .as_ref()
+                        .is_some_and(|current| std::sync::Arc::ptr_eq(current, &slot))
+                    {
+                        *probe = None;
+                    }
                 });
                 return None;
             }
@@ -197,7 +229,21 @@ impl BrowserControl {
 
     pub fn start_scan(&self, candidates: &[String]) -> BrowserScan {
         let mut scans = Vec::new();
+        // A probe still waiting for the user's Automation answer is shared with
+        // this scan. Do not open a second prompt beside it, and do not start a
+        // new probe for that browser until it settles.
+        let waiting = PROBE.lock().unwrap_or_else(|err| err.into_inner()).clone();
+        if let Some(slot) = &waiting {
+            if let Ok(settled) = slot.lock() {
+                if let Some(answer) = settled.clone() {
+                    scans.push(("probe", "", std::thread::spawn(move || answer)));
+                }
+            }
+        }
         for &(browser, bundle) in BROWSERS {
+            if waiting.is_some() {
+                continue;
+            }
             let needs_scan = candidates.iter().any(|value| value == bundle)
                 || self
                     .records
@@ -207,7 +253,9 @@ impl BrowserControl {
                 || self
                     .failures
                     .get(browser)
-                    .is_some_and(|time| time.elapsed() < Duration::from_secs(15))
+                    // Longer than the 30 second probe grace, so an unanswered
+                    // prompt is not retried while it is still up.
+                    .is_some_and(|time| time.elapsed() < Duration::from_secs(45))
             {
                 continue;
             }
@@ -224,13 +272,27 @@ impl BrowserControl {
         let mut sources = Vec::new();
         for (browser, bundle, task) in scan.0 {
             let reply = task.join().ok().flatten();
+            // A shared probe answer carries the browser it belongs to.
+            let browser_name = reply
+                .as_ref()
+                .and_then(|value| value.get("browser").and_then(Value::as_str))
+                .unwrap_or(browser);
+            let browser = BROWSERS
+                .iter()
+                .map(|&(name, _)| name)
+                .find(|name| *name == browser_name)
+                .unwrap_or(browser);
             let Some(reply) =
                 reply.filter(|value| value.get("ok").and_then(Value::as_bool) == Some(true))
             else {
-                self.failures.insert(browser, Instant::now());
+                if !browser.is_empty() {
+                    self.failures.insert(browser, Instant::now());
+                }
                 continue;
             };
-            self.failures.remove(browser);
+            if !browser.is_empty() {
+                self.failures.remove(browser);
+            }
             let Ok(items) = serde_json::from_value::<Vec<Media>>(
                 reply.get("media").cloned().unwrap_or_default(),
             ) else {
@@ -288,8 +350,14 @@ impl BrowserControl {
                     title: None,
                 });
             }
-            self.records
-                .retain(|token, record| record.browser != browser || seen.contains(token));
+            self.records.retain(|token, record| {
+                record.browser != browser
+                    || seen.contains(token)
+                    // A managed element this scan did not return may have been
+                    // behind an unresponsive page. Keep it so the resume pass
+                    // can still try `play()` instead of forgetting the pause.
+                    || record.managed
+            });
         }
         sources
     }
@@ -308,13 +376,9 @@ impl BrowserControl {
             if let Some(record) = self.records.get_mut(&target.client_bundle) {
                 record.managed = true;
             }
-        } else if success
-            || pause
-            || !self
-                .records
-                .get(&target.client_bundle)
-                .is_some_and(|record| record.media.kind == "tab" && record.managed)
-        {
+        } else if success || pause {
+            // A confirmed resume, or a failed pause, ends the record. A failed
+            // resume keeps it so a later pass can try `play()` again.
             self.records.remove(&target.client_bundle);
         }
         CommandResult {

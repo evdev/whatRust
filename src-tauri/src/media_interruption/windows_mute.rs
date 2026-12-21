@@ -244,6 +244,9 @@ impl MuteControl {
                 if ok {
                     record.owned = false;
                 }
+                // A failed unmute keeps `owned` so this control is tried again
+                // on the next resume, cancel, or shutdown instead of leaving the
+                // session muted for the rest of the session.
                 ok
             } else {
                 false

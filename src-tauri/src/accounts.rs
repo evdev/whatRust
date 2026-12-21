@@ -216,9 +216,10 @@ pub fn delete_profile(app: &AppHandle, id: &str) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 pub fn delete_profile(app: &AppHandle, id: &str) -> Result<(), String> {
-    // macOS uses data_store_identifier; the system owns the store. No-op.
-    let _ = (app, id);
-    Ok(())
+    // The login lives in that account's WKWebsiteDataStore, which the system
+    // owns. It can only be cleared through a webview bound to it, so removal
+    // opens a hidden window on that store when none is open.
+    crate::window::clear_account_data_store(app, id)
 }
 
 // ---------------------------------------------------------------------------

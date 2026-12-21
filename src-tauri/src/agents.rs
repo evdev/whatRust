@@ -193,40 +193,37 @@ pub fn callback_line(port: u16, token: &str) -> String {
     format!("CALLBACK http://127.0.0.1:{port}/{token}")
 }
 
-/// The callback address is the first line, then the messages that need an
-/// answer, then as much of the rules and recent history as fit. Older history
-/// and voice-note archives are what get left out.
+/// The callback address and the rules come first, then the messages that need
+/// an answer, then as much recent history as fits. The rules and the callback
+/// instruction are above the untrusted text, so a message cannot ask the agent
+/// to ignore them. Older history and voice-note archives are what get left out.
 pub fn grok_context(callback: &str, system: &str, user: &str) -> String {
     let incoming = tagged(user, "incoming_messages").unwrap_or("");
     let history = tagged(user, "chat_history").unwrap_or("");
-    let contact = user
-        .lines()
-        .find(|line| line.starts_with("Contact:"))
-        .unwrap_or("");
+    let contact = tagged(user, "contact_name").unwrap_or("");
     let preface = format!(
-        "{callback}\nPOST one JSON object, and nothing else, to that CALLBACK address from this computer. Content-Type: application/json. Do not message anyone.\n\n{contact}\n<incoming_messages>\n"
+        "{callback}\nPOST one JSON object, and nothing else, to that CALLBACK address from this computer. Content-Type: application/json. Do not message anyone.\n\n"
     );
-    let close_incoming = "\n</incoming_messages>\n\n";
+    let rules = head_str(system, 4_500);
+    let head = format!("{preface}{rules}\n\n<contact_name>\n");
+    let close_contact = "\n</contact_name>\n<incoming_messages>\n";
+    let contact = tail_str(contact.trim(), 200);
     let incoming = tail_str(
         incoming,
         GROK_CONTEXT_CAP
-            .saturating_sub(preface.len() + close_incoming.len())
+            .saturating_sub(head.len() + close_contact.len() + contact.len())
             .min(4_000),
     );
     let mut out = String::with_capacity(GROK_CONTEXT_CAP);
-    out.push_str(&preface);
+    out.push_str(&head);
+    out.push_str(contact);
+    out.push_str(close_contact);
     out.push_str(incoming);
-    out.push_str(close_incoming);
+    out.push_str("\n</incoming_messages>\n");
     let room = GROK_CONTEXT_CAP.saturating_sub(out.len());
     let wrap = "\n\n<chat_history>\n\n</chat_history>\n";
-    let rules_room = room.saturating_sub(wrap.len());
-    let rules = head_str(system, rules_room.min(4_500));
-    let history = tail_str(
-        history,
-        room.saturating_sub(rules.len()).saturating_sub(wrap.len()),
-    );
-    out.push_str(rules);
-    out.push_str("\n\n<chat_history>\n");
+    let history = tail_str(history, room.saturating_sub(wrap.len()));
+    out.push_str("\n<chat_history>\n");
     out.push_str(history);
     out.push_str("\n</chat_history>\n");
     if out.len() > GROK_CONTEXT_CAP {

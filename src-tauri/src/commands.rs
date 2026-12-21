@@ -129,6 +129,11 @@ pub fn set_unread(
     if crate::integration::remote(&window).is_err() {
         return;
     }
+    // A locked app keeps the WhatsApp pages running. Their unread counts and
+    // account names must not reach the tray, which is visible without unlocking.
+    if !crate::lock::is_unlocked(&app) {
+        return;
+    }
     let count = crate::unread::parse_unread(&title);
     // A menu-bar panel carries its account's own `wa-<id>` label, so the
     // count is attributed to that account.

@@ -1925,6 +1925,25 @@ fn extract_object(text: &str) -> Option<String> {
     Some(slice.to_string())
 }
 
+/// A decision only when the whole answer (fences removed) is one JSON object.
+/// `extract_object` would accept an object quoted inside a longer answer, which
+/// lets text a contact wrote become the reply.
+pub fn whole_decision(raw: &str) -> Option<String> {
+    let text = raw.trim();
+    let text = text
+        .strip_prefix("```json")
+        .or_else(|| text.strip_prefix("```"))
+        .unwrap_or(text)
+        .trim();
+    let text = text.strip_suffix("```").unwrap_or(text).trim();
+    if !text.starts_with('{') || !text.ends_with('}') {
+        return None;
+    }
+    let value: Value = serde_json::from_str(text).ok()?;
+    value.get("action")?;
+    Some(text.to_string())
+}
+
 fn help_is_known(program: &std::path::Path, backend: CliBackend) -> bool {
     help_cache()
         .iter()

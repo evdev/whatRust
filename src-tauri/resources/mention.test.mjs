@@ -737,8 +737,12 @@ assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "requ
 bridge.WPP.chat.sendReactionToMessage = async () => { throw new Error("unavailable"); };
 bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-3", "reaction", "request-2");
 await new Promise((resolve) => setImmediate(resolve));
-assert(JSON.stringify(sentResults.at(-1)) === JSON.stringify(["mention-3", "request-2", false, true]),
+assert(sentResults.at(-1)?.[0] === "mention-3" && sentResults.at(-1)?.[1] === "request-2" && !sentResults.at(-1)?.[2],
   "a rejected reaction reports failure to the popup");
+// WhatsApp was already asked to apply the reaction, so the popup must not be
+// told that nothing happened: retrying the same emoji would toggle it off.
+assert(/confirmar a reação/.test(sentErrors.at(-1) || ""),
+  "a reaction that reached WhatsApp reports an unconfirmed result");
 bridge.WPP.chat.sendReactionToMessage = async () => ({ sendMsgResult: "ERROR" });
 bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "👍", "mention-3", "reaction", "request-3");
 await new Promise((resolve) => setImmediate(resolve));
@@ -968,8 +972,9 @@ assert(isolated.some(([cmd, args]) => cmd === "mention_sent" && !args.ok)
   "wrong-login actions fail their original requests without closing the popup");
 bridge.__whatrustMentionFilter("wrong-login-filter", [{ chatId: "1@c.us", msgId: "old" }], "9999@c.us");
 await new Promise(resolve => setImmediate(resolve));
-assert(isolated.some(([cmd, args]) => cmd === "mention_filter" && args.token === "wrong-login-filter" && args.dropIds.length === 0),
-  "a different login cannot filter parked alerts as read");
+assert(isolated.some(([cmd, args]) => cmd === "mention_filter" && args.token === "wrong-login-filter"
+    && args.dropIds.length === 1 && args.dropIds[0] === "old"),
+  "a different login drops parked alerts instead of vouching for them");
 let finishDownload;
 bridge.WPP.chat.downloadMedia = () => new Promise(resolve => { finishDownload = resolve; });
 const pendingVideo = directMentionVideo("old-video", "mention-3", "switched-during-video", "1555@c.us");

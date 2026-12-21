@@ -567,7 +567,9 @@ pub fn run() {
             }
 
             // Backfill a persisted store_uuid for any non-default account missing one
-            // (older state predating multi-account). Save only if something changed.
+            // (older state predating multi-account). The identifier must be on disk
+            // before a webview opens on it: a generated-but-unsaved UUID is a store
+            // the next launch would never find, stranding that login.
             let mut changed = false;
             for a in f.accounts.iter_mut() {
                 if a.id != "default" && a.store_uuid.is_none() {
@@ -576,7 +578,7 @@ pub fn run() {
                 }
             }
             if changed {
-                let _ = accounts::save(handle, &f);
+                accounts::save(handle, &f)?;
             }
 
             // App lock: decide the initial state and whether to start hidden.

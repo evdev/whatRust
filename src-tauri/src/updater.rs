@@ -26,6 +26,7 @@
 
 use crate::i18n::{tr, trf};
 use semver::Version;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
@@ -255,6 +256,34 @@ pub enum AssetKind {
     MacDmg,
 }
 
+impl AssetKind {
+    /// Stable name for the persisted staged-update record.
+    pub fn id(self) -> &'static str {
+        match self {
+            AssetKind::AppImage => "appimage",
+            AssetKind::Deb => "deb",
+            AssetKind::Flatpak => "flatpak",
+            AssetKind::Nsis => "nsis",
+            AssetKind::Msi => "msi",
+            AssetKind::MacTar => "mac-tar",
+            AssetKind::MacDmg => "mac-dmg",
+        }
+    }
+
+    pub fn from_id(value: &str) -> Option<AssetKind> {
+        Some(match value {
+            "appimage" => AssetKind::AppImage,
+            "deb" => AssetKind::Deb,
+            "flatpak" => AssetKind::Flatpak,
+            "nsis" => AssetKind::Nsis,
+            "msi" => AssetKind::Msi,
+            "mac-tar" => AssetKind::MacTar,
+            "mac-dmg" => AssetKind::MacDmg,
+            _ => return None,
+        })
+    }
+}
+
 impl Method {
     pub fn id(&self) -> &'static str {
         match self {
@@ -325,14 +354,14 @@ impl Method {
 
 // ---- releases -------------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Asset {
     pub name: String,
     pub url: String,
     pub size: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Release {
     pub version: Version,
     pub name: String,
@@ -563,6 +592,47 @@ pub fn fetch_latest(net: &Net) -> Res<Release> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Re-check a staged file against the release's `SHA256SUMS`. Used when a
+/// staged update is restored from disk after a restart, so a file swapped on
+/// disk between runs is never installed.
+pub fn verify_staged(release: &Release, path: &Path, kind: AssetKind) -> bool {
+    let (_, overridden) = feed();
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    // The recorded file name must be an asset this release actually publishes
+    // for this kind, so a restored path cannot point at something else.
+    let listed = release.assets.iter().any(|asset| {
+        asset.name == name && safe_asset_name(&asset.name) && asset_matches_kind(&asset.name, kind)
+    });
+    if !listed {
+        return false;
+    }
+    let net = Net::default();
+    let Ok(want) = expected_checksum(&net, release, name, overridden) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return false;
+    };
+    hex(&Sha256::digest(&bytes)).eq_ignore_ascii_case(&want)
+}
+
+/// Whether an asset file name is of `kind`, independent of the CPU arch.
+fn asset_matches_kind(name: &str, kind: AssetKind) -> bool {
+    let n = name.to_ascii_lowercase();
+    let suffix = match kind {
+        AssetKind::AppImage => ".appimage",
+        AssetKind::Deb => ".deb",
+        AssetKind::Flatpak => ".flatpak",
+        AssetKind::Nsis => "-setup.exe",
+        AssetKind::Msi => ".msi",
+        AssetKind::MacTar => ".app.tar.gz",
+        AssetKind::MacDmg => ".dmg",
+    };
+    n.starts_with("whatrust") && n.ends_with(suffix)
 }
 
 /// Download `url` into `dest` (created new), returning the SHA-256 of what was

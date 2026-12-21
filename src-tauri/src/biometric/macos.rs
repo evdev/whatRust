@@ -33,9 +33,11 @@ pub fn authenticate(_app: &tauri::AppHandle, reason: &str) -> Result<bool, Strin
     );
 
     unsafe {
-        // DeviceOwnerAuthentication = Touch ID OR the login password as fallback.
+        // DeviceOwnerAuthenticationWithBiometrics, the same policy `availability`
+        // checks. DeviceOwnerAuthentication would also accept the Mac login
+        // password, which is not the app-lock password the button promises.
         ctx.evaluatePolicy_localizedReason_reply(
-            LAPolicy::DeviceOwnerAuthentication,
+            LAPolicy::DeviceOwnerAuthenticationWithBiometrics,
             &ns_reason,
             &block,
         );

@@ -1655,7 +1655,12 @@
       if (root.WPP === wpp && currentIdentity() === identity && identityReady()) {
         var pausedRow = rowFor(chatId);
         selfPausedAt[pausedRow && pausedRow.id || chatId] = {};
-        await invoke("autoreply_send_state", Object.assign({}, claim, { action: "uncertain" })).catch(function () {});
+        // The message may have been delivered. Record what this turn answered
+        // so resuming does not send a second reply for the same message and a
+        // canned turn still starts its two-hour interval.
+        rememberAnswered(chatId, pendingMsgs, 600000, true);
+        await invoke("autoreply_send_state", Object.assign({}, claim, { action: "uncertain",
+          incoming_tokens: (pendingMsgs || []).map(function (msg) { return msg.msg_token || messageToken(msg.id); }) })).catch(function () {});
       }
       throw new Error("delivery_uncertain");
     } finally {

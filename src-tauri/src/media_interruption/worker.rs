@@ -90,6 +90,11 @@ fn begin_if_current(
 }
 
 /// Wait for temporary platform mutes to be released before the app exits.
+///
+/// One in-flight platform listing can take longer than the old 10 second cap
+/// (a macOS MediaRemote list is up to 8 seconds per call and needs several),
+/// and quitting without the worker finishing leaves Windows sessions and
+/// browser tabs muted. The wait is bounded but long enough for one call.
 pub(super) fn shutdown() {
     let (done, receiver) = mpsc::channel();
     let sent = {
@@ -100,7 +105,7 @@ pub(super) fn shutdown() {
             .is_some_and(|sender| sender.send(Message::Shutdown(done)).is_ok())
     };
     if sent {
-        let _ = receiver.recv_timeout(std::time::Duration::from_secs(10));
+        let _ = receiver.recv_timeout(std::time::Duration::from_secs(45));
     }
 }
 
@@ -169,6 +174,64 @@ fn command(
     }
 }
 
+/// Play back the players this interruption paused.
+///
+/// A player is only played once the platform still reports it as the same
+/// paused session, so a session the user resumed in the meantime is left
+/// alone. `force` is used by cancel and shutdown: the interruption is gone, so
+/// a listing that fails must not strand the pause. The player is kept and the
+/// play command is still sent.
+fn resume_players(
+    helper: &mut Option<platform::Helper>,
+    targets: &mut TargetRecords,
+    players: Vec<Player>,
+) {
+    if players.is_empty() {
+        return;
+    }
+    let mut generation = None;
+    for key in targets.keys() {
+        if players.contains(&key.1) {
+            generation = Some(key.0);
+            break;
+        }
+    }
+    let Some(generation) = generation else {
+        // A cancel resume has no target records left; there is nothing to
+        // identify on the platform.
+        return;
+    };
+    let current = {
+        let sought: Vec<_> = players
+            .iter()
+            .filter_map(|player| {
+                targets
+                    .get(&(generation, player.clone()))
+                    .map(|(target, _, _)| target.clone())
+            })
+            .collect();
+        list_target_sources(helper, &sought)
+    };
+    for player in players {
+        let Some((target, title, _)) = targets.remove(&(generation, player)) else {
+            continue;
+        };
+        let still_paused = current.as_ref().is_none_or(|sources| {
+            sources.iter().any(|source| {
+                source.target().as_ref() == Some(&target)
+                    && source.state == "Paused"
+                    && (source.title == title || source.title.is_none() || title.is_none())
+            })
+        });
+        // A failed listing (`None`) proves nothing. Keep the player and play it
+        // anyway; dropping it here would leave the app paused forever, and a
+        // title that could not be read is not a different track.
+        if still_paused {
+            let _ = command(helper, false, &target);
+        }
+    }
+}
+
 // A late pause can still need restoration, but it must not suppress the mute
 // fallback until the platform has confirmed that playback actually stopped.
 fn pause_outcome(expected_pid: i32, result: Option<platform::CommandResult>) -> (bool, bool) {
@@ -208,10 +271,17 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
     while let Ok(message) = receiver.recv() {
         match message {
             Message::Shutdown(done) => {
-                coordinator.cancel();
+                // Play back anything this interruption paused before the helper
+                // is dropped, so quitting never leaves another app paused.
+                let effects = coordinator.cancel();
                 targets.clear();
                 deferred.clear();
                 coverage.0.clear();
+                for effect in effects {
+                    if let Effect::Resume { players, .. } = effect {
+                        resume_players(&mut helper, &mut targets, players);
+                    }
+                }
                 drop(helper.take());
                 let _ = done.send(());
                 break;
@@ -245,18 +315,31 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
             }
             Message::Event(Event::Cancel) => {
                 applied_cancel_epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
-                coordinator.cancel();
+                let effects = coordinator.cancel();
                 targets.clear();
                 deferred.clear();
                 coverage.0.clear();
                 helper = None;
+                // Resume after the helper is gone so a stale helper cannot
+                // apply the play command to the wrong session; a fresh helper
+                // is started for this one pass.
+                for effect in effects {
+                    if let Effect::Resume { players, .. } = effect {
+                        resume_players(&mut helper, &mut targets, players);
+                    }
+                }
             }
             Message::Event(Event::AbandonView(view)) => {
-                if coordinator.abandon_view(&view) {
+                if let Some(effects) = coordinator.abandon_view(&view) {
                     targets.clear();
                     deferred.clear();
                     coverage.0.clear();
                     helper = None;
+                    for effect in effects {
+                        if let Effect::Resume { players, .. } = effect {
+                            resume_players(&mut helper, &mut targets, players);
+                        }
+                    }
                 }
             }
             Message::Event(Event::ClosePopup(view)) => {
@@ -264,12 +347,15 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                     view: view.clone(),
                     id: "voice".into(),
                 };
+                // A closed popup's voice note has ended, so it resumes other
+                // media like any other end. Abandoning it would leave the
+                // paused player paused with no owner.
                 if coordinator.contains(&voice) {
-                    if coordinator.abandon_view(&view) {
-                        targets.clear();
-                        deferred.clear();
-                        coverage.0.clear();
-                        helper = None;
+                    schedule(&sender, coordinator.end(&voice));
+                    if coordinator.current.is_none() {
+                        for message in deferred.drain(..) {
+                            let _ = sender.send(message);
+                        }
                     }
                 } else {
                     for video in coordinator.video_sources(&view) {
@@ -422,43 +508,7 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                     deferred.push(Message::Resume(generation, players));
                     continue;
                 }
-                let current = {
-                    let sought: Vec<_> = players
-                        .iter()
-                        .filter_map(|player| {
-                            targets
-                                .get(&(generation, player.clone()))
-                                .map(|(target, _, _)| target.clone())
-                        })
-                        .collect();
-                    list_target_sources(&mut helper, &sought)
-                };
-                let mut players = players.into_iter();
-                while let Some(player) = players.next() {
-                    if PENDING_BEGINS.load(Ordering::SeqCst) != 0 {
-                        deferred.push(Message::Resume(
-                            generation,
-                            std::iter::once(player).chain(players).collect(),
-                        ));
-                        break;
-                    }
-                    let Some((target, title, _)) = targets.remove(&(generation, player)) else {
-                        continue;
-                    };
-                    let matches = current.as_ref().is_some_and(|sources| {
-                        sources.iter().any(|source| {
-                            source.target().as_ref() == Some(&target)
-                                && source.state == "Paused"
-                                && source.title == title
-                        })
-                    });
-                    if matches {
-                        if CANCEL_EPOCH.load(Ordering::SeqCst) != applied_cancel_epoch {
-                            break;
-                        }
-                        let _ = command(&mut helper, false, &target);
-                    }
-                }
+                resume_players(&mut helper, &mut targets, players);
                 coverage.0.retain(|(item, _), _| *item != generation);
             }
         }

@@ -37,7 +37,7 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 ureq3 = { package = "ureq", version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
 argon2 = { version = "0.5.3", features = ["std"] }  # Argon2id password hashing for the app lock (PHC strings)
 getrandom = "0.2.17"
-semver = "1"
+semver = { version = "1", features = ["serde"] }
 sha2 = "0.10"
 whatlang = "0.18"
 # Voice-note replies have to be Ogg Opus. This is a pure-Rust encoder, so the

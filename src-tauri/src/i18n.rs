@@ -247,6 +247,11 @@ static EN_TABLE: &[(&str, &str)] = &[
         "Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente.",
         "Delivery could not be confirmed. Check the chat before trying again.",
     ),
+    (
+        "Não foi possível confirmar a reação. Confira a conversa antes de tentar novamente.",
+        "The reaction could not be confirmed. Check the chat before trying again.",
+    ),
+    ("Aguarde o envio terminar.", "Wait for the send to finish."),
     ("Essa mensagem não está mais disponível. Escolha novamente.", "That message is no longer available. Select it again."),
     ("Não foi possível marcar a conversa como lida. Tente de novo.", "Could not mark the chat as read. Try again."),
     ("O áudio tem mais de 2 MB.", "The voice note is larger than 2 MB."),

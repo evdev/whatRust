@@ -1107,8 +1107,16 @@ pub fn mention_event(
         }
         inner.seen.insert(key.clone(), now);
         if inner.seen.len() > 2048 {
-            inner.seen.clear();
-            inner.seen.insert(key, now);
+            // Evict the oldest entry. Clearing the map would let every other
+            // message from this burst report itself again.
+            if let Some(oldest) = inner
+                .seen
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| key.clone())
+            {
+                inner.seen.remove(&oldest);
+            }
         }
         inner
             .photos
@@ -1630,14 +1638,23 @@ pub async fn mention_reply(
         let state = popups(&app);
         let inner = lock::guard(&state.inner);
         let card = inner.cards.get(&label).ok_or("closed")?;
-        let message_id = if prepared.kind == "reaction" {
-            reaction_target(&card.msg_id, &card.history, target_msg_id.as_deref())
+        // The popup sends the message it was showing when Send was pressed. A
+        // new alert can replace the card while a voice note is being decoded,
+        // and the reply must not be quoted onto that later message.
+        let message_id = match (prepared.kind, target_msg_id.as_deref()) {
+            ("reaction", target) => reaction_target(&card.msg_id, &card.history, target)
                 .ok_or_else(|| {
                     tr("Essa mensagem não está mais disponível. Escolha novamente.").to_string()
                 })?
-                .to_string()
-        } else {
-            card.msg_id.clone()
+                .to_string(),
+            (_, Some(target)) if !target.is_empty() => {
+                reaction_target(&card.msg_id, &card.history, Some(target))
+                    .ok_or_else(|| {
+                        tr("Essa mensagem não está mais disponível. Escolha novamente.").to_string()
+                    })?
+                    .to_string()
+            }
+            _ => card.msg_id.clone(),
         };
         (
             card.account_label.clone(),
@@ -1697,8 +1714,10 @@ pub async fn mention_reply(
         _ => {
             let state = popups(&app);
             take_pending_reply(&mut lock::guard(&state.pending), &label, &request);
+            // The page may already have handed the send to WhatsApp. Say that
+            // the result is unconfirmed instead of inviting a duplicate.
             Err(if prepared.kind == "reaction" {
-                tr("Não foi possível enviar.").into_owned()
+                tr("Não foi possível confirmar a reação. Confira a conversa antes de tentar novamente.").into_owned()
             } else {
                 tr("Não foi possível confirmar o envio. Confira a conversa antes de tentar novamente.").into_owned()
             })
@@ -1940,6 +1959,11 @@ pub fn mention_chat_action_done(
 pub fn mention_dismiss(window: tauri::Webview, app: AppHandle) -> Result<(), String> {
     if !local_popup(&window) {
         return Err("forbidden".into());
+    }
+    // Closing a popup that is waiting for a reply would hide the outcome of a
+    // send WhatsApp may already have accepted.
+    if lock::guard(&popups(&app).pending).contains_key(window.label()) {
+        return Err(tr("Aguarde o envio terminar.").into());
     }
     close_popup(&app, window.label());
     Ok(())
@@ -2396,8 +2420,15 @@ async fn filter_waiting(app: &AppHandle) {
                     || !drop_ids.iter().any(|id| id == &held.msg_id)
             });
         } else {
+            // Without the page's answer, a message read on the phone would pop
+            // up again. Discard this batch instead of showing it unverified;
+            // the alerts were already delivered to the phone.
             let state = popups(app);
             lock::guard(&state.filters).remove(&token);
+            let mut inner = lock::guard(&state.inner);
+            inner
+                .waiting
+                .retain(|held| held.account_label != account || held.identity != Some(identity));
         }
     }
 }
@@ -2609,8 +2640,9 @@ fn present(app: &AppHandle, label: &str) {
         .focused(false)
         // Creating the window visible is what makes focused(false) stick: Windows
         // applies it to the initial show, and macOS orders the window front
-        // without making it key. A later show() would take keyboard focus.
-        .visible(native)
+        // without making it key. A later show() would take keyboard focus, so
+        // Linux creates it visible too instead of calling show() afterwards.
+        .visible(true)
         .build();
     if let Ok(win) = built {
         crate::dlog::log(&format!("mention: popup created {label}"));
@@ -2631,8 +2663,8 @@ fn present(app: &AppHandle, label: &str) {
         layout(app, &placements, scale);
         #[cfg(any(windows, target_os = "macos"))]
         raise_popup(&win);
-        #[cfg(not(any(windows, target_os = "macos")))]
-        let _ = win.show();
+        // Linux windows are created visible with focused(false); showing them
+        // again would make the popup the key window.
     } else {
         forget(app, label, false);
         crate::dlog::log("mention: popup window failed");
