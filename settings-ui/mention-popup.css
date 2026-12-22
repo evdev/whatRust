@@ -158,7 +158,11 @@ header { display: flex; align-items: flex-start; gap: 8px; flex-shrink: 0; }
   gap: 8px;
   min-height: 36px;
 }
-#heard-play {
+.earlier-player { display: flex; align-items: center; gap: 8px; min-height: 36px; }
+.earlier-length { color: var(--dim); font-variant-numeric: tabular-nums; font-size: 12px; }
+.earlier-transcript { margin: 0; font-size: 13px; }
+.earlier-transcript[hidden] { display: none; }
+#heard-play, .round-play {
   display: grid;
   place-items: center;
   flex: 0 0 32px;
@@ -171,10 +175,10 @@ header { display: flex; align-items: flex-start; gap: 8px; flex-shrink: 0; }
   padding: 0;
   cursor: pointer;
 }
-#heard-play svg { width: 16px; height: 16px; }
+#heard-play svg, .round-play svg { width: 16px; height: 16px; }
 #heard-play .icon-pause, #heard-play.playing .icon-play { display: none; }
 #heard-play.playing .icon-pause { display: block; }
-#heard-play .icon-play { margin-left: 2px; }
+#heard-play .icon-play, .round-play .icon-play { margin-left: 2px; }
 #heard-progress {
   flex: 1;
   height: 4px;

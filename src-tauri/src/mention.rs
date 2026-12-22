@@ -258,6 +258,7 @@ struct MessageView {
     preview: String,
     voice: bool,
     video: bool,
+    seconds: u32,
     at_ms: u64,
     later: bool,
 }
@@ -1179,6 +1180,7 @@ pub fn mention_card(window: tauri::Webview, app: AppHandle) -> Result<CardView, 
                 preview: item.preview.clone(),
                 voice: item.voice,
                 video: item.video,
+                seconds: item.seconds,
                 at_ms: item.at_ms,
                 later: item.order > card.message_order,
             })
@@ -1373,6 +1375,18 @@ pub fn mention_select(
         video::clear(&app, window.label());
     }
     Ok(())
+}
+
+/// The message a transcript is wanted for: the one shown, or another in the popup.
+fn transcript_target(card: &Card, msg_id: Option<&str>) -> Option<(String, bool)> {
+    match msg_id {
+        Some(wanted) if wanted != card.msg_id => card
+            .history
+            .iter()
+            .find(|item| item.msg_id == wanted)
+            .map(|item| (item.msg_id.clone(), item.voice)),
+        _ => Some((card.msg_id.clone(), card.voice)),
+    }
 }
 
 fn select_card_message(card: &mut Card, msg_id: &str) -> bool {
@@ -1571,6 +1585,7 @@ pub fn mention_heard(
 pub async fn mention_transcript(
     window: tauri::Webview,
     app: AppHandle,
+    msg_id: Option<String>,
 ) -> Result<crate::voice::VoiceView, String> {
     if !local_popup(&window) {
         return Err("forbidden".into());
@@ -1581,12 +1596,13 @@ pub async fn mention_transcript(
         let state = popups(&app);
         let inner = lock::guard(&state.inner);
         let card = inner.cards.get(&label).ok_or("closed")?;
+        let (msg_id, voice) = transcript_target(card, msg_id.as_deref()).ok_or("closed")?;
         (
             card.account_label.clone(),
             card.identity,
             card.identity_address.clone(),
-            card.msg_id.clone(),
-            card.voice,
+            msg_id,
+            voice,
         )
     };
     if !voice {
@@ -3059,8 +3075,9 @@ mod tests {
         hold_drop_chat, hold_push, merge_card, message_token, observe_resize, popup_origin,
         popup_slots, prepare_reply, reaction_target, release_of, reply_text, same_popup_chat,
         select_card_message, send_script, shown_body, shown_name, shown_preview,
-        take_audio_request, take_pending_reply, uses_native_popup_frame, Held, PendingAudio,
-        PendingPopupResize, PendingReply, Release, ResizeObservation, FILE_MAX, POPUP_H, POPUP_W,
+        take_audio_request, take_pending_reply, transcript_target, uses_native_popup_frame, Held,
+        PendingAudio, PendingPopupResize, PendingReply, Release, ResizeObservation, FILE_MAX,
+        POPUP_H, POPUP_W,
     };
     use crate::settings::MentionAccountPrefs;
     use std::collections::{HashMap, VecDeque};
@@ -3336,6 +3353,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 3]
         );
+    }
+
+    #[test]
+    fn transcripts_are_limited_to_messages_in_the_popup() {
+        let mut card = card_from_held(sample("one", "voice", Instant::now()), false);
+        card.voice = true;
+        assert!(merge_card(
+            &mut card,
+            sample("one", "text", Instant::now()),
+            false
+        ));
+        let target = |id| transcript_target(&card, id);
+        assert_eq!(target(None), Some(("text".into(), false)));
+        assert_eq!(target(Some("text")), Some(("text".into(), false)));
+        assert_eq!(target(Some("voice")), Some(("voice".into(), true)));
+        assert_eq!(target(Some("elsewhere")), None);
     }
 
     #[test]

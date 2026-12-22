@@ -120,6 +120,8 @@ jobs:
             src-tauri/resources/todo-idle.browser.test.mjs \
             src-tauri/resources/voice-layout.browser.test.mjs \
             settings-ui/mention-popup.test.mjs \
+            settings-ui/mention-popup.browser.test.mjs \
+            src-tauri/resources/classic-worker.test.mjs \
             scripts/patch-wppconnect-wa.test.mjs
 
       - name: sync status tests — offline button after idle
