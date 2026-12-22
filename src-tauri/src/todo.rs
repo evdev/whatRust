@@ -2117,7 +2117,7 @@ fn account_path(app: &AppHandle, id: &str) -> Result<PathBuf, String> {
 }
 
 fn read_file(path: &Path) -> Result<TodoFile, String> {
-    match crate::jsonfile::read(path) {
+    match crate::jsonfile::read_cached(path) {
         Loaded::Ok(mut file) | Loaded::Recovered(mut file) => {
             normalize(&mut file);
             Ok(file)
@@ -2140,10 +2140,18 @@ fn write_file(path: &Path, file: &TodoFile) -> Result<(), String> {
 
 fn normalize(file: &mut TodoFile) {
     file.items.retain(|item| valid_todo_id(&item.id));
-    file.message_owners.retain(|id, _| {
-        file.items.iter().any(|item| &item.id == id)
-            || file.stars.iter().any(|star| star.item_ids.contains(id))
-    });
+    let used: std::collections::HashSet<&str> = file
+        .items
+        .iter()
+        .map(|item| item.id.as_str())
+        .chain(
+            file.stars
+                .iter()
+                .flat_map(|star| star.item_ids.iter().map(String::as_str)),
+        )
+        .collect();
+    file.message_owners
+        .retain(|id, _| used.contains(id.as_str()));
 }
 
 #[cfg(test)]

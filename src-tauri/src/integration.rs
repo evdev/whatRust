@@ -85,13 +85,17 @@ pub struct BridgeState {
     pub notifications_locked: bool,
     pub windows: bool,
 }
-fn bridge_state(app: &AppHandle, label: &str) -> BridgeState {
+/// The accounts a page may show: none while the app is locked.
+fn shown_accounts(app: &AppHandle) -> Vec<DisplayAccount> {
+    if crate::lock::is_unlocked(app) {
+        display_accounts(app)
+    } else {
+        vec![]
+    }
+}
+fn bridge_state(app: &AppHandle, label: &str, accounts: Vec<DisplayAccount>) -> BridgeState {
     BridgeState {
-        accounts: if crate::lock::is_unlocked(app) {
-            display_accounts(app)
-        } else {
-            vec![]
-        },
+        accounts,
         current_id: accounts::id_from_label(label).unwrap_or("").into(),
         native_notifications: app.state::<notify::Recent>().native_ready(label),
         notification_epoch: app.state::<notify::Recent>().epoch(),
@@ -102,12 +106,13 @@ fn bridge_state(app: &AppHandle, label: &str) -> BridgeState {
 #[tauri::command]
 pub fn integration_state(window: Webview, app: AppHandle) -> Result<BridgeState, String> {
     remote(&window)?;
-    Ok(bridge_state(&app, window.label()))
+    Ok(bridge_state(&app, window.label(), shown_accounts(&app)))
 }
 pub fn broadcast(app: &AppHandle) {
+    let accounts = shown_accounts(app);
     for (label, v) in app.webviews() {
         if label.starts_with("wa-") {
-            if let Ok(json) = serde_json::to_string(&bridge_state(app, &label)) {
+            if let Ok(json) = serde_json::to_string(&bridge_state(app, &label, accounts.clone())) {
                 let _ = v.eval(format!(
                     "window.__whatrustState && window.__whatrustState({json})"
                 ));

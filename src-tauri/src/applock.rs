@@ -75,7 +75,7 @@ pub fn load(app: &AppHandle) -> AppLockConfig {
     let Ok(path) = config_path(app) else {
         return AppLockConfig::default();
     };
-    match crate::jsonfile::read::<AppLockConfig>(&path) {
+    match crate::jsonfile::read_cached::<AppLockConfig>(&path) {
         Loaded::Ok(c) | Loaded::Recovered(c) => c,
         Loaded::Missing => AppLockConfig::default(),
         Loaded::Corrupt => corrupt_config(),

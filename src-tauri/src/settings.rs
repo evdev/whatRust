@@ -1064,7 +1064,7 @@ fn unavailable_defaults() -> Settings {
 pub fn load_checked(app: &AppHandle) -> Result<Settings, String> {
     use crate::jsonfile::Loaded;
     let path = settings_path(app).map_err(|error| error.to_string())?;
-    match crate::jsonfile::read::<Settings>(&path) {
+    match crate::jsonfile::read_cached::<Settings>(&path) {
         Loaded::Ok(s) | Loaded::Recovered(s) => {
             let mut settings = s.sanitized();
             if settings.mention_accounts.is_none() {

@@ -277,7 +277,7 @@ pub fn voice_transcript_text(
 }
 
 /// Read an existing note without starting a transcription or provider request.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn voice_saved_view(
     window: Webview,
     app: AppHandle,
@@ -582,7 +582,7 @@ pub fn auto_translate_state(
     transcript_store::auto_translate_chat(&transcripts_dir(&app)?, &account, &chat_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn auto_translate_chats(
     window: Webview,
     app: AppHandle,
