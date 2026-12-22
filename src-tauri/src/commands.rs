@@ -83,9 +83,9 @@ pub fn notification_icon(
 /// build with no console. Allowed from the WhatsApp page; it only appends a short,
 /// length-capped string we author in bridge.js — no page-controlled PII.
 #[tauri::command]
-pub fn dlog(msg: String) {
+pub fn dlog(webview: tauri::Webview, msg: String) {
     let msg: String = msg.chars().take(300).collect();
-    crate::dlog::log(&format!("js: {msg}"));
+    crate::dlog::log(&format!("js: [{}] {msg}", webview.label()));
 }
 
 /// "Open" on the download toast (issue #21). The page names a download only by

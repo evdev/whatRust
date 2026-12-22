@@ -76,45 +76,86 @@
     window.__wrClassicWorker = true;
   } catch (e) { /* leave the native constructor alone */ }
 
-  // WhatsApp's bootstrap can create its worker without receiving worker_started.
-  // Retry once per tab session while the zero-progress splash is still visible.
+  // WhatsApp's first load sometimes stops before the chat list appears, with or
+  // without its worker running. Closing and reopening the account fixes it, so
+  // reload once the visible loading screen has stopped changing.
   if (window.location?.origin !== "https://web.whatsapp.com") return;
-  function checkStalledStartup() {
+  var CHECK_MS = 5_000;
+  // An account that has shown its chats before opens in seconds. A newly linked
+  // one may sit on the same percentage while its history downloads.
+  var KNOWN_STALL_MS = 30_000, NEW_STALL_MS = 180_000, MAX_RETRIES = 2;
+  var RETRY_KEY = "whatrust.startupRetry", OPENED_KEY = "whatrust.chatsOpened";
+  var lastCheck = 0, screen = null, screenSince = 0, gaveUp = false;
+
+  function read(store, key) {
+    try { return window[store].getItem(key); } catch (e) { return null; }
+  }
+  function write(store, key, value) {
     try {
-      if (bootstrapReady || document.querySelector("#pane-side") ||
-          window.sessionStorage.getItem("whatrust.startupRetry")) return;
-      var progress = document.querySelector('progress, [role="progressbar"]');
-      var value = progress && (progress.getAttribute("value") ?? progress.getAttribute("aria-valuenow"));
-      if (!document.hidden && !window.__whatrustLocked && navigator.onLine && progress &&
-          progress.getClientRects().length && value === "0" &&
-          typeof window.__whatrustRecoverConnection === "function") {
-        window.sessionStorage.setItem("whatrust.startupRetry", "1");
-        var tauri = window.__TAURI__;
-        if (tauri && tauri.core) tauri.core.invoke("dlog", { msg: "startup: retrying stalled zero-progress page" }).catch(function () {});
-        window.__whatrustRecoverConnection();
+      if (value === null) window[store].removeItem(key);
+      else window[store].setItem(key, value);
+      return true;
+    } catch (e) { return false; }
+  }
+  function log(msg) {
+    try {
+      var tauri = window.__TAURI__;
+      if (tauri && tauri.core) tauri.core.invoke("dlog", { msg: msg }).catch(function () {});
+    } catch (e) {}
+  }
+  function startupProgress() {
+    var bar = document.querySelector('#app progress, #app [role="progressbar"]');
+    if (!bar) return "none";
+    var value = bar.getAttribute("value") ?? bar.getAttribute("aria-valuenow");
+    return value == null || !Number.isFinite(Number(value)) ? "unknown" : String(Number(value));
+  }
+  // A screen that waits for the user is not a stalled one.
+  function needsUser(progress) {
+    return !!document.querySelector('#app canvas, #app [data-ref], #app input, #app select, [role="dialog"]') ||
+      (progress === "none" && !!document.querySelector('#app button, #app [role="button"]'));
+  }
+  function describe(progress) {
+    // Fixed words and numbers only, never the text on the screen.
+    return "worker=" + (bootstrapReady ? "started" : "waiting") + " progress=" + progress +
+      " api=" + (window.WPP ? "present" : "absent") +
+      " visibility=" + (document.hidden ? "hidden" : "visible");
+  }
+  function checkStartup() {
+    try {
+      if (document.querySelector("#pane-side")) {
+        write("sessionStorage", RETRY_KEY, null);
+        write("localStorage", OPENED_KEY, "1");
         return;
       }
+      var now = Date.now(), progress = startupProgress();
+      // After sleep or a long pause the page needs time to move again.
+      var paused = now - lastCheck > CHECK_MS * 3;
+      lastCheck = now;
+      if (paused || document.hidden || window.__whatrustLocked || !navigator.onLine || needsUser(progress)) {
+        screen = null;
+      } else {
+        var app = document.querySelector("#app");
+        var current = progress + "|" + String((app && app.textContent) || "");
+        if (current !== screen) {
+          screen = current;
+          screenSince = now;
+        }
+        var limit = read("localStorage", OPENED_KEY) ? KNOWN_STALL_MS : NEW_STALL_MS;
+        var retries = Number(read("sessionStorage", RETRY_KEY)) || 0;
+        if (!gaveUp && now - screenSince >= limit * (retries + 1)) {
+          if (retries >= MAX_RETRIES) {
+            gaveUp = true;
+            log("startup: still stalled after " + retries + " reloads " + describe(progress));
+          } else if (typeof window.__whatrustRecoverConnection === "function" &&
+              write("sessionStorage", RETRY_KEY, String(retries + 1))) {
+            log("startup: reloading a stalled page " + describe(progress));
+            screen = null;
+            window.__whatrustRecoverConnection();
+          }
+        }
+      }
     } catch (e) { /* Leave WhatsApp's own loading state alone. */ }
-    window.setTimeout(checkStalledStartup, 5_000);
+    window.setTimeout(checkStartup, CHECK_MS);
   }
-
-  // Nothing else logs a page that never reaches its chat list. Say which
-  // screen it stopped on, without any of its text.
-  function noteMissingChats() {
-    try {
-      if (document.querySelector("#pane-side")) return;
-      var progress = document.querySelector('progress, [role="progressbar"]');
-      var value = progress && (progress.getAttribute("value") ?? progress.getAttribute("aria-valuenow"));
-      var tauri = window.__TAURI__;
-      if (tauri && tauri.core) tauri.core.invoke("dlog", { msg: "startup: no chat list after 45s" +
-        " worker=" + (bootstrapReady ? "started" : "waiting") +
-        " progress=" + (!progress ? "none" : value == null ? "unknown" : Number(value)) +
-        " login=" + (document.querySelector("[data-ref] canvas") ? "yes" : "no") +
-        " dialog=" + (document.querySelector('[role="dialog"]') ? "yes" : "no") +
-        " locked=" + (window.__whatrustLocked ? "yes" : "no") +
-        " visibility=" + (document.hidden ? "hidden" : "visible") }).catch(function () {});
-    } catch (e) { /* Diagnostics only. */ }
-  }
-  window.setTimeout(noteMissingChats, 45_000);
-  window.setTimeout(checkStalledStartup, 60_000);
+  window.setTimeout(checkStartup, CHECK_MS);
 })();
