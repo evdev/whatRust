@@ -85,6 +85,16 @@ async function scenario() {
   check(visible(row(1).querySelector(".round-play")), "an earlier video has no play button");
   row(1).querySelector(".round-play").click(); await wait(50);
   check(played() === "incoming-video:m1", "the video did not play: " + played());
+
+  // The reply box grows with the text instead of cutting it off.
+  const reply = document.getElementById("text");
+  const empty = reply.clientHeight;
+  reply.value = "one\ntwo\nthree\nfour\nfive\nsix";
+  reply.dispatchEvent(new Event("input"));
+  check(reply.clientHeight > empty && reply.scrollHeight <= reply.clientHeight, "the reply is cut off");
+  reply.value = "";
+  reply.dispatchEvent(new Event("input"));
+  check(reply.clientHeight === empty, "the reply box did not shrink back");
 }
 
 test("voice notes and videos keep a play button when other messages arrive", { skip: !browser && "Browser unavailable" }, () => {

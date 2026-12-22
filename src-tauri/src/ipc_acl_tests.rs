@@ -37,6 +37,7 @@ const PAGE_COMMANDS: &[&str] = &[
     "voice_lookup",
     "voice_transcript_text",
     "voice_saved_view",
+    "message_lifetimes",
     "matching_translation",
     "message_translations",
     "translate_message",
@@ -424,6 +425,7 @@ fn local_windows_keep_exactly_their_own_commands() {
         "mention_open",
         "mention_mark_read",
         "mention_dismiss",
+        "mention_draft",
     ] {
         assert!(
             !allowed(&app, "wa-default", PAGE, cmd),

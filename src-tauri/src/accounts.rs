@@ -654,4 +654,44 @@ mod tests {
         assert_eq!(aggregate_unread(&m), 0);
         assert_eq!(aggregate_unread(&HashMap::new()), 0);
     }
+
+    /// The account lock is held while webviews are built, which waits on the
+    /// main thread, so no command that takes it may run there.
+    #[test]
+    fn commands_taking_the_account_lock_stay_off_the_main_thread() {
+        for (source, names) in [
+            (
+                include_str!("commands.rs"),
+                &[
+                    "set_account_photo",
+                    "remove_account_photo",
+                    "reset_mention_sound",
+                    "set_default_account",
+                ][..],
+            ),
+            (include_str!("integration.rs"), &["reorder_accounts"][..]),
+            (
+                include_str!("voice.rs"),
+                &[
+                    "voice_transcript_text",
+                    "voice_transcripts",
+                    "auto_translate_state",
+                    "auto_translate_set",
+                    "auto_translate_cursor",
+                ][..],
+            ),
+            (
+                include_str!("chat_summary.rs"),
+                &["chat_summaries", "chat_summary_delete", "chat_summary_save"][..],
+            ),
+        ] {
+            for name in names {
+                let (before, _) = source
+                    .split_once(&format!("pub fn {name}("))
+                    .expect("command");
+                let attribute = &before[before.rfind("#[tauri::command").expect("attribute")..];
+                assert!(attribute.starts_with("#[tauri::command(async"), "{name}");
+            }
+        }
+    }
 }

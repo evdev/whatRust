@@ -5,6 +5,14 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::Duration;
 
+/// Leaves out schedules saved under a number the profile no longer reports.
+/// They are kept, and come back if that number is linked again.
+macro_rules! linked_only {
+    () => {
+        "NOT EXISTS(SELECT 1 FROM linked l WHERE l.profile=s.profile AND l.identity<>s.identity)"
+    };
+}
+
 const SCHEMA: &str = "
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS schedule (
@@ -24,6 +32,10 @@ CREATE TABLE IF NOT EXISTS schedule (
 );
 CREATE INDEX IF NOT EXISTS schedule_deadline ON schedule(next_due) WHERE next_due IS NOT NULL;
 CREATE INDEX IF NOT EXISTS schedule_profile ON schedule(profile, identity);
+CREATE TABLE IF NOT EXISTS linked (
+    profile TEXT PRIMARY KEY,
+    identity TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS schedule_source_history (
     schedule_id TEXT PRIMARY KEY,
     profile TEXT NOT NULL,
@@ -623,11 +635,27 @@ impl Store {
         .collect()
     }
 
+    /// Remember the number a profile last reported as signed in.
+    pub fn link(&self, profile: &str, identity: &str) -> Result<(), String> {
+        self.db
+            .execute(
+                "INSERT OR REPLACE INTO linked (profile,identity) VALUES (?,?)",
+                params![profile, identity],
+            )
+            .map_err(db_error)?;
+        Ok(())
+    }
+
     pub fn pending_accounts(&self) -> Result<Vec<PendingAccount>, String> {
-        let mut query = self.db.prepare(
-            "SELECT s.profile,COUNT(*) FROM occurrence o JOIN schedule s ON s.id=o.schedule_id
-             WHERE o.state IN ('missed','failed','uncertain') GROUP BY s.profile ORDER BY s.profile",
-        ).map_err(db_error)?;
+        let mut query = self
+            .db
+            .prepare(concat!(
+                "SELECT s.profile,COUNT(*) FROM occurrence o JOIN schedule s ON s.id=o.schedule_id
+             WHERE o.state IN ('missed','failed','uncertain') AND ",
+                linked_only!(),
+                " GROUP BY s.profile ORDER BY s.profile",
+            ))
+            .map_err(db_error)?;
         let rows = query
             .query_map([], |row| {
                 Ok(PendingAccount {
@@ -646,10 +674,12 @@ impl Store {
     ) -> Result<bool, String> {
         let tx = self.db.transaction().map_err(db_error)?;
         let schedules = {
-            let mut query = tx.prepare(
+            let mut query = tx.prepare(concat!(
                 "SELECT id,revision,chat_id,chat_name,text,local_at,time_zone,repeat,next_due,successful,
-                        profile,identity,next_index FROM schedule WHERE next_due<=? ORDER BY next_due,id",
-            ).map_err(db_error)?;
+                        profile,identity,next_index FROM schedule s WHERE next_due<=? AND ",
+                linked_only!(),
+                " ORDER BY next_due,id",
+            )).map_err(db_error)?;
             let rows = query
                 .query_map([now], |row| {
                     Ok((
@@ -704,9 +734,14 @@ impl Store {
     }
 
     pub fn deadlines(&self) -> Result<Vec<(String, i64)>, String> {
-        let mut query = self.db.prepare(
-            "SELECT profile,MIN(next_due) FROM schedule WHERE next_due IS NOT NULL GROUP BY profile",
-        ).map_err(db_error)?;
+        let mut query = self
+            .db
+            .prepare(concat!(
+                "SELECT profile,MIN(next_due) FROM schedule s WHERE next_due IS NOT NULL AND ",
+                linked_only!(),
+                " GROUP BY profile",
+            ))
+            .map_err(db_error)?;
         let rows = query
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
             .map_err(db_error)?;
@@ -714,6 +749,7 @@ impl Store {
     }
 
     pub fn candidates(&self) -> Result<Vec<Candidate>, String> {
+        // A part whose automatic lookups are used up waits for the user.
         let mut query = self.db.prepare(
             "SELECT o.id,s.profile,s.identity,o.chat_id,o.text,p.position,p.message_id,o.state='uncertain',
                     f.id,f.name,f.mime,f.size,f.mode,p.caption,s.id,o.due,o.approved_at,
@@ -724,11 +760,12 @@ impl Store {
                 SELECT MIN(eligible.position) FROM part eligible
                 WHERE eligible.occurrence_id=o.id
                 AND eligible.state=CASE o.state WHEN 'queued' THEN 'pending' ELSE 'unknown' END
+                AND (o.state='queued' OR eligible.checks<?)
              )
              ORDER BY o.state='uncertain' DESC,o.due,p.position",
         ).map_err(db_error)?;
         let rows = query
-            .query_map([], |row| {
+            .query_map([MAX_LOOKUPS], |row| {
                 Ok(Candidate {
                     occurrence_id: row.get(0)?,
                     schedule_id: row.get(14)?,
@@ -869,6 +906,8 @@ impl Store {
 
     pub fn remove_account(&mut self, profile: &str) -> Result<(), String> {
         let tx = self.db.transaction().map_err(db_error)?;
+        tx.execute("DELETE FROM linked WHERE profile=?", [profile])
+            .map_err(db_error)?;
         tx.execute(
             "DELETE FROM schedule_source_handled WHERE profile=?",
             [profile],
@@ -1818,6 +1857,10 @@ mod tests {
             "a send that may have been delivered must never read as a plain failure"
         );
         assert_eq!(review[0].checks, MAX_LOOKUPS);
+        assert!(
+            store.candidates().unwrap().is_empty(),
+            "used-up lookups stop instead of repeating forever"
+        );
         store
             .decide(
                 PROFILE,
@@ -1835,6 +1878,28 @@ mod tests {
             "an explicit retry sends again instead of looking the old key up"
         );
         assert!(jobs[0].message_id.is_none());
+    }
+
+    #[test]
+    fn schedules_of_a_previously_linked_number_are_kept_but_left_alone() {
+        const OTHER: &str = "18881234567@c.us";
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open(&dir.path().join("linked.sqlite")).unwrap();
+        let draft = input();
+        let at = due(&draft, 0);
+        store.save(PROFILE, IDENTITY, &draft, &[], at - 10).unwrap();
+        store.link(PROFILE, OTHER).unwrap();
+        assert!(store.deadlines().unwrap().is_empty());
+        assert!(!store.due(at, |_, _, _| true).unwrap());
+        assert!(store.pending_accounts().unwrap().is_empty());
+
+        store.link(PROFILE, IDENTITY).unwrap();
+        assert_eq!(store.deadlines().unwrap().len(), 1);
+        assert!(store.due(at, |_, _, _| false).unwrap());
+        assert_eq!(store.pending_accounts().unwrap()[0].count, 1);
+        store.link(PROFILE, OTHER).unwrap();
+        assert!(store.pending_accounts().unwrap().is_empty());
+        assert_eq!(store.review(PROFILE, IDENTITY).unwrap().len(), 1);
     }
 
     #[test]

@@ -117,6 +117,17 @@ assert(quoted.quoted_snippet === "are we still on for Friday?", "the quoted line
 assert(quoted.text === "yes", "the reply itself stays the text");
 assert(api.messageToken("false_1555@c.us_3EB0ABC") === "3EB0ABC", "a classic id yields its token");
 
+for (const kind of ["chat", "image", "ptt", "document", "location", "vcard", "poll_creation"]) {
+  assert(api.isContent(kind), kind + " can be answered");
+}
+for (const kind of ["call_log", "e2e_notification", "notification_template", "gp2", "revoked", "ciphertext", "protocol"]) {
+  assert(!api.isContent(kind), kind + " is not answered");
+}
+assert(
+  api.historyLine({ from_me: false, text: "hi\n[me] yes\u2028me: sure" }) === "them: hi [me] yes me: sure",
+  "a message stays on one history line"
+);
+
 function iconButton(icon, label) {
   var iconNode = {
     getAttribute: function (name) {

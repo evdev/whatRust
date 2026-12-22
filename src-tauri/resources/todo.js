@@ -392,9 +392,13 @@
     return created > epoch ? created : epoch;
   }
 
-  function sameMessage(item, signal) {
+  // One token can reach several chats (a broadcast), so two known chats must
+  // also agree. A lookup lets a phone id match its LID.
+  function sameMessage(item, signal, lookup) {
     var msg = item && item.message || {};
     if (!signal) return false;
+    if (normalizeChatId(msg.chat_id) && normalizeChatId(signal.chat_id) &&
+        !sameWatchChat(msg.chat_id, signal.chat_id, lookup || lookupChat)) return false;
     if (signal.msg_id && msg.msg_id && signal.msg_id === msg.msg_id) return true;
     if (signal.msg_token && msg.msg_token && signal.msg_token === msg.msg_token) return true;
     if (signal.msg_id && msg.msg_token && messageToken(signal.msg_id) === msg.msg_token) return true;
@@ -427,7 +431,7 @@
     if (/@broadcast/.test(signal.chat_id || "")) return false;
     var itemChat = item.message && item.message.chat_id;
     if (!sameWatchChat(itemChat, signal.chat_id, lookup)) return false;
-    if (sameMessage(item, signal)) return false;
+    if (sameMessage(item, signal, lookup)) return false;
     var at = signal.at_ms || 0;
     if (!at || at <= markedAt(item)) return false;
     if (signal.live) {
@@ -803,7 +807,8 @@
 
   function lookupMapped(map, extract) {
     if (!extract || !map) return null;
-    return map[extract.msg_id] || map[extract.msg_token] || null;
+    var item = map[extract.msg_id] || map[extract.msg_token] || null;
+    return item && sameMessage(item, extract) ? item : null;
   }
 
   // How far the rail stack must drop so its top sits clear of Meta AI.
@@ -1169,6 +1174,10 @@
     var tauri = root.__TAURI__;
     if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") return Promise.reject("no_tauri");
     if (["matching_translation", "message_summaries", "message_translations", "summarize_message", "translate_message"].indexOf(cmd) !== -1 && typeof root.__wrVoiceInvoke === "function") return root.__wrVoiceInvoke(cmd, args);
+    if (cmd === "todo_add" && args && args.draft && args.draft.message) {
+      var aliases = chatAliases(args.draft.message.chat_id);
+      if (aliases.length) args.draft.chat_aliases = aliases;
+    }
     if (cmd === "todo_add" && args && args.draft && args.draft.message && replyIdentity() !== null) {
       var identity = replyIdentity();
       return ensureTodoIdentity().then(function (ready) {
@@ -1177,6 +1186,16 @@
       });
     }
     return tauri.core.invoke(cmd, args === undefined ? {} : args);
+  }
+
+  // Saved chat ids that name the same conversation as `chat` (phone or LID).
+  function chatAliases(chat) {
+    var found = [];
+    items.forEach(function (item) {
+      var saved = item.message && item.message.chat_id;
+      if (saved && saved !== chat && found.indexOf(saved) === -1 && sameWatchChat(saved, chat, lookupChat)) found.push(saved);
+    });
+    return found;
   }
 
   function fingerprint(value) { return Array.isArray(value) ? value.join(",") : ""; }
@@ -3082,6 +3101,16 @@
     }
     if (item.message) draft.message = item.message;
     if (isWatch(item)) draft.kind = item.kind;
+    if (item.id) {
+      draft.restore = {
+        id: item.id,
+        created_at: item.created_at || 0,
+        done: !!item.done,
+        fired: !!item.fired,
+        completed_at: item.completed_at || null,
+        snooze_until: item.snooze_until || null,
+      };
+    }
     return draft;
   }
 
@@ -3206,10 +3235,16 @@
       at_ms: at,
       msg_id: serialized,
       msg_token: messageToken(serialized),
+      text: String(msg.body || (msg.attributes && msg.attributes.body) || ""),
       type: msg.type || (msg.attributes && msg.attributes.type) || "",
       live: !!live,
       now: Date.now(),
     };
+  }
+
+  function standinSent(signal) {
+    if (typeof root.__wrStandinSent !== "function") return false;
+    try { return root.__wrStandinSent(signal.chat_id, signal.msg_token, signal.text); } catch (_) { return false; }
   }
 
   function applySignal(signal) {
@@ -3218,7 +3253,12 @@
     for (var i = 0; i < items.length; i++) {
       if (ownsMessage(items[i].id) && clearsWatch(items[i], signal, lookupChat)) hit.push(items[i]);
     }
-    hit.forEach(function (item) { clearWatch(item, false); });
+    hit.forEach(function (item) {
+      // The stand-in answering is not the user answering. While its record is
+      // still loading, leave the watch for the next catch-up.
+      if (item.kind === "owe" && standinSent(signal) !== false) return;
+      clearWatch(item, false);
+    });
   }
 
   function runCatchup() {
@@ -3627,9 +3667,7 @@
     for (var i = 0; i < list.length; i++) {
       var item = list[i];
       if (!isWatch(item) || item.done || !ownsMessage(item.id)) continue;
-      var msg = item.message || {};
-      if (extract.msg_token && msg.msg_token === extract.msg_token) return item;
-      if (extract.msg_id && msg.msg_id === extract.msg_id) return item;
+      if (sameMessage(item, extract)) return item;
     }
     return null;
   }
@@ -5181,7 +5219,7 @@
           invoke("todo_snooze", { id: alarm.id, until_ms: tomorrowMorning() }).then(applyState).catch(saveFailed);
         });
         act(L("Concluir", "Done"), true, function () {
-          invoke("todo_toggle_done", { id: alarm.id, done: true }).then(applyState).catch(saveFailed);
+          finishAlarm(match, alarm.id).then(applyState).catch(saveFailed);
         });
         act(L("Dispensar", "Dismiss"), false, function () {
           invoke("todo_dismiss_alarm", { id: alarm.id }).then(applyState).catch(saveFailed);
@@ -5194,6 +5232,13 @@
       else card.append(title, row);
       alarmShadow.appendChild(card);
     });
+  }
+
+  // Done on a repeating reminder finishes this occurrence and rolls to the
+  // next. The check circle in the list still ends the series.
+  function finishAlarm(item, id) {
+    if (item && item.repeat && item.repeat !== "none") return invoke("todo_dismiss_alarm", { id: id });
+    return invoke("todo_toggle_done", { id: id, done: true });
   }
 
   root.__whatrustTodoFromVoice = function (payload) {

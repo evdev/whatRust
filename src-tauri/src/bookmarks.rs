@@ -39,6 +39,9 @@ pub struct BookmarkRequest {
     msg_id: Option<String>,
     name: Option<String>,
     sent_at: Option<u64>,
+    /// Other ids the page knows for this direct chat (`@lid` / `@c.us`).
+    #[serde(default)]
+    chat_aliases: Vec<String>,
 }
 
 fn profile(window: &Webview, app: &AppHandle) -> Result<String, String> {
@@ -152,6 +155,24 @@ fn canonical_chat(chat: &str) -> Option<String> {
             .map_or(canonical.clone(), |local| format!("{local}@c.us")),
     )
 }
+/// Only a direct chat has a second id, and it is the other kind: phone or LID.
+/// Aliases only widen the lookup inside the verified identity's own store.
+fn direct_aliases(chat_id: &str, aliases: &[String]) -> Vec<String> {
+    let other = if chat_id.ends_with("@c.us") {
+        "@lid"
+    } else if chat_id.ends_with("@lid") {
+        "@c.us"
+    } else {
+        return Vec::new();
+    };
+    aliases
+        .iter()
+        .take(4)
+        .filter_map(|alias| canonical_chat(alias))
+        .filter(|alias| alias.ends_with(other))
+        .collect()
+}
+
 fn valid_token(token: &str) -> bool {
     !token.is_empty()
         && token.len() <= 160
@@ -160,10 +181,12 @@ fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_change(
     file: &mut File,
     action: &str,
     chat_id: &str,
+    aliases: &[String],
     msg_token: Option<String>,
     msg_id: Option<String>,
     name: Option<String>,
@@ -176,7 +199,12 @@ fn apply_change(
     let existing = file
         .items
         .iter()
-        .position(|item| item.chat_id == chat_id && item.msg_token == token);
+        .position(|item| item.chat_id == chat_id && item.msg_token == token)
+        .or_else(|| {
+            file.items
+                .iter()
+                .position(|item| aliases.contains(&item.chat_id) && item.msg_token == token)
+        });
     match action {
         "add" | "rename" => {
             let name = name.as_deref().unwrap_or("").trim();
@@ -201,7 +229,8 @@ fn apply_change(
                         id.strip_prefix(prefix)
                             .and_then(|rest| rest.split_once('_'))
                             .is_some_and(|(chat, rest)| {
-                                canonical_chat(chat) == Some(chat_id.to_owned())
+                                canonical_chat(chat)
+                                    .is_some_and(|chat| chat == chat_id || aliases.contains(&chat))
                                     && (rest == token
                                         || rest.strip_prefix(token).is_some_and(|suffix| {
                                             suffix == "_out"
@@ -250,6 +279,7 @@ pub async fn bookmarks(
         msg_id,
         name,
         sent_at,
+        chat_aliases,
     } = request;
     let account = profile(&window, &app)?;
     let (who, lid) = identity(&window).await?;
@@ -260,6 +290,7 @@ pub async fn bookmarks(
         return Err("bad_request".into());
     }
     let chat_id = canonical_chat(&chat_id).ok_or("bad_request")?;
+    let aliases = direct_aliases(&chat_id, &chat_aliases);
     let _guard = crate::lock::guard(&GATE);
     lock::require_generation(&app, generation)?;
     if profile(&window, &app)? != account {
@@ -273,14 +304,14 @@ pub async fn bookmarks(
     }
     if action != "list" {
         apply_change(
-            &mut file, &action, &chat_id, msg_token, msg_id, name, sent_at,
+            &mut file, &action, &chat_id, &aliases, msg_token, msg_id, name, sent_at,
         )?;
         jsonfile::save(&path, &file).map_err(|e| e.to_string())?;
     }
     let mut items: Vec<_> = file
         .items
         .into_iter()
-        .filter(|item| item.chat_id == chat_id)
+        .filter(|item| item.chat_id == chat_id || aliases.contains(&item.chat_id))
         .collect();
     items.sort_by(|a, b| {
         b.created_at
@@ -359,6 +390,7 @@ mod tests {
             &mut file,
             "add",
             "456@c.us",
+            &[],
             Some("ABCDEFGHIJKLMNOP".into()),
             Some("ABCDEFGHIJKLMNOP".into()),
             Some("Name".into()),
@@ -385,6 +417,7 @@ mod tests {
             file,
             action,
             chat,
+            &[],
             Some(token.into()),
             Some(id.into()),
             Some(name.into()),
@@ -493,6 +526,31 @@ mod tests {
             "Outgoing",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn a_bookmark_saved_under_the_other_direct_id_is_found() {
+        let aliases = direct_aliases(
+            "456@c.us",
+            &["999@lid".into(), "1@g.us".into(), "777@c.us".into()],
+        );
+        assert_eq!(aliases, vec!["999@lid".to_string()]);
+        assert!(direct_aliases("1@g.us", &["999@lid".into()]).is_empty());
+        let mut file = File::default();
+        let token = "ABCDEFGHIJKLMNOP";
+        edit(&mut file, "add", "999@lid", token, token, "Old").unwrap();
+        apply_change(
+            &mut file,
+            "remove",
+            "456@c.us",
+            &aliases,
+            Some(token.into()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(file.items.is_empty());
     }
 
     #[test]

@@ -217,6 +217,8 @@
       messageChatId: messageChatId,
       sameMessage: sameMessage,
       mapMessage: mapMessage,
+      isContent: isContent,
+      historyLine: historyLine,
       messageToken: messageToken,
       fold: fold,
       isVideoCallControl: isVideoCallControl,
@@ -429,7 +431,26 @@
     return !!(meta && typeof meta !== "function");
   }
 
+  // Every token sent this session: the saved list is only as new as the last
+  // state load, and recentSends expires after a few seconds.
+  var sentTokens = {};
+
+  // Did the stand-in send this message? null while the saved list is unloaded.
+  root.__wrStandinSent = function (chatId, token, text) {
+    if (token && (sentTokens[token] || standinTokens()[token])) return true;
+    var chat = normalizeChatId(chatId);
+    var sending = Object.keys(inflight).some(function (id) {
+      var flight = inflight[id];
+      if (token && flight.token) return token === flight.token;
+      var row = rowFor(chat);
+      return (id === chat || (!!row && row === rowFor(id))) && isStandinEcho(token, text, [], flight, Date.now());
+    });
+    if (sending) return true;
+    return stateLoaded || storageCorrupt ? false : null;
+  };
+
   function rememberSend(chatId, text, token) {
+    if (token) sentTokens[token] = true;
     var bag = recentSends[chatId] || (recentSends[chatId] = []);
     bag.push({ text: text, token: token || "", until: Date.now() + 20000 });
     if (bag.length > 8) bag.shift();
@@ -1489,6 +1510,11 @@
     };
   }
 
+  // One line per message, so its text cannot pose as another sender's line.
+  function historyLine(msg) {
+    return (msg.from_me ? "me" : "them") + ": " + String(msg.text || "").replace(/[\n\r\v\f\u0085\u2028\u2029]+/g, " ");
+  }
+
   function loadRecent(chatId) {
     var wpp = root.WPP;
     if (!wpp || !wpp.chat || typeof wpp.chat.getMessages !== "function") return Promise.resolve([]);
@@ -1626,6 +1652,7 @@
     try {
       var options = { createChat: false, waitForAck: true };
       if (reservedId) options.messageId = reservedId;
+      if (reservedId && typeof root.__whatrustAutomatedSend === "function") root.__whatrustAutomatedSend(reservedId);
       var sent = await new Promise(function (resolve, reject) {
         var timer = setTimeout(function () { reject(new Error("delivery_timeout")); }, 60000);
         Promise.resolve().then(function () {
@@ -1700,7 +1727,7 @@
           if (at >= 0) end = at;
         }
         return list.slice(Math.max(0, end - count), end).map(function (msg) {
-          return (msg.from_me ? "me" : "them") + ": " + msg.text;
+          return historyLine(msg);
         }).join("\n");
       });
     }
@@ -1715,7 +1742,7 @@
     }).then(function (hits) {
       return hits.map(function (hit) {
         return hit.around.map(function (msg) {
-          return (msg.from_me ? "me" : "them") + ": " + msg.text;
+          return historyLine(msg);
         }).join("\n");
       }).join("\n---\n");
     });
@@ -1815,7 +1842,14 @@
     }).then(function () { busyScope[chatId] = false; });
   }
 
+  // Only something a person sent can be answered. Call logs, security and group
+  // notices, deleted messages and not-yet-decrypted placeholders cannot.
+  function isContent(kind) {
+    return /^(text|chat|image|video|ptv|ptt|audio|document|sticker|vcard|multi_vcard|location|live_location|poll_creation|list|list_response|buttons_response|template_button_reply|interactive|interactive_response|template|buttons|order|product|event_creation|groups_v4_invite)$/.test(kind);
+  }
+
   function schedule(chatId, name, msg) {
+    if (!isContent(msg.kind)) return;
     if (!stateLoaded) {
       refresh().then(function () {
         if (stateLoaded) schedule(chatId, name, msg);

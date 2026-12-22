@@ -594,30 +594,49 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// What re-checking a staged file found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StagedCheck {
+    /// matches the release's `SHA256SUMS`
+    Verified,
+    /// can never be installed: delete it
+    Rejected,
+    /// could not be checked now (offline, proxy, unreadable): keep it, do not install it
+    Unverified,
+}
+
 /// Re-check a staged file against the release's `SHA256SUMS`. Used when a
 /// staged update is restored from disk after a restart, so a file swapped on
-/// disk between runs is never installed.
-pub fn verify_staged(release: &Release, path: &Path, kind: AssetKind) -> bool {
+/// disk between runs is never installed. `name` is the asset's published name:
+/// a macOS update waiting beside the bundle still has its temporary file name.
+pub fn verify_staged(
+    release: &Release,
+    path: &Path,
+    name: &str,
+    kind: AssetKind,
+    net: &Net,
+) -> StagedCheck {
     let (_, overridden) = feed();
-    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    // The recorded file name must be an asset this release actually publishes
-    // for this kind, so a restored path cannot point at something else.
+    // The recorded name must be an asset this release actually publishes for
+    // this kind.
     let listed = release.assets.iter().any(|asset| {
         asset.name == name && safe_asset_name(&asset.name) && asset_matches_kind(&asset.name, kind)
     });
     if !listed {
-        return false;
+        return StagedCheck::Rejected;
     }
-    let net = Net::default();
-    let Ok(want) = expected_checksum(&net, release, name, overridden) else {
-        return false;
+    let want = match expected_checksum(net, release, name, overridden) {
+        Ok(want) => want,
+        Err(e) if matches!(e.kind, Kind::Network | Kind::Io) => return StagedCheck::Unverified,
+        Err(_) => return StagedCheck::Rejected,
     };
-    let Ok(bytes) = std::fs::read(path) else {
-        return false;
-    };
-    hex(&Sha256::digest(&bytes)).eq_ignore_ascii_case(&want)
+    match std::fs::read(path) {
+        Ok(bytes) if hex(&Sha256::digest(&bytes)).eq_ignore_ascii_case(&want) => {
+            StagedCheck::Verified
+        }
+        Ok(_) => StagedCheck::Rejected,
+        Err(_) => StagedCheck::Unverified,
+    }
 }
 
 /// Whether an asset file name is of `kind`, independent of the CPU arch.
@@ -850,6 +869,24 @@ fn private_dir_in(root: &Path) -> std::io::Result<PathBuf> {
 
 fn release_private(dir: &Path) {
     crate::lock::guard(private_locks()).remove(dir);
+}
+
+/// Take over the private folder of an installer staged by a previous run, so
+/// that [`clean_stale`] leaves it alone.
+pub fn adopt_private(dir: &Path) {
+    let mut locks = crate::lock::guard(private_locks());
+    if locks.contains_key(dir) {
+        return;
+    }
+    let Ok(lock) = std::fs::OpenOptions::new()
+        .write(true)
+        .open(dir.join(PRIVATE_LOCK))
+    else {
+        return;
+    };
+    if lock.try_lock().is_ok() {
+        locks.insert(dir.to_path_buf(), lock);
+    }
 }
 
 /// Remove private update folders a crashed or finished run left behind (older than a day).
@@ -2085,6 +2122,50 @@ mod tests {
         assert!(!abandoned.exists());
         assert_eq!(std::fs::read(unrelated.join("document")).unwrap(), b"keep");
         release_private(&active);
+    }
+
+    #[test]
+    fn an_adopted_private_folder_survives_stale_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = private_dir_in(root.path()).unwrap();
+        release_private(&dir); // the run that downloaded it has gone
+        adopt_private(&dir);
+        clean_stale_in(root.path(), Duration::ZERO);
+        assert!(dir.exists());
+        release_private(&dir);
+        clean_stale_in(root.path(), Duration::ZERO);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_staged_file_is_verified_under_its_asset_name_not_its_temp_name() {
+        let _g = env_lock();
+        std::env::set_var(FEED_ENV, "/x");
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join(".whatrust-update-abc123");
+        std::fs::write(&path, b"new build").unwrap();
+        let name = "whatRust_9.0.0_aarch64.app.tar.gz";
+        let sums = d.path().join("SHA256SUMS");
+        std::fs::write(&sums, format!("{}  {name}\n", sha(b"new build"))).unwrap();
+        let release = parse_release(&release_json(
+            "v9.0.0",
+            &[(name, "/unused"), ("SHA256SUMS", sums.to_str().unwrap())],
+        ))
+        .unwrap();
+        let check = |name: &str, kind| verify_staged(&release, &path, name, kind, &Net::default());
+        let good = check(name, AssetKind::MacTar);
+        let unlisted = check(".whatrust-update-abc123", AssetKind::MacTar);
+        let wrong_kind = check(name, AssetKind::Nsis);
+        std::fs::write(&path, b"swapped").unwrap();
+        let tampered = check(name, AssetKind::MacTar);
+        std::fs::remove_file(&sums).unwrap();
+        let unreachable = check(name, AssetKind::MacTar);
+        std::env::remove_var(FEED_ENV);
+        assert_eq!(good, StagedCheck::Verified);
+        assert_eq!(unlisted, StagedCheck::Rejected);
+        assert_eq!(wrong_kind, StagedCheck::Rejected);
+        assert_eq!(tampered, StagedCheck::Rejected);
+        assert_eq!(unreachable, StagedCheck::Unverified);
     }
 
     #[cfg(unix)]

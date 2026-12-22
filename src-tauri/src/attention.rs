@@ -21,6 +21,12 @@ const SLOT_FORMAT: &str = "%Y-%m-%d/%H:%M";
 const LOOKBACK: u64 = 7 * DAY;
 const READY_FOR: u64 = 150_000;
 const MAX_REQUESTS_PER_SLOT: usize = 80;
+const HELD_CHAT_RETRY: u64 = 6 * 60 * 60 * 1000;
+// Done, dismissed and moved items are removed this long after they were closed.
+const CLOSED_RETENTION: u64 = 90 * DAY;
+// This many provider rejections with no success between them point at the
+// request format or settings rather than at particular chats.
+const MAX_REJECTED_CHATS: u32 = 3;
 const NANOS_PER_CENT: u64 = 10_000_000;
 
 #[derive(Default)]
@@ -180,6 +186,26 @@ struct Chat {
     seen: BTreeMap<String, (u64, String)>,
     edits: BTreeMap<String, (u64, u64)>,
     decisions: Vec<DecisionRecord>,
+    /// Set when a request for this chat alone cannot be sent: the provider it
+    /// was built for, and when to try again.
+    held: Option<(Provider, u64)>,
+}
+
+impl Chat {
+    fn hold(&mut self, provider: Provider, at: u64) {
+        self.held = Some((provider, at.saturating_add(HELD_CHAT_RETRY)));
+    }
+
+    /// Still queued after this provider rejected it, whether or not the next
+    /// attempt is due yet.
+    fn awaits_retry(&self, provider: Provider) -> bool {
+        self.pending_since > 0 && self.held.is_some_and(|(held_for, _)| held_for == provider)
+    }
+
+    fn is_held(&self, provider: Provider, at: u64) -> bool {
+        self.held
+            .is_some_and(|(held_for, until)| held_for == provider && at < until)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -292,6 +318,12 @@ struct Item {
     review_close: bool,
     #[serde(default)]
     resolution_message: Option<TodoMessageRef>,
+    /// When the disappearing message quoted in `resolution_message` expires.
+    #[serde(default)]
+    resolution_expires_at: Option<u64>,
+    /// When the item was first seen closed; starts the retention period.
+    #[serde(default)]
+    closed_at: Option<u64>,
     #[serde(default)]
     auto_resolved: bool,
     #[serde(default)]
@@ -830,6 +862,74 @@ pub fn delete_account(app: &AppHandle, id: &str) -> Result<(), String> {
     result.map_err(|error| format!("Could not remove Needs Attention data: {error}"))
 }
 
+/// Removes a resolution excerpt once the disappearing message it quotes has
+/// expired, including after that message left the retained context.
+fn expire_resolution(item: &mut Item, messages: &[Message], at: u64) -> bool {
+    let Some(resolution) = &item.resolution_message else {
+        return item.resolution_expires_at.take().is_some();
+    };
+    let expiry = match messages
+        .iter()
+        .find(|message| message.message.msg_id == resolution.msg_id)
+    {
+        Some(message) => message
+            .expires_at
+            .into_iter()
+            .chain(item.resolution_expires_at)
+            .min(),
+        // Saved before the expiry was recorded: assume the source's timer.
+        None => item.resolution_expires_at.or_else(|| {
+            let timer = item
+                .source_expires_at?
+                .checked_sub(item.message.msg_epoch?)?;
+            Some(resolution.msg_epoch?.saturating_add(timer))
+        }),
+    };
+    if expiry.is_some_and(|expiry| expiry <= at) {
+        item.resolution_message = None;
+        item.resolution_expires_at = None;
+        item.review_close = false;
+        return true;
+    }
+    let changed = item.resolution_expires_at != expiry;
+    item.resolution_expires_at = expiry;
+    changed
+}
+
+/// Drops items that have stayed done, dismissed or moved for the whole
+/// retention period. Explicit "not useful" and delay feedback is kept, as is
+/// any item whose source message is still retained and could recreate it.
+fn retire_closed(chat: &mut Chat, at: u64) -> bool {
+    let mut changed = false;
+    for item in &mut chat.items {
+        let closed = matches!(item.state, Status::Done | Status::Dismissed | Status::Moved);
+        if closed != item.closed_at.is_some() {
+            item.closed_at = closed.then_some(at);
+            changed = true;
+        }
+    }
+    let before = chat.items.len();
+    // Muted-kind rules are labelled with the first item's chat name.
+    let mut keep_first = !chat.muted.is_empty();
+    let messages = &chat.messages;
+    chat.items.retain(|item| {
+        std::mem::take(&mut keep_first)
+            || item
+                .closed_at
+                .is_none_or(|closed| at.saturating_sub(closed) < CLOSED_RETENTION)
+            || (item.state != Status::Moved && item.transfer.is_some())
+            || item.vote.as_deref() == Some("not_useful")
+            || item
+                .correction
+                .as_deref()
+                .is_some_and(|correction| correction.starts_with("delay:"))
+            || messages
+                .iter()
+                .any(|message| message.message.msg_id == item.message.msg_id)
+    });
+    changed || before != chat.items.len()
+}
+
 fn prune(chat: &mut Chat, at: u64) -> bool {
     let mut changed = false;
     for item in &mut chat.items {
@@ -909,6 +1009,9 @@ fn prune(chat: &mut Chat, at: u64) -> bool {
             }
         }
     }
+    for item in &mut chat.items {
+        changed |= expire_resolution(item, &chat.messages, at);
+    }
     // Keep a small overlapping context and compact tombstones for work the
     // user acted on. Pending revisions are never evicted as ordinary context.
     let old = chat.messages.len();
@@ -943,6 +1046,7 @@ fn prune(chat: &mut Chat, at: u64) -> bool {
             changed = true;
         }
     }
+    changed |= retire_closed(chat, at);
     let count = chat.decisions.len();
     chat.decisions.retain(|d| {
         at.saturating_sub(d.checked_at) <= LOOKBACK
@@ -1098,12 +1202,14 @@ fn snapshot(
         let mut items = Vec::new();
         let mut rules = Vec::new();
         let mut pending = 0;
+        let mut held = false;
         for (id_chat, mut c) in chats(tx, id)? {
             if prune(&mut c, at) {
                 save_chat(tx, id, &id_chat, &c)?;
             }
             let included = allowed(&a.prefs, &id_chat);
             pending += usize::from(included && c.pending_since > 0);
+            held |= included && c.awaits_retry(a.prefs.provider);
             for &kind in &c.muted {
                 let name = c.items.first().map(|i| &i.message.chat_name);
                 rules.push(serde_json::json!({"id": rule_id(&id_chat, kind), "chat_name": name, "kind": kind}));
@@ -1165,7 +1271,7 @@ fn snapshot(
         } else if !ready {
             "offline"
         } else {
-            a.pause.as_str()
+            shown_pause(&a.pause, held)
         };
         Ok(serde_json::json!({
             "enabled": a.prefs.enabled, "awake": awake, "provider": a.prefs.provider,
@@ -1180,6 +1286,17 @@ fn snapshot(
             "items":items, "rules":rules, "undo_note":undo_note,
         }))
     })
+}
+
+/// A provider that rejects everything may leave too few pending chats to reach
+/// `MAX_REJECTED_CHATS`, so held chats are reported. This is display only and,
+/// unlike a stored pause, does not stop other chats from being checked.
+fn shown_pause(stored: &str, held: bool) -> &str {
+    if stored.is_empty() && held {
+        "held"
+    } else {
+        stored
+    }
 }
 
 fn push(app: &AppHandle, id: &str) {
@@ -1844,6 +1961,8 @@ fn new_item(
         source_from_me: false,
         review_close: false,
         resolution_message: None,
+        resolution_expires_at: None,
+        closed_at: None,
         auto_resolved: false,
         auto_resolved_message_time: None,
         auto_resolution_evidence_id: None,
@@ -2011,6 +2130,7 @@ pub fn attention_action(
         }
         item.pending_resolution = None;
         item.auto_invalidated = false;
+        item.closed_at = None;
         match action.as_str() {
             "done" | "already_handled" => {
                 item.state = Status::Done;
@@ -2110,6 +2230,7 @@ fn finish_move(item: &mut Item, destination: String) {
     remember(item);
     item.moved_id = Some(destination);
     item.state = Status::Moved;
+    item.closed_at = None;
     item.vote = Some("useful".into());
     item.state_version += 1;
 }
@@ -2496,6 +2617,7 @@ struct Run {
     generation: u64,
     epoch: u64,
     deferred: BTreeSet<String>,
+    rejected: u32,
 }
 
 fn begin_runs(app: &AppHandle) -> Result<Vec<Run>, String> {
@@ -2528,6 +2650,7 @@ fn begin_runs(app: &AppHandle) -> Result<Vec<Run>, String> {
                 generation: a.generation,
                 epoch: runtime.epoch,
                 deferred: BTreeSet::new(),
+                rejected: 0,
             });
         }
         Ok(runs)
@@ -2677,8 +2800,13 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
     let Some(work) = next_work(app, run)? else {
         return Ok(false);
     };
+    if work.chat.is_held(work.provider, now()) {
+        run.deferred.insert(work.chat_id);
+        return Ok(true);
+    }
     let (batch, prepared) =
         model::pack_with_direction(&work.chat, work.provider, work.include_outgoing);
+    let sent = matches!(prepared, Some(Ok(_)));
     let result = if let Some(Ok(req)) = &prepared {
         let reservation = account_transaction(app, &run.id, |tx, runtime| {
             let mut a = account(tx, &run.id)?;
@@ -2739,6 +2867,9 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
             ..Default::default()
         }
     };
+    let rejected = result.failure == Some(Failure::InvalidRequest);
+    // A request that did not fit was never sent and says nothing about others.
+    let account_wide = rejected && sent && run.rejected + 1 >= MAX_REJECTED_CHATS;
     let mut defer = false;
     let keep_going = account_transaction(app, &run.id, |tx, runtime| {
         let mut a = account(tx, &run.id)?;
@@ -2748,6 +2879,17 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
             return Ok(false);
         }
         let at = now();
+        if rejected && !account_wide {
+            let mut c = chat(tx, &run.id, &work.chat_id)?;
+            c.hold(work.provider, at);
+            save_chat(tx, &run.id, &work.chat_id, &c)?;
+            if a.pause != "review" {
+                a.pause.clear();
+                save_account(tx, &run.id, &a)?;
+            }
+            defer = true;
+            return Ok(true);
+        }
         a.pause = provider_pause(result.failure, !result.answers.is_empty()).into();
         let stopped = matches!(
             a.pause.as_str(),
@@ -2788,6 +2930,7 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
             &linked,
         )?;
         c.checked = batch.through;
+        c.held = None;
         c.pending_since = if c.checked < c.revision { at } else { 0 };
         prune(&mut c, at);
         a.last_checked = at;
@@ -2795,6 +2938,11 @@ async fn process(app: &AppHandle, run: &mut Run) -> Result<bool, String> {
         save_account(tx, &run.id, &a)?;
         Ok(true)
     })?;
+    if rejected && sent {
+        run.rejected += 1;
+    } else if sent {
+        run.rejected = 0;
+    }
     if defer {
         run.deferred.insert(work.chat_id);
     }
@@ -3518,6 +3666,72 @@ mod tests {
         restore(&mut chat.items[0]);
         assert!(chat.items[0].auto_resolved);
         assert!(chat.items[0].resolution_message.is_none());
+    }
+
+    #[test]
+    fn attention_evicted_resolution_excerpt_is_scrubbed_at_expiry() {
+        let mut chat = Chat::default();
+        let mut item = new_item(
+            message(1, "Send the invoice.").message,
+            "source:0".into(),
+            Kind::Reply,
+            "Send the invoice.".into(),
+            1_000,
+        )
+        .unwrap();
+        item.review_close = true;
+        item.resolution_message = Some(message(2, "Here it is.").message);
+        item.resolution_expires_at = Some(5_000);
+        chat.items.push(item);
+        prune(&mut chat, 4_999);
+        assert!(chat.items[0].resolution_message.is_some());
+        assert!(prune(&mut chat, 5_000));
+        assert!(chat.items[0].resolution_message.is_none());
+        assert!(!chat.items[0].review_close);
+    }
+
+    #[test]
+    fn attention_only_long_closed_items_without_feedback_are_removed() {
+        let mut chat = Chat::default();
+        for (n, state) in [
+            (1, Status::Done),
+            (2, Status::Dismissed),
+            (3, Status::Open),
+            (4, Status::Review),
+        ] {
+            let source = message(n, "Send the invoice.").message;
+            let mut item = new_item(
+                source,
+                n.to_string(),
+                Kind::Action,
+                "Send".into(),
+                n * 1_000,
+            )
+            .unwrap();
+            item.state = state;
+            chat.items.push(item);
+        }
+        chat.items[1].vote = Some("not_useful".into());
+        assert!(prune(&mut chat, 10_000));
+        prune(&mut chat, 10_000 + CLOSED_RETENTION - 1);
+        assert_eq!(chat.items.len(), 4);
+        assert!(prune(&mut chat, 10_000 + CLOSED_RETENTION));
+        let left: Vec<_> = chat.items.iter().map(|item| item.anchor.as_str()).collect();
+        assert_eq!(left, ["2", "3", "4"]);
+    }
+
+    #[test]
+    fn attention_held_chat_is_shown_without_replacing_a_stored_pause() {
+        let mut chat = Chat {
+            pending_since: 1,
+            ..Default::default()
+        };
+        chat.hold(Provider::Openai, 1_000);
+        assert!(chat.awaits_retry(Provider::Openai));
+        assert!(!chat.awaits_retry(Provider::Jev));
+        assert_eq!(shown_pause("", true), "held");
+        assert_eq!(shown_pause("budget", true), "budget");
+        assert_eq!(shown_pause("", false), "");
     }
 
     #[test]
@@ -6064,6 +6278,55 @@ mod tests {
     }
 
     #[test]
+    fn attention_oversized_message_sends_fewer_obligations_without_resolving_them() {
+        let mut chat = Chat::default();
+        let quotes = |count: usize| "\"a".repeat(count);
+        let text = format!("{}? {}. {}!", quotes(170), quotes(170), quotes(170));
+        merge_message(&mut chat, message(9, &text), 9_000);
+        for n in 1..=8 {
+            let source = message(n, &quotes(180)).message;
+            chat.items.push(
+                new_item(source, n.to_string(), Kind::Action, quotes(90), n * 1_000).unwrap(),
+            );
+        }
+        for provider in [Provider::Openai, Provider::Gemini, Provider::Jev] {
+            let full = model::prepare(&chat, 1);
+            assert!(provider.prepare(&full.input, &full.questions).is_err());
+            let (batch, request) = model::pack(&chat, provider);
+            assert!(request.is_some_and(|result| result.is_ok()), "{provider:?}");
+            assert_eq!(batch.through, chat.revision);
+            let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
+            let tracked = input["tracked_obligations"].as_array().unwrap().len();
+            assert!((1..8).contains(&tracked), "{provider:?}: {tracked}");
+            let mut checked = chat.clone();
+            model::apply_with_auto(
+                &mut checked,
+                &batch,
+                &BTreeMap::new(),
+                provider,
+                10_000,
+                true,
+            )
+            .unwrap();
+            assert!(chat.items.iter().all(|tracked| checked
+                .items
+                .iter()
+                .any(|item| item.id == tracked.id && item.state == Status::Open)));
+        }
+    }
+
+    #[test]
+    fn attention_rejected_chat_is_held_for_that_provider_only() {
+        let mut chat = Chat::default();
+        assert!(!chat.is_held(Provider::Openai, 1_000));
+        chat.hold(Provider::Openai, 1_000);
+        let restored: Chat = decode(encode(&chat).unwrap()).unwrap();
+        assert!(restored.is_held(Provider::Openai, 1_000 + HELD_CHAT_RETRY - 1));
+        assert!(!restored.is_held(Provider::Openai, 1_000 + HELD_CHAT_RETRY));
+        assert!(!restored.is_held(Provider::Jev, 1_000));
+    }
+
+    #[test]
     fn attention_idle_chat_needs_no_provider_and_budget_is_shared_across_accounts() {
         assert!(model::pack(&Chat::default(), Provider::Openai).1.is_none());
         let mut c = Connection::open_in_memory().unwrap();
@@ -6110,6 +6373,7 @@ mod tests {
             generation: 0,
             epoch: 0,
             deferred: BTreeSet::new(),
+            rejected: 0,
         };
         assert_eq!(pending_chat(&c, &run).unwrap().unwrap().0, "busy");
         run.deferred.insert("busy".into());

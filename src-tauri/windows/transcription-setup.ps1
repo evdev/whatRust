@@ -138,6 +138,20 @@ function Publish-CohereConfig($config, $json, $existingHash) {
   } finally { Remove-Item -LiteralPath $stagedConfig, $backupConfig -Force -ErrorAction SilentlyContinue }
 }
 
+# Remove every bundle except the configured one: replaced setups and staging
+# left by an interrupted run. The caller holds the setup lock. Nothing is removed
+# when the configuration cannot be understood.
+function Remove-UnusedCohereBundles($base, $config) {
+  $keep = $null
+  if (Test-Path -LiteralPath $config -PathType Leaf) {
+    try { $keep = Split-Path -Leaf (Get-Content -LiteralPath $config -Raw | ConvertFrom-Json).bundle_dir } catch { return }
+    if (-not $keep) { return }
+  }
+  Get-ChildItem -LiteralPath $base -Directory -Force -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -like 'bundle-*' -and $_.Name -ne $keep -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+    ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue }
+}
+
 function Install-Cohere {
   $config = Join-Path $env:APPDATA 'com.karem.whatrust\cohere-asr.json'
   $existingHash = $null
@@ -152,6 +166,11 @@ function Install-Cohere {
   }
   $manifest = Get-Content -LiteralPath (Join-Path $HelperDir 'cohere-packages.json') -Raw | ConvertFrom-Json
   $base = Join-Path $env:LOCALAPPDATA 'whatRust\cohere'
+  New-Item -ItemType Directory -Force -Path $base | Out-Null
+  # Shared with the app's setup, so neither removes the other's staging.
+  $lock = [IO.File]::Open((Join-Path $base '.setup.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+  try {
+  Remove-UnusedCohereBundles $base $config
   $bundle = Join-Path $base ('bundle-' + [guid]::NewGuid().ToString('N'))
   $runtime = Join-Path $bundle 'python'
   $cache = Join-Path $bundle 'setup-downloads'
@@ -189,6 +208,8 @@ function Install-Cohere {
   $json = @{ bundle_dir = $bundle; model = $kind; gpu_device_id = $gpuDevice; cuda = $cudaEnabled } | ConvertTo-Json -Compress
   # Stage beside the config, then atomically replace only the version we saw.
   Publish-CohereConfig $config $json $existingHash
+  # Only now is the previous bundle no longer needed.
+  Remove-UnusedCohereBundles $base $config
   Write-Output "Cohere $kind is configured."
   } catch {
     # Only discard the unique bundle created by this invocation, never a prior install.
@@ -199,6 +220,7 @@ function Install-Cohere {
     }
     throw
   }
+  } finally { $lock.Dispose() }
 }
 
 function Install-Transcription([string]$Architecture) {

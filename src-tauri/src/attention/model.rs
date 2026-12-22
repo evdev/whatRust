@@ -162,60 +162,109 @@ pub(super) fn pack(c: &Chat, provider: Provider) -> (Batch, Option<Result<Prepar
     pack_with_direction(c, provider, true)
 }
 
-pub(super) fn pack_with_direction(
+/// How much surrounding material goes into one request.
+#[derive(Clone, Copy)]
+struct Bounds {
+    tracked: usize,
+    context: usize,
+    later: usize,
+}
+
+const FULL: Bounds = Bounds {
+    tracked: 8,
+    context: 7,
+    later: 2,
+};
+
+// Tried in turn on a single message that does not fit with everything. At least
+// one obligation stays so that the message is still compared with tracked work.
+const REDUCED: [Bounds; 3] = [
+    Bounds {
+        tracked: 4,
+        context: 4,
+        later: 2,
+    },
+    Bounds {
+        tracked: 2,
+        context: 2,
+        later: 1,
+    },
+    Bounds {
+        tracked: 1,
+        context: 0,
+        later: 0,
+    },
+];
+
+type Packed = (Batch, Option<Result<Prepared, Failure>>);
+
+pub(super) fn pack_with_direction(c: &Chat, provider: Provider, include_outgoing: bool) -> Packed {
+    let full = (1..=4).rev().map(|limit| (limit, FULL));
+    let reduced = REDUCED.into_iter().map(|bounds| (1, bounds));
+    let mut oversized = None;
+    for (limit, bounds) in full.chain(reduced) {
+        let packed = fit(c, provider, limit, include_outgoing, bounds);
+        if !matches!(packed.1, Some(Err(_))) {
+            return packed;
+        }
+        oversized = Some(packed);
+    }
+    oversized.expect("at least one size is tried")
+}
+
+fn fit(
     c: &Chat,
     provider: Provider,
+    limit: usize,
     include_outgoing: bool,
-) -> (Batch, Option<Result<Prepared, Failure>>) {
-    for limit in (1..=4).rev() {
-        let mut batch = prepare_with_direction(c, limit, include_outgoing);
-        if batch.questions.is_empty() {
-            return (batch, None);
-        }
-        if let Ok(request) = provider.prepare(&batch.input, &batch.questions) {
-            return (batch, Some(Ok(request)));
-        }
-        if !batch.carried.is_empty() {
-            if let Ok(mut input) = serde_json::from_str::<serde_json::Value>(&batch.input) {
-                input["carried_resolution_evidence"] = json!([]);
-                batch.input = input.to_string();
-                batch.carried.clear();
-                for question in &mut batch.questions {
-                    question
-                        .choices
-                        .retain(|(choice, _)| !choice.starts_with("carried_"));
-                }
-                batch
-                    .questions
-                    .retain(|question| question.choices.len() > 1);
-                batch.incomplete = true;
-                if batch.questions.is_empty() {
-                    return (batch, None);
-                }
-                if let Ok(request) = provider.prepare(&batch.input, &batch.questions) {
-                    return (batch, Some(Ok(request)));
-                }
-            }
-        }
+    bounds: Bounds,
+) -> Packed {
+    let mut batch = prepare_bounded(c, limit, include_outgoing, bounds);
+    // Missing context can hide a later correction, so never close work from it.
+    batch.incomplete |= bounds.context < FULL.context || bounds.later < FULL.later;
+    if batch.questions.is_empty() {
+        return (batch, None);
+    }
+    let mut request = provider.prepare(&batch.input, &batch.questions);
+    if request.is_ok() {
+        return (batch, Some(request));
+    }
+    if !batch.carried.is_empty() {
         if let Ok(mut input) = serde_json::from_str::<serde_json::Value>(&batch.input) {
-            if input.get("participants").is_some() {
-                if let Some(conversation) = input["conversation"].as_array_mut() {
-                    conversation.retain(|entry| entry["role"] != "context");
-                }
-                input["participants"] = json!({});
-                input["group_context_incomplete"] = json!(true);
-                batch.incomplete = true;
-                batch.input = input.to_string();
-                if let Ok(request) = provider.prepare(&batch.input, &batch.questions) {
-                    return (batch, Some(Ok(request)));
-                }
+            input["carried_resolution_evidence"] = json!([]);
+            batch.input = input.to_string();
+            batch.carried.clear();
+            for question in &mut batch.questions {
+                question
+                    .choices
+                    .retain(|(choice, _)| !choice.starts_with("carried_"));
+            }
+            batch
+                .questions
+                .retain(|question| question.choices.len() > 1);
+            batch.incomplete = true;
+            if batch.questions.is_empty() {
+                return (batch, None);
+            }
+            request = provider.prepare(&batch.input, &batch.questions);
+            if request.is_ok() {
+                return (batch, Some(request));
             }
         }
     }
-    let batch = prepare_with_direction(c, 1, include_outgoing);
-    let request =
-        (!batch.questions.is_empty()).then(|| provider.prepare(&batch.input, &batch.questions));
-    (batch, request)
+    if let Ok(mut input) = serde_json::from_str::<serde_json::Value>(&batch.input) {
+        if input.get("participants").is_some() {
+            if let Some(conversation) = input["conversation"].as_array_mut() {
+                conversation.retain(|entry| entry["role"] != "context");
+            }
+            input["participants"] = json!({});
+            input["group_context_incomplete"] = json!(true);
+            batch.incomplete = true;
+            batch.input = input.to_string();
+            request = provider.prepare(&batch.input, &batch.questions);
+        }
+    }
+    (batch, Some(request))
 }
 
 #[cfg(test)]
@@ -223,7 +272,12 @@ pub(super) fn prepare(c: &Chat, limit: usize) -> Batch {
     prepare_with_direction(c, limit, true)
 }
 
+#[cfg(test)]
 pub(super) fn prepare_with_direction(c: &Chat, limit: usize, include_outgoing: bool) -> Batch {
+    prepare_bounded(c, limit, include_outgoing, FULL)
+}
+
+fn prepare_bounded(c: &Chat, limit: usize, include_outgoing: bool, bounds: Bounds) -> Batch {
     let mut pending: Vec<_> = c
         .messages
         .iter()
@@ -360,7 +414,7 @@ pub(super) fn prepare_with_direction(c: &Chat, limit: usize, include_outgoing: b
     });
     let mut omitted_sources: Vec<_> = existing
         .iter()
-        .skip(8)
+        .skip(bounds.tracked)
         .filter(|i| matches!(i.state, Status::Open | Status::Review))
         .map(|i| i.message.msg_id.clone())
         .collect();
@@ -373,7 +427,7 @@ pub(super) fn prepare_with_direction(c: &Chat, limit: usize, include_outgoing: b
             })
             .map(|item| item.message.msg_id.clone()),
     );
-    existing.truncate(8);
+    existing.truncate(bounds.tracked);
     for (entry, message) in shared
         .iter_mut()
         .zip(pending.iter().filter(|message| !message.deleted))
@@ -486,12 +540,12 @@ pub(super) fn prepare_with_direction(c: &Chat, limit: usize, include_outgoing: b
                 && m.incoming_revision <= c.checked
                 && !later
                     .iter()
-                    .take(2)
+                    .take(bounds.later)
                     .any(|later| later.message.msg_id == m.message.msg_id)
         })
         .collect();
     context.sort_by_key(|m| (m.at_ms, message_order(m)));
-    let skip = context.len().saturating_sub(7);
+    let skip = context.len().saturating_sub(bounds.context);
     let mut conversation: Vec<serde_json::Value> = context.into_iter().skip(skip).map(|m| json!({
         "role": "context", "speaker": named_speaker(m, &mut speakers, &mut participants),
         "sent_at_ms": m.at_ms, "_order": message_order(m), "kind": m.kind,
@@ -499,7 +553,7 @@ pub(super) fn prepare_with_direction(c: &Chat, limit: usize, include_outgoing: b
         "attachment_unavailable": m.unavailable,
     })).collect();
     let mut context_passages = Vec::new();
-    for m in later.iter().take(2) {
+    for m in later.iter().take(bounds.later) {
         let mut labels = Vec::new();
         if m.incoming_revision <= c.checked && !m.unavailable {
             for (clause, (start, part)) in pieces(&m.message.snippet).enumerate() {
@@ -706,7 +760,7 @@ pub(super) fn prepare_with_direction(c: &Chat, limit: usize, include_outgoing: b
         if pending
             .iter()
             .copied()
-            .chain(later.iter().take(2).copied())
+            .chain(later.iter().take(bounds.later).copied())
             .any(|m| {
                 !m.deleted
                     && !m.unavailable
@@ -1240,6 +1294,7 @@ pub(super) fn apply_with_auto_excluding(
                     let mut evidence = passage.msg.message.clone();
                     evidence.snippet = passage.text.clone();
                     item.resolution_message = Some(evidence);
+                    item.resolution_expires_at = passage.msg.expires_at;
                     item.state = Status::Done;
                     item.auto_resolved = true;
                     item.auto_resolved_message_time = Some(passage.msg.at_ms);
@@ -1283,6 +1338,7 @@ pub(super) fn apply_with_auto_excluding(
             }
             item.review_close = true;
             item.resolution_message = Some(passage.msg.message.clone());
+            item.resolution_expires_at = passage.msg.expires_at;
             item.state_version += 1;
         }
     }

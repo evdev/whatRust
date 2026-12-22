@@ -19,6 +19,17 @@
   var FULL_SCAN_MS = 10 * 60 * 1000;
   var SCAN_OVERLAP_MS = 10 * 60 * 1000;
   var VOICE_WAIT_MS = 60 * 60 * 1000;
+  // Failed messages, kept in memory only: { generation, text, failures, attempts, retryAt, seen }.
+  var failed = new Map();
+  var FAILED_LIMIT = 512;
+  var MAX_ATTEMPTS = 3;
+  var MAX_BACKOFF_MS = 10 * 60 * 1000;
+  // This many failures in a row looks like an outage, not like bad messages.
+  var FAILURE_RUN_LIMIT = 3;
+  var translations = 0;
+  // Errors that every message would get. They never count against one message.
+  var GLOBAL_ERRORS = /^(locked|unavailable|identity_unavailable|identity_changed|forbidden|no_key|cli_missing|cli_auth|cli_flags|busy|settings_changed|disabled|rate_limit)\b/;
+  var MESSAGE_ERRORS = /^(llm_rejected|llm_truncated|too_long|invalid_response|empty_response|bad_request)\b/;
   var scanning = null;
   var refreshRequested = false;
   var watching = null;
@@ -33,6 +44,29 @@
   // target language must not reuse the previous language from this cache.
   var scopeKey = "";
 
+  function errorCode(error) {
+    return String(typeof error === "string" ? error : error && error.message || "");
+  }
+  // Offline, rate limit, and provider faults share one code ("llm"), so such a
+  // failure only counts as an attempt if another translation succeeded since
+  // this message last failed. Until then it just waits longer between tries.
+  function noteFailure(key, generation, text, error) {
+    var code = errorCode(error);
+    if (GLOBAL_ERRORS.test(code)) return;
+    var previous = failed.get(key);
+    if (previous && (previous.generation !== generation || previous.text !== text)) previous = null;
+    var failures = (previous ? previous.failures : 0) + 1;
+    var counts = MESSAGE_ERRORS.test(code) || !!previous && translations > previous.seen;
+    failed.delete(key);
+    if (failed.size >= FAILED_LIMIT) failed.delete(failed.keys().next().value);
+    failed.set(key, {
+      generation: generation, text: text, failures: failures,
+      attempts: (previous ? previous.attempts : 0) + (counts ? 1 : 0),
+      // The first retry is due at the next scan.
+      retryAt: failures < 2 ? 0 : Date.now() + Math.min(MAX_BACKOFF_MS, 30000 * Math.pow(2, failures - 1)),
+      seen: translations,
+    });
+  }
   function accountIdentity() {
     if (typeof root.__wrMediaAccountIdentity !== "function") return null;
     try { return root.__wrMediaAccountIdentity() || ""; } catch (_) { return ""; }
@@ -42,7 +76,7 @@
     if (wpp !== scopeWpp || identity !== scopeIdentity) {
       scopeWpp = wpp; scopeIdentity = identity;
       cacheEpoch++; stateRevision++;
-      states = Object.create(null); pending = Object.create(null); swept = Object.create(null); completed.clear();
+      states = Object.create(null); pending = Object.create(null); swept = Object.create(null); completed.clear(); failed.clear();
       scanning = null; refreshRequested = false;
       clearPrompt();
       if (mountedInfo) mountedInfo.control.remove();
@@ -86,6 +120,7 @@
     cacheEpoch++;
     stateRevision++;
     completed.clear();
+    failed.clear();
     swept = Object.create(null);
     pending = Object.create(null);
     scanning = null;
@@ -134,7 +169,8 @@
     return String(message && (message.body || message.text) || attrs.body || "");
   }
   // Resolves to "voice" when the note has no transcript yet, "retry" when the
-  // message must be offered again, and nothing when it needs no more work.
+  // message must be offered again, "backoff" when an earlier failure is still
+  // waiting, and nothing when it needs no more work.
   async function processMessage(message, expectedChat, live) {
     if (root.__whatrustLocked || !syncScope()) return;
     var id = messageId(message);
@@ -168,7 +204,20 @@
       if (cached && cached.generation === state.generation && cached.text === text
           && cached.scope === scopeKey) return;
       if (cached) completed.delete(key);
-      var result = await invoke("auto_translate_message", { chatId: chat, id: id, text: text, timestampMs: at });
+      var failure = failed.get(key);
+      if (failure && failure.generation === state.generation && failure.text === text) {
+        if (failure.attempts >= MAX_ATTEMPTS) return;
+        if (Date.now() < failure.retryAt) return "backoff";
+      }
+      var result;
+      try {
+        result = await invoke("auto_translate_message", { chatId: chat, id: id, text: text, timestampMs: at });
+      } catch (error) {
+        if (currentWork()) noteFailure(key, state.generation, text, error);
+        throw error;
+      }
+      if (result && result.done) failed.delete(key);
+      if (result && result.translation) translations++;
       // WhatsApp may mutate a message model in place without emitting another
       // event. Never paint the previous version over the edited message.
       var latest = work.latest || { message: message, live: live };
@@ -196,7 +245,7 @@
   }
   root.__wrAutoTranslateLockChanged = function () {
     if (root.__whatrustLocked) {
-      cacheEpoch++; completed.clear(); swept = Object.create(null); scanning = null; refreshRequested = false; clearPrompt();
+      cacheEpoch++; completed.clear(); failed.clear(); swept = Object.create(null); scanning = null; refreshRequested = false; clearPrompt();
       if (mountedInfo) mountedInfo.control.remove();
       mountedInfo = null;
     }
@@ -213,7 +262,7 @@
     var full = !last || last.generation !== state.generation || last.scope !== scopeKey || Date.now() - last.at >= FULL_SCAN_MS || Date.now() < last.at;
     if (!full && !before) floor = Math.max(floor, last.through - SCAN_OVERLAP_MS);
     // A pass that resumes from a cursor has not read the newest messages.
-    var fromNewest = !before, settled = true, newest = 0, waiting = Infinity;
+    var fromNewest = !before, settled = true, newest = 0, waiting = Infinity, failureRun = 0;
     function finished() {
       if (!fromNewest) return;
       if (!settled) { delete swept[chat]; return; }
@@ -240,8 +289,19 @@
         seen[id] = true;
         if (at < floor) continue;
         newest = Math.max(newest, at);
-        var outcome = await processMessage(item, chat);
+        var outcome;
+        try {
+          outcome = await processMessage(item, chat);
+          if (outcome !== "backoff") failureRun = 0;
+        } catch (error) {
+          // Stop on errors that would hit every message. Otherwise skip this
+          // one so that it cannot hold back the messages after it.
+          if (GLOBAL_ERRORS.test(errorCode(error)) || ++failureRun >= FAILURE_RUN_LIMIT) throw error;
+          outcome = "backoff";
+        }
         if (outcome === "retry") settled = false;
+        // Keep a failed message in range of the next incremental pass.
+        else if (outcome === "backoff") waiting = Math.min(waiting, at);
         // A recent voice note may still be transcribing. Keep it in range.
         else if (outcome === "voice" && Date.now() - at < VOICE_WAIT_MS) waiting = Math.min(waiting, at);
       }

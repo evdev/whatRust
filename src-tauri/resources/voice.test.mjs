@@ -95,6 +95,11 @@ assert(api.liveVoiceId({ id: "true_123@c.us_SENT", type: "ptt" }) === "true_123@
 assert(!api.liveVoiceId({ id, type: "video" }), "videos remain on demand");
 assert(api.isVideoMessage({ type: "video" }) && api.isVideoMessage({ attributes: { type: "ptv" } }), "regular and instant videos are eligible");
 assert(!api.isVideoMessage({ type: "image" }) && !api.isVideoMessage({ type: "video", isGif: true }) && !api.isVideoMessage({ type: "video", isViewOnce: true }), "photos, GIFs and view-once videos are excluded");
+assert(!api.isVoiceMessage({ type: "ptt", isViewOnce: true }) && !api.liveVoiceId({ id, type: "ptt", attributes: { viewOnce: true } }), "view-once voice notes are not transcribed");
+assert(api.lifetimeOf({ id, type: "chat", t: 100, ephemeralDuration: 60 }).expiresMs === 160000, "a disappearing message reports its expiry");
+assert(api.lifetimeOf({ id, type: "revoked" }).revoked === true, "a deleted message is reported");
+assert(api.lifetimeOf({ id, type: "chat", latestEditSenderTimestampMs: 5000 }).editedMs === 5000, "an edit is reported");
+assert(api.lifetimeOf({ id, type: "chat", t: 100 }) === null, "an ordinary message reports nothing");
 const thumbnailRow = {
   querySelector: (selector) => selector === "img" ? {} : null,
   querySelectorAll: () => [],
@@ -419,7 +424,7 @@ const replacementId = "false_456@c.us_NEWCONNECTION";
 replacementListeners["chat.new_message"]({ id: replacementId, type: "ptt" });
 oldVoiceListener({ id: "false_456@c.us_OLDCONNECTION", type: "ptt" });
 for (let n = 0; n < 5; n++) await new Promise((resolve) => setImmediate(resolve));
-assert(registrationCount.length === 1, "a replacement WhatsApp object receives one live voice listener");
+assert(registrationCount.filter((event) => event === "chat.new_message").length === 1, "a replacement WhatsApp object receives one live voice listener");
 assert(calls.some(([cmd, noteId]) => cmd === "voice_lookup" && noteId === replacementId), "new connection voice notes are processed");
 assert(!calls.some(([cmd, noteId]) => cmd === "voice_lookup" && noteId === "false_456@c.us_OLDCONNECTION"), "events from the old connection are ignored");
 let replacementTimers = 0;
@@ -765,7 +770,7 @@ const recoveryCalls = [];
 const recovery = {
   location: { origin: "https://web.whatsapp.com" },
   WPP: { isReady: true, on: (event, fn) => {
-    if (++registrations === 1) throw new Error("webview still starting");
+    if (event === "chat.new_message" && ++registrations === 1) throw new Error("webview still starting");
     recoveryListeners[event] = fn;
   }, chat: {
     getMessageById: async () => null,

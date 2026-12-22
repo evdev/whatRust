@@ -89,10 +89,14 @@ fn verified_download(url: &str, expected: &str, destination: &Path) -> Result<()
     {
         return Err("Invalid transcription package metadata".into());
     }
-    let agent = ureq::AgentBuilder::new()
+    let mut agent = ureq::AgentBuilder::new()
         .timeout_connect(std::time::Duration::from_secs(30))
-        .timeout_read(std::time::Duration::from_secs(120))
-        .build();
+        .timeout_read(std::time::Duration::from_secs(120));
+    let proxy = crate::llm::proxy_for(url).map_err(|_| "Download failed: invalid proxy")?;
+    if let Some(proxy) = proxy {
+        agent = agent.proxy(proxy);
+    }
+    let agent = agent.build();
     let response = agent
         .get(url)
         .set("User-Agent", "whatRust-transcription-setup/1")
@@ -360,6 +364,61 @@ fn publish_cohere_config(
     Ok(())
 }
 
+/// Held while a bundle is being built, by this app and by the installer script,
+/// so that neither can remove the other's staging directory.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn lock_bundles(base: &Path) -> Result<File, String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(base.join(".setup.lock"))
+        .map_err(|e| format!("Another transcription setup may be running: {e}"))
+}
+
+/// Remove every bundle under `base` except the configured one: replaced setups
+/// and staging left by an interrupted run. The caller holds [`lock_bundles`].
+/// Nothing is removed when the configuration cannot be understood, and a
+/// directory still in use is left for the next run.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+fn sweep_bundles(config: &Path, base: &Path) {
+    let keep = match fs::read(config) {
+        Ok(bytes) => {
+            let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return;
+            };
+            let Some(name) = value["bundle_dir"]
+                .as_str()
+                .and_then(|dir| Path::new(dir).file_name())
+            else {
+                return;
+            };
+            Some(name.to_os_string())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(_) => return,
+    };
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        // `file_type` does not follow links, so only real directories go.
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir())
+            || !name.to_string_lossy().starts_with("bundle-")
+            || keep
+                .as_ref()
+                .is_some_and(|keep| keep.eq_ignore_ascii_case(&name))
+        {
+            continue;
+        }
+        let _ = fs::remove_dir_all(entry.path());
+    }
+}
+
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 pub(crate) fn install_cohere(
     app: &tauri::AppHandle,
@@ -400,6 +459,8 @@ fn install_cohere_at(
     let manifest: Manifest = serde_json::from_str(include_str!("../windows/cohere-packages.json"))
         .map_err(|e| e.to_string())?;
     fs::create_dir_all(base).map_err(|e| e.to_string())?;
+    let _lock = lock_bundles(base)?;
+    sweep_bundles(config, base);
     let staging = tempfile::Builder::new()
         .prefix("bundle-")
         .tempdir_in(base)
@@ -499,7 +560,10 @@ fn install_cohere_at(
         Err(error) => return Err(cleanup_failed_staging(staging, error)),
     };
     report("Saving the verified transcription setup…");
-    publish_cohere_config(config, old, staging, &kind, gpu, cuda)
+    publish_cohere_config(config, old, staging, &kind, gpu, cuda)?;
+    // Only now is the previous bundle no longer needed.
+    sweep_bundles(config, base);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -676,6 +740,28 @@ mod tests {
             staged_path
         );
         assert!(staged_path.is_dir());
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn sweeping_keeps_only_the_configured_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("cohere");
+        for name in ["bundle-current", "bundle-old", "other"] {
+            fs::create_dir_all(base.join(name)).unwrap();
+        }
+        let config = dir.path().join("cohere-asr.json");
+        fs::write(&config, b"not json").unwrap();
+        sweep_bundles(&config, &base);
+        assert!(base.join("bundle-old").is_dir());
+        let value = serde_json::json!({"bundle_dir": base.join("bundle-current")});
+        fs::write(&config, value.to_string()).unwrap();
+        sweep_bundles(&config, &base);
+        assert!(base.join("bundle-current").is_dir());
+        assert!(base.join("other").is_dir());
+        assert!(!base.join("bundle-old").exists());
+        let _lock = lock_bundles(&base).unwrap();
+        assert!(lock_bundles(&base).is_err());
     }
 
     #[cfg(target_arch = "x86_64")]

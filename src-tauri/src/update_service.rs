@@ -114,52 +114,126 @@ fn forget_staged(app: &AppHandle) {
     });
 }
 
+impl PersistedStaged {
+    fn staged(&self) -> Staged {
+        Staged {
+            path: std::path::PathBuf::from(&self.path),
+            name: self.name.clone(),
+            kind: AssetKind::from_id(&self.kind).unwrap_or(AssetKind::MacTar),
+            cleanup: self.cleanup.as_ref().map(std::path::PathBuf::from),
+        }
+    }
+}
+
+/// What to do with a record left by a previous run.
+enum Judged {
+    Offer(Box<Release>),
+    Discard,
+    /// could not be verified now: neither offer nor delete it
+    Keep,
+}
+
+/// `latest` is what a check in this run already found, if any.
+fn judge_staged(
+    record: &PersistedStaged,
+    current: &semver::Version,
+    latest: Option<&semver::Version>,
+    net: Result<updater::Net, updater::UErr>,
+) -> Judged {
+    let Some(kind) = AssetKind::from_id(&record.kind) else {
+        return Judged::Discard;
+    };
+    let Ok(rel) = serde_json::from_str::<Release>(&record.release) else {
+        return Judged::Discard;
+    };
+    // The copy may have been updated by other means since this was staged
+    // (offering an older archive would be a downgrade), or a newer release
+    // may have replaced it.
+    if rel.version <= *current || latest.is_some_and(|v| *v > rel.version) {
+        return Judged::Discard;
+    }
+    let path = std::path::Path::new(&record.path);
+    if !path.is_file() {
+        return Judged::Discard;
+    }
+    let Ok(net) = net else {
+        return Judged::Keep;
+    };
+    match updater::verify_staged(&rel, path, &record.name, kind, &net) {
+        updater::StagedCheck::Verified => Judged::Offer(Box::new(rel)),
+        updater::StagedCheck::Rejected => Judged::Discard,
+        updater::StagedCheck::Unverified => Judged::Keep,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Restore {
+    Done,
+    /// offline, bad proxy or updater busy: try again later
+    Later,
+}
+
 /// Restore a staged update recorded by a previous run. The file is re-hashed
-/// against the release's `SHA256SUMS` before it is offered again, and a record
-/// whose file is gone or fails the hash is discarded.
-fn restore_staged(app: &AppHandle) {
-    let persisted = load_persisted(app);
-    let Some(record) = persisted.staged else {
-        return;
+/// against the release's `SHA256SUMS` before it is offered again. Uses the
+/// network, so it must not run on the main thread.
+fn restore_staged(app: &AppHandle) -> Restore {
+    let Some(record) = load_persisted(app).staged else {
+        return Restore::Done;
     };
-    let keep = (|| {
-        let kind = AssetKind::from_id(&record.kind)?;
-        let rel: Release = serde_json::from_str(&record.release).ok()?;
-        // The copy may have been updated by other means since this was staged.
-        // Offering an older archive would be a downgrade.
-        if rel.version <= updater::current_version() {
-            return None;
-        }
-        let path = std::path::PathBuf::from(&record.path);
-        if !path.is_file() || !updater::verify_staged(&rel, &path, kind) {
-            return None;
-        }
-        Some((kind, rel, path))
-    })();
-    let Some((kind, rel, path)) = keep else {
-        // The download is unusable now; drop the record and the leftover file.
-        let staged = Staged {
-            path: std::path::PathBuf::from(&record.path),
-            name: record.name.clone(),
-            kind: AssetKind::from_id(&record.kind).unwrap_or(AssetKind::MacTar),
-            cleanup: record.cleanup.as_ref().map(std::path::PathBuf::from),
-        };
-        staged.discard();
-        forget_staged(app);
-        return;
-    };
-    let staged = Staged {
-        path,
-        name: record.name,
-        kind,
-        cleanup: record.cleanup.map(std::path::PathBuf::from),
-    };
-    set(|s| {
-        s.state = "staged";
-        s.staged = Some(staged);
-        s.latest = Some(rel);
-    });
+    if let Some(dir) = &record.cleanup {
+        updater::adopt_private(std::path::Path::new(dir));
+    }
+    // Holding BUSY keeps an install from replacing the record meanwhile.
+    if BUSY.swap(true, Ordering::SeqCst) {
+        return Restore::Later;
+    }
+    let result = restore_claimed(app);
+    BUSY.store(false, Ordering::SeqCst);
     publish(app);
+    result
+}
+
+fn restore_claimed(app: &AppHandle) -> Restore {
+    let Some(record) = load_persisted(app).staged else {
+        return Restore::Done;
+    };
+    let (state, latest) = {
+        let s = crate::lock::guard(status());
+        (s.state, s.latest.as_ref().map(|r| r.version.clone()))
+    };
+    if matches!(state, "staged" | "ready" | "handoff") {
+        return Restore::Done;
+    }
+    let net = updater::Net::from_settings(&crate::settings::load(app));
+    match judge_staged(&record, &updater::current_version(), latest.as_ref(), net) {
+        Judged::Offer(rel) => {
+            set(|s| {
+                s.state = "staged";
+                s.error.clear();
+                s.staged = Some(record.staged());
+                s.latest = Some(*rel);
+            });
+            Restore::Done
+        }
+        Judged::Discard => {
+            record.staged().discard();
+            forget_staged(app);
+            Restore::Done
+        }
+        Judged::Keep => Restore::Later,
+    }
+}
+
+/// A new download replaces whatever an earlier run left waiting.
+fn drop_superseded(app: &AppHandle, new: &Staged) {
+    let old = edit_persisted_at(state_path(app).as_deref(), |state| {
+        state
+            .staged
+            .take_if(|r| std::path::Path::new(&r.path) != new.path)
+    });
+    if let Some(old) = old {
+        old.staged().discard();
+    }
 }
 
 fn now_ms() -> i64 {
@@ -551,6 +625,7 @@ fn run_install(app: &AppHandle, intent: InstallIntent) {
         Ok(s) => s,
         Err(e) => return fail(app, e),
     };
+    drop_superseded(app, &staged);
     // Replacing a running macOS bundle can disconnect AppKit services from the
     // process. Keep the verified archive staged until the user can restart.
     if wait_for_restart(auto, m, staged.kind) {
@@ -744,20 +819,24 @@ fn background_result(
 }
 
 pub fn start(app: &AppHandle) {
-    updater::clean_stale();
     method(); // decide while the executable is still the one we started from
-              // A verified update downloaded by a previous run is offered again instead
-              // of being lost when that run quit before installing it.
-    restore_staged(app);
     let app = app.clone();
     let _ = std::thread::Builder::new()
         .name("update-check".into())
         .spawn(move || {
+            // A verified update downloaded by a previous run is offered again
+            // instead of being lost when that run quit before installing it.
+            let mut restore = restore_staged(&app);
+            // After restore_staged has claimed the folder of a waiting installer.
+            updater::clean_stale();
             std::thread::sleep(first_delay(
                 std::env::var_os(updater::FEED_ENV).is_some_and(|v| !v.is_empty()),
             ));
             let mut last: Option<std::time::Instant> = None;
             loop {
+                if restore == Restore::Later {
+                    restore = restore_staged(&app);
+                }
                 let s = crate::settings::load(&app);
                 if s.auto_update_check && due(last) {
                     let outcome = check(&app);
@@ -801,6 +880,63 @@ mod tests {
             published: String::new(),
             assets: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_staged_update_is_kept_on_network_errors_and_dropped_when_unusable() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".whatrust-update-abc123");
+        std::fs::write(&path, b"archive").unwrap();
+        let name = "whatRust_9.0.0_aarch64.app.tar.gz";
+        let mut rel = release();
+        for asset in [name, "SHA256SUMS"] {
+            rel.assets.push(updater::Asset {
+                name: asset.into(),
+                url: format!("{}v9.0.0/{asset}", updater::asset_prefix()),
+                size: 0,
+            });
+        }
+        let record = PersistedStaged {
+            path: path.display().to_string(),
+            name: name.into(),
+            kind: AssetKind::MacTar.id().into(),
+            cleanup: None,
+            version: "9.0.0".into(),
+            release: serde_json::to_string(&rel).unwrap(),
+        };
+        let current = semver::Version::new(1, 0, 0);
+        // nothing listens on port 1
+        let offline = || {
+            Ok(updater::Net {
+                proxy: Some("http://127.0.0.1:1".into()),
+            })
+        };
+        assert!(matches!(
+            judge_staged(&record, &current, None, offline()),
+            Judged::Keep
+        ));
+        let bad_proxy = Err(updater::UErr {
+            kind: Kind::Network,
+            msg: "proxy".into(),
+        });
+        assert!(matches!(
+            judge_staged(&record, &current, None, bad_proxy),
+            Judged::Keep
+        ));
+        let newer = semver::Version::new(9, 0, 1);
+        assert!(matches!(
+            judge_staged(&record, &current, Some(&newer), offline()),
+            Judged::Discard
+        ));
+        assert!(matches!(
+            judge_staged(&record, &rel.version, None, offline()),
+            Judged::Discard
+        ));
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(
+            judge_staged(&record, &current, None, offline()),
+            Judged::Discard
+        ));
     }
 
     #[test]

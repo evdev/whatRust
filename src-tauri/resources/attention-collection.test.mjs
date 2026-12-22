@@ -468,3 +468,34 @@ test('a list invalidated by an action cannot block the following refresh', async
   assert.equal(await old, null);
   assert.equal(h.api.getSnapshot().items[0].id, 'current');
 });
+
+test('truncated and damaged WhatsApp text reaches Rust well formed', async () => {
+  const calls = [], events = new Map();
+  const h = harness(async (command, args) => calls.push({ command, args }));
+  h.root.WPP.on = (name, callback) => events.set(name, callback);
+  h.api.arm();
+  const message = raw('EMOJI', h.now, `${'a'.repeat(999)}\u{1F600}`);
+  message.notifyName = `bad \uD83D name \u{1F600}`;
+  events.get('chat.new_message')(message);
+  await h.api.flush();
+  const sent = calls.find(call => call.command === 'attention_ingest').args.messages[0].message;
+  assert.equal(sent.snippet, 'a'.repeat(999));
+  assert.equal(sent.sender, 'bad \uFFFD name \u{1F600}');
+});
+
+test('a deletion while locked is kept and sent only after unlock', async () => {
+  const calls = [], events = new Map();
+  const h = harness(async (command, args) => calls.push({ command, args }));
+  h.root.WPP.on = (name, callback) => events.set(name, callback);
+  h.api.arm();
+  h.root.__whatrustLocked = true;
+  await h.api.refresh();
+  events.get('chat.msg_revoke')({ refId: 'false_123@c.us_GONE' });
+  await h.api.flush();
+  assert.equal(calls.length, 0);
+  h.root.__whatrustLocked = false;
+  h.api.setSnapshot(h.state);
+  await h.api.flush();
+  assert.equal(calls.length, 1);
+  assert.deepEqual(Array.from(calls[0].args.messages, row => [row.message.msg_token, row.deleted]), [['GONE', true]]);
+});

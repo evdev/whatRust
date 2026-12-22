@@ -57,7 +57,7 @@ impl Media {
 
 #[cfg(test)]
 mod tests {
-    use super::Media;
+    use super::{BrowserControl, BrowserScan, Media, Record};
 
     fn media() -> Media {
         Media {
@@ -72,6 +72,28 @@ mod tests {
             paused: false,
             ended: false,
         }
+    }
+
+    #[test]
+    fn a_failed_scan_still_reports_managed_players_as_paused() {
+        let mut control = BrowserControl::default();
+        for (token, managed) in [("managed", true), ("other", false)] {
+            control.records.insert(
+                token.into(),
+                Record {
+                    browser: "chrome",
+                    media: media(),
+                    managed,
+                },
+            );
+        }
+        let failed = std::thread::spawn(|| None);
+        let sources =
+            control.finish_scan(BrowserScan(vec![("chrome", "com.google.Chrome", failed)]));
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].client_bundle.as_deref(), Some("managed"));
+        assert_eq!(sources[0].state, "Paused");
+        assert_eq!(control.finish_scan(BrowserScan(Vec::new())).len(), 1);
     }
 
     #[test]
@@ -270,6 +292,8 @@ impl BrowserControl {
 
     pub fn finish_scan(&mut self, scan: BrowserScan) -> Vec<Source> {
         let mut sources = Vec::new();
+        // Records that this scan actually observed.
+        let mut reported = HashSet::new();
         for (browser, bundle, task) in scan.0 {
             let reply = task.join().ok().flatten();
             // A shared probe answer carries the browser it belongs to.
@@ -321,6 +345,7 @@ impl BrowserControl {
                         format!("{PREFIX}{browser}:{}", self.next_id)
                     });
                 seen.insert(token.clone());
+                reported.insert(token.clone());
                 let managed = self
                     .records
                     .get(&token)
@@ -357,6 +382,25 @@ impl BrowserControl {
                     // behind an unresponsive page. Keep it so the resume pass
                     // can still try `play()` instead of forgetting the pause.
                     || record.managed
+            });
+        }
+        // A failed, skipped or partial listing says nothing about a pause this
+        // instance made. Keep reporting it, or the resume pass would drop it.
+        for (token, record) in &self.records {
+            if !record.managed || reported.contains(token) {
+                continue;
+            }
+            let Some(&(name, bundle)) = BROWSERS.iter().find(|(name, _)| *name == record.browser)
+            else {
+                continue;
+            };
+            sources.push(Source {
+                pid: 1,
+                client_bundle: Some(token.clone()),
+                app_bundle: Some(bundle.to_owned()),
+                app_name: Some(name.to_owned()),
+                state: "Paused".into(),
+                title: None,
             });
         }
         sources

@@ -317,7 +317,7 @@ pub async fn attach_account(window: Webview, app: AppHandle, id: String) -> Resu
         Err(tr("Disponível no Windows").into())
     }
 }
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reorder_accounts(window: Webview, app: AppHandle, ids: Vec<String>) -> Result<(), String> {
     local(&window, &app)?;
     let _g = accounts::lock_mutations();

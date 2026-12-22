@@ -131,6 +131,12 @@ fn reset_targets(config_dir: &Path, data_dir: &Path) -> Vec<PathBuf> {
     // does not touch. Leaving it would import the notes again after a reset.
     let voice = config_dir.join(crate::transcript_store::LEGACY_JSON);
     v.extend(crate::jsonfile::sidecar_paths(&voice));
+    // API keys and stand-in agent tokens also stay in config.
+    for name in ["ai-keys.json", "standin-agents.json"] {
+        let secret = config_dir.join(name);
+        v.extend(crate::jsonfile::sidecar_paths(&secret));
+        v.push(secret);
+    }
     v.extend([
         accounts,
         lock,
@@ -280,6 +286,10 @@ mod tests {
         assert!(t.contains(&cfg.join("accounts.json.bak")));
         assert!(t.contains(&cfg.join("voice-transcripts.json")));
         assert!(t.contains(&cfg.join("voice-transcripts.json.bak")));
+        for secret in ["ai-keys.json", "standin-agents.json"] {
+            assert!(t.contains(&cfg.join(secret)));
+            assert!(t.contains(&cfg.join(format!("{secret}.bak"))));
+        }
         assert!(t.contains(&cfg.join("voice-transcripts.imported")));
         // The data root must be a target — this is what logs the DEFAULT account out.
         assert!(t.contains(&data.to_path_buf()));

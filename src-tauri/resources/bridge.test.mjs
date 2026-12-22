@@ -1118,7 +1118,34 @@ function testHiddenAccountCanRetryReconnect() {
   assert(reloads() === 2, "a failed hidden-page reload allows a new attempt");
 }
 
+function testReconnectIgnoresMessagesAndChatRows() {
+  console.log("a reload button inside a message or chat row is not a reconnect control");
+  const source = bridgeSrc.slice(
+    bridgeSrc.indexOf("  function reconnectLabel"),
+    bridgeSrc.indexOf("  function reconnectStillShown"),
+  );
+  const reconnectControl = new Function(source + "return reconnectControl;")();
+  const button = (inside) => {
+    const el = {
+      innerText: "Reload",
+      getAttribute: () => null,
+      querySelector: () => null,
+      closest: (selector) => {
+        if (selector === "button, [role='button']") return el;
+        return selector.split(", ").includes(inside) ? {} : null;
+      },
+    };
+    return el;
+  };
+  const banner = button("#side");
+  assert(reconnectControl(banner) === banner, "the offline banner still reconnects");
+  for (const inside of ["#pane-side", "#main [data-id]", ".message-in", "#main header"]) {
+    assert(reconnectControl(button(inside)) === null, `ignored inside ${inside}`);
+  }
+}
+
 const tests = [
+  testReconnectIgnoresMessagesAndChatRows,
   testReconnectUnregistersBeforeReload,
   testHiddenAccountCanRetryReconnect,
   testMenuEntryIsClickedAsSoonAsTheMenuRenders,

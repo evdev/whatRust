@@ -40,8 +40,13 @@
       (!x.participant || !y.participant || x.participant === y.participant);
   }
 
+  function isViewOnce(msg) {
+    return messageFlag(msg, "isViewOnce") || messageFlag(msg, "viewOnce") || messageFlag(msg, "isViewOnceV2");
+  }
+
   function isVoiceMessage(msg) {
-    if (!msg) return false;
+    // A view-once note is never transcribed: the text would outlive it.
+    if (!msg || isViewOnce(msg)) return false;
     var type = msg.type || (msg.attributes && msg.attributes.type) || "";
     return type === "ptt" || type === "audio";
   }
@@ -139,8 +144,26 @@
     var type = messageType(msg);
     if (type !== "video" && type !== "ptv") return false;
     if (messageFlag(msg, "isGif") || messageFlag(msg, "asGif") || messageFlag(msg, "gifPlayback")) return false;
-    if (messageFlag(msg, "isViewOnce") || messageFlag(msg, "viewOnce") || messageFlag(msg, "isViewOnceV2")) return false;
+    if (isViewOnce(msg)) return false;
     return true;
+  }
+
+  // What Rust needs to stop keeping a message's text: when a disappearing
+  // message goes away, that it was deleted for everyone, or that it was edited.
+  function lifetimeOf(msg) {
+    if (!msg) return null;
+    var attrs = msg.attributes || {};
+    var id = serializedId(msg.id || attrs.id);
+    if (!id) return null;
+    if (messageType(msg) === "revoked" || messageFlag(msg, "isRevoked")) return { id: id, revoked: true };
+    var item = { id: id };
+    var duration = Number(msg.ephemeralDuration || attrs.ephemeralDuration) || 0;
+    var sent = Number(msg.t || attrs.t || msg.timestamp || attrs.timestamp) || 0;
+    if (sent > 0 && sent < 1e12) sent *= 1000;
+    if (duration > 0 && sent > 0) item.expiresMs = Math.floor(sent + duration * 1000);
+    var edited = Number(msg.latestEditSenderTimestampMs || attrs.latestEditSenderTimestampMs) || 0;
+    if (edited > 0) item.editedMs = Math.floor(edited);
+    return item.expiresMs || item.editedMs ? item : null;
   }
 
   function mediaBytes(msg) {
@@ -600,6 +623,8 @@
     if (text === "cli_flags") return L("Atualize o programa para usar o modo restrito.", "Update the CLI to use the required restricted mode.");
     if (text === "cli_timeout") return L("O programa demorou demais para responder.", "The CLI request timed out.");
     if (text === "cli_failed") return L("O programa não respondeu. Confira se você entrou na sua conta pelo programa.", "The CLI request failed. Check that you're signed in to the program.");
+    if (text.indexOf("llm_truncated") !== -1) return L("A resposta da IA veio incompleta.", "The AI provider's answer was cut off.");
+    if (text.indexOf("too_long") !== -1) return L("Este texto é longo demais.", "This text is too long.");
     if (text.indexOf("llm") !== -1) return L("A IA não respondeu.", "The AI provider did not respond.");
     if (text.indexOf("no_transcript") !== -1) return L("Ainda não há transcrição.", "There is no transcript yet.");
     if (text.indexOf("locked") !== -1) return L("O whatRust está bloqueado.", "whatRust is locked.");
@@ -825,6 +850,7 @@
       isVoiceMessage: isVoiceMessage,
       liveVoiceId: liveVoiceId,
       isVideoMessage: isVideoMessage,
+      lifetimeOf: lifetimeOf,
       looksLikeVoiceRow: looksLikeVoiceRow,
       chatApiReady: chatApiReady,
       audioRetryDelay: audioRetryDelay,
@@ -900,6 +926,8 @@
   var retryAt = Object.create(null);
   var retryCount = Object.create(null);
   var retryToken = Object.create(null);
+  var lifetimeSent = Object.create(null);
+  var lifetimeAt = 0;
   var translationRequests = Object.create(null);
   var summaryRequests = Object.create(null);
   var voiceScopeWpp = root.WPP || null, voiceScopeIdentity = mediaIdentity();
@@ -913,6 +941,7 @@
     times = Object.create(null); checking = Object.create(null); retryAt = Object.create(null);
     retryCount = Object.create(null); retryToken = Object.create(null);
     translationRequests = Object.create(null); summaryRequests = Object.create(null);
+    lifetimeSent = Object.create(null); lifetimeAt = 0;
     storedVoiceRequests = Object.create(null); storedVoiceChecked = Object.create(null);
     if (root.document && root.document.querySelectorAll) {
       Array.from(root.document.querySelectorAll("[data-wr-voice]")).forEach(function (node) { node.remove(); });
@@ -1581,6 +1610,44 @@
     Object.keys(known).forEach(function (id) { paint(id); });
   }
 
+  // Sends what is new. At least once a minute an empty report lets Rust remove
+  // text whose message has expired since it was first reported.
+  function reportLifetimes(items) {
+    syncVoiceScope();
+    var sent = lifetimeSent;
+    var fresh = items.filter(function (item) {
+      if (!item) return false;
+      var signature = JSON.stringify(item);
+      if (sent[item.id] === signature) return false;
+      sent[item.id] = signature;
+      return true;
+    });
+    if (!fresh.length && Date.now() - lifetimeAt < 60000) return;
+    lifetimeAt = Date.now();
+    capIdMap(sent, null, 2000);
+    var start = 0;
+    do {
+      (function (batch) {
+        invoke("message_lifetimes", { items: batch }).catch(function () {
+          batch.forEach(function (item) { delete sent[item.id]; });
+        });
+      })(fresh.slice(start, start + 500));
+      start += 500;
+    } while (start < fresh.length);
+  }
+
+  // History that was loaded without a live event, including what arrived while
+  // the app was closed. Only the open chat can be translated or summarized.
+  function sweepLifetimes() {
+    var models = [];
+    try {
+      var chat = root.WPP.chat.getActiveChat();
+      var collection = chat && chat.msgs;
+      models = (collection && (typeof collection.getModelsArray === "function" ? collection.getModelsArray() : collection.models || collection._models)) || [];
+    } catch (_) {}
+    reportLifetimes(Array.prototype.map.call(models, lifetimeOf));
+  }
+
   var menuQuietUntil = 0;
   var incomingWatched = new WeakSet();
   var pendingIncoming = [];
@@ -1591,6 +1658,8 @@
     if (incomingWatched.has(wpp)) return true;
     wpp.on("chat.new_message", function (msg) {
       if (root.WPP !== wpp) return;
+      var lifetime = lifetimeOf(msg);
+      if (lifetime) reportLifetimes([lifetime]);
       var id = liveVoiceId(msg);
       if (!id) return;
       if (!prefsReady) {
@@ -1600,6 +1669,22 @@
       if (prefs.enabled) consider(id, msg);
     });
     incomingWatched.add(wpp);
+    try {
+      wpp.on("chat.msg_edited", function (payload) {
+        if (root.WPP !== wpp || !payload || !payload.msg) return;
+        var msg = payload.msg;
+        var id = serializedId(msg.id || (msg.attributes && msg.attributes.id));
+        if (!id) return;
+        var item = lifetimeOf(msg) || { id: id };
+        if (!item.revoked && !item.editedMs) item.editedMs = Date.now();
+        reportLifetimes([item]);
+      });
+      wpp.on("chat.msg_revoke", function (payload) {
+        if (root.WPP !== wpp) return;
+        var id = serializedId(payload && (payload.refId || payload.id));
+        if (id) reportLifetimes([{ id: id, revoked: true }]);
+      });
+    } catch (_) {}
     return true;
   }
   function noteMenuGesture(event) {
@@ -1742,6 +1827,9 @@
   root.setInterval(function () {
     try { if (chatApiReady(root.WPP)) armIncoming(); } catch (_) {}
   }, 5000);
+  root.setInterval(function () {
+    try { if (chatApiReady(root.WPP)) sweepLifetimes(); } catch (_) {}
+  }, 10000);
   var prefsAttempt = 0;
   function loadPrefs() {
     if (prefsReady) return;

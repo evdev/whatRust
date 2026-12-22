@@ -20,6 +20,18 @@ function showError(message) {
   node.textContent = message || "";
 }
 
+// The reply box shows its rows and grows with what is typed. Past the
+// stylesheet's max-height it scrolls.
+function fitReply() {
+  const box = document.getElementById("text");
+  if (box.hidden) return;
+  const content = document.querySelector(".message-content");
+  const scrolled = content.scrollTop;
+  box.style.height = "";
+  if (box.scrollHeight > box.clientHeight) box.style.height = `${box.scrollHeight}px`;
+  content.scrollTop = scrolled;
+}
+
 // Measure the content at the current width, including controls outside the
 // scroll area. Native code applies the screen limit and respects manual sizes.
 let resizeFrame = 0;
@@ -32,6 +44,7 @@ function schedulePopupResize() {
     if (resizeTimer) clearTimeout(resizeTimer);
     resizeFrame = 0;
     resizeTimer = 0;
+    fitReply();
     const content = document.querySelector(".message-content");
     const card = document.querySelector(".card");
     const children = Array.from(content.children).filter((child) => child.getClientRects().length);
@@ -443,6 +456,18 @@ let voiceStarting = false;
 function updateEmojiAvailability() {
   document.getElementById("emoji").disabled = sendButton.disabled || voiceStarting || !!voiceBlob
     || !!(recorder && recorder.state === "recording");
+  syncDraft();
+}
+
+// The native side keeps the selected message, and the popup itself, while
+// something here is unsent.
+let reportedDraft = null;
+function syncDraft() {
+  const active = voiceStarting || !!voiceBlob || !!attached || !!(recorder && recorder.state === "recording")
+    || !!document.getElementById("text").value?.trim();
+  if (active === reportedDraft) return;
+  reportedDraft = active;
+  invoke("mention_draft", { active }).catch(() => { reportedDraft = null; });
 }
 
 function clearVoice() {
@@ -495,6 +520,7 @@ function clearFile() {
   document.getElementById("attachment").hidden = true;
   document.getElementById("attachment-name").textContent = "";
   clearAttachmentPreview();
+  syncDraft();
 }
 
 function wavBytes(samples, rate) {
@@ -605,6 +631,14 @@ async function send(event) {
     const body = await payload();
     if (body.kind === "text" && !body.text) throw new Error("Write a reply.");
     await invoke("mention_reply", { ...body, targetMsgId: target });
+    // The popup stays open when more arrived during the send.
+    clearVoice();
+    clearFile();
+    text.value = "";
+    fitReply();
+    syncDraft();
+    setActionPending(false);
+    await load().catch(() => {});
   } catch (error) {
     showError(String(error?.message || error));
     setActionPending(false);
@@ -620,6 +654,7 @@ document.getElementById("file").addEventListener("change", () => {
   clearAttachmentPreview();
   document.getElementById("attachment-name").textContent = file.name;
   document.getElementById("attachment").hidden = false;
+  syncDraft();
   const mime = imageMime(file);
   if (!mime) return;
   attachmentUrl = URL.createObjectURL(file);
@@ -1237,11 +1272,19 @@ close.addEventListener("click", () => {
 });
 document.getElementById("reply").addEventListener("submit", send);
 document.getElementById("text").addEventListener("keydown", (event) => {
+  // Enter that confirms an input method composition is not a send.
+  if (event.isComposing || event.keyCode === 229) return;
   if (event.key === "Enter" && !event.shiftKey) {
     event.preventDefault();
     document.getElementById("reply").requestSubmit();
   }
 });
+document.getElementById("text").addEventListener("input", () => {
+  syncDraft();
+  fitReply();
+  schedulePopupResize();
+});
+syncDraft();
 const resizeObserver = new ResizeObserver(schedulePopupResize);
 for (const selector of ["#history", "#later-history", "#body-text", "#incoming", "#video-player", ".message-content", "#heard", "#reply"]) {
   resizeObserver.observe(document.querySelector(selector));

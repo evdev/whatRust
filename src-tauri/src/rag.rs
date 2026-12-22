@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -180,18 +180,20 @@ pub fn order(
 
 pub async fn prepare(
     app: &AppHandle,
+    account: &str,
     settings: &Settings,
     docs: &[Doc],
     queries: &[String],
     cancel: Arc<AtomicBool>,
 ) -> Vectors {
     let app = app.clone();
+    let account = account.to_string();
     let settings = settings.clone();
     let docs = docs.to_vec();
     let queries = queries.to_vec();
     let count = queries.len();
     match tauri::async_runtime::spawn_blocking(move || {
-        prepare_sync(&app, &settings, &docs, &queries, &cancel)
+        prepare_sync(&app, &account, &settings, &docs, &queries, &cancel)
     })
     .await
     {
@@ -202,6 +204,7 @@ pub async fn prepare(
 
 fn prepare_sync(
     app: &AppHandle,
+    account: &str,
     settings: &Settings,
     docs: &[Doc],
     queries: &[String],
@@ -217,13 +220,19 @@ fn prepare_sync(
         Ok(Some(key)) if !key.is_empty() => key,
         _ => return Vectors::none(queries.len()),
     };
-    let Ok(path) = crate::voice::embed_cache_path(app) else {
+    let Ok(config) = crate::voice::embed_cache_root(app) else {
+        return Vectors::none(queries.len());
+    };
+    let Some(path) = cache_path(&config, account) else {
         return Vectors::none(queries.len());
     };
     // The file lock stays off the network, so one chat's embedding call does
     // not hold up another chat's search.
     let (pending, dim) = {
         let _gate = cache_gate().lock().unwrap_or_else(|err| err.into_inner());
+        if let Err(err) = remove_shared_cache(&config) {
+            crate::dlog::log(&format!("stand-in: embed cache {err}"));
+        }
         let cache = load_cache(&path, model);
         let dim = if (MIN_DIM..=MAX_DIM).contains(&cache.dim) {
             cache.dim
@@ -250,6 +259,11 @@ fn prepare_sync(
     }
     let (doc_vectors, query_dim) = {
         let _gate = cache_gate().lock().unwrap_or_else(|err| err.into_inner());
+        // Account removal cancels the turn and then takes this gate, so a late
+        // worker cannot write the removed account's cache back.
+        if cancel.load(Ordering::Relaxed) {
+            return Vectors::none(queries.len());
+        }
         let mut cache = load_cache(&path, model);
         if !embedded.is_empty() {
             let got = embedded[0].len();
@@ -530,7 +544,8 @@ fn vector_values(row: &Value) -> Result<Vec<f32>, &'static str> {
 }
 
 fn post_embed(outbound: Outbound) -> Result<String, &'static str> {
-    let mut request = llm::client(Duration::from_secs(45)).post(&outbound.url);
+    let agent = llm::client_for(&outbound.url, Duration::from_secs(45)).map_err(|_| "embed")?;
+    let mut request = agent.post(&outbound.url);
     for (name, value) in &outbound.headers {
         request = request.set(name, value);
     }
@@ -575,7 +590,45 @@ fn load_cache(path: &Path, model: &str) -> EmbedCache {
     cache
 }
 
+/// Each account has its own directory, so removing it takes every copy.
+fn cache_path(config: &Path, account: &str) -> Option<PathBuf> {
+    crate::todo::valid_account_id(account).then(|| {
+        config
+            .join("voice-embeddings")
+            .join(account)
+            .join("cache.json")
+    })
+}
+
+/// Earlier versions kept one file for all accounts. Its entries cannot be
+/// attributed reliably and can be made again, so it is deleted.
+fn remove_shared_cache(config: &Path) -> std::io::Result<()> {
+    for name in ["voice-embeddings.json", "voice-embeddings.json.bak"] {
+        match std::fs::remove_file(config.join(name)) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+pub fn remove_account(config: &Path, account: &str) -> Result<(), String> {
+    let path = cache_path(config, account).ok_or("invalid account")?;
+    let _gate = cache_gate().lock().unwrap_or_else(|err| err.into_inner());
+    remove_shared_cache(config).map_err(|err| err.to_string())?;
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    match std::fs::remove_dir_all(dir) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err.to_string()),
+        _ => Ok(()),
+    }
+}
+
 fn save_cache(path: &Path, cache: &EmbedCache) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|err| err.to_string())?;
+    }
     crate::jsonfile::save(path, cache).map_err(|err| err.to_string())?;
     #[cfg(unix)]
     {
@@ -877,6 +930,23 @@ mod tests {
         assert!(parts[1].key.ends_with("#1"));
         assert_eq!(chunks("false_1555@c.us_A", "short note").len(), 1);
         assert!(chunks("false_1555@c.us_A", "  ").is_empty());
+    }
+
+    #[test]
+    fn removing_an_account_deletes_its_cache_and_the_shared_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let gone = cache_path(root, "acct-1").unwrap();
+        let kept = cache_path(root, "default").unwrap();
+        save_cache(&gone, &EmbedCache::default()).unwrap();
+        save_cache(&kept, &EmbedCache::default()).unwrap();
+        let shared = root.join("voice-embeddings.json");
+        std::fs::write(&shared, "{}").unwrap();
+        remove_account(root, "acct-1").unwrap();
+        assert!(!gone.exists());
+        assert!(!shared.exists());
+        assert!(kept.exists());
+        assert!(remove_account(root, "../default").is_err());
     }
 
     #[test]

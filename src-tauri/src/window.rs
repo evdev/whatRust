@@ -267,10 +267,7 @@ macro_rules! account_webview {
                     ""
                 },
             )
-            .initialization_script(format!(
-                "window.__whatrustLocked={};",
-                !crate::lock::is_unlocked($app)
-            ))
+            .initialization_script(crate::lock::INITIAL_LOCK_SCRIPT)
             .initialization_script(if cfg!(windows) {
                 format!(
                     "window.__WHATRUST_WINDOWS__=true;window.__whatrustNotificationEpoch={};",
@@ -397,6 +394,11 @@ macro_rules! account_webview {
             // navigate the window away and tear down the live WhatsApp session.
             .on_navigation(|url| url.scheme() != "file")
             .on_page_load(|view, page| {
+                // Every new document starts locked. Send the current state on
+                // both events, in case the first runs before the init scripts.
+                // Lock changes also happen on this thread, so evals stay ordered.
+                let locked = !crate::lock::is_unlocked(view.app_handle());
+                let _ = view.eval(crate::lock::lock_state_script(locked));
                 if page.event() == tauri::webview::PageLoadEvent::Started {
                     // A previous document may have disabled masking. Protect
                     // notifications until the new document reports its own
@@ -2650,13 +2652,20 @@ pub(crate) fn release_account_webview(app: &AppHandle, label: &str) {
 fn another_account_is_open(app: &AppHandle, except: &str) -> bool {
     app.webviews()
         .keys()
-        .any(|label| accounts::id_from_label(label).is_some() && label != except)
+        // A view the scheduler warmed is hidden; the user never opened it.
+        .any(|label| {
+            accounts::id_from_label(label).is_some()
+                && label != except
+                && !is_scheduled_account(app, label)
+        })
 }
 
 /// A newly opened account shares the main window until this runs. Move it out
 /// so the account already on screen stays where it is.
 pub(crate) fn separate_if_sharing_main(app: &AppHandle, label: &str) {
-    if !another_account_is_open(app, label) {
+    // Linux and macOS reach the shared window only through "Show all accounts
+    // in one window", where opening an account must not give it its own.
+    if !cfg!(windows) || !another_account_is_open(app, label) {
         return;
     }
     let Some(view) = app.get_webview(label) else {

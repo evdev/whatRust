@@ -611,6 +611,9 @@
           el.dispatchEvent(new Event("play"));
           el.dispatchEvent(new Event("playing"));
         }, function (err) {
+          var c = copies.get(el);
+          // Paused, re-sourced or replaced by a newer play(): nothing to retry.
+          if (!c || c.audio !== copy) return;
           stopCopy(el);
           return fallback(el, err);
         });

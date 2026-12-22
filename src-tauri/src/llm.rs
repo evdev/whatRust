@@ -8,7 +8,9 @@ use crate::i18n::{tr, trf};
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::borrow::Cow;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const OPENROUTER: &str = "openrouter";
@@ -117,10 +119,25 @@ pub fn parse(provider: &str, body: &str) -> Result<String, &'static str> {
         ANTHROPIC => anthropic_text(&value),
         _ => None,
     };
+    // A cut-off answer is not an answer: it would be shown and cached as whole.
+    if cut_off(provider, &value) {
+        return Err("llm_truncated");
+    }
     match text {
         Some(text) if !text.trim().is_empty() => Ok(text.trim().to_string()),
         _ => Err("llm"),
     }
+}
+
+/// Whether the provider stopped because the output cap was reached.
+fn cut_off(provider: &str, value: &Value) -> bool {
+    let (pointer, reason) = match provider {
+        OPENROUTER => ("/choices/0/finish_reason", "length"),
+        GEMINI => ("/candidates/0/finishReason", "MAX_TOKENS"),
+        ANTHROPIC => ("/stop_reason", "max_tokens"),
+        _ => return false,
+    };
+    value.pointer(pointer).and_then(Value::as_str) == Some(reason)
 }
 
 /// A rejected request stays `llm_rejected` so callers can retry it.
@@ -184,12 +201,81 @@ fn post_with(outbound: Outbound, timeout: Duration) -> Result<String, &'static s
     }
 }
 
+/// A direct client, only for servers on this computer. Anything else goes
+/// through [`client_for`], which follows the proxy setting.
 pub(crate) fn client(timeout: Duration) -> ureq::Agent {
+    agent_builder(timeout).build()
+}
+
+/// A client for `url`: direct for this computer and the local network,
+/// otherwise through the configured proxy. `Err` means the proxy could not be
+/// applied, and the request must not be sent directly instead.
+pub(crate) fn client_for(url: &str, timeout: Duration) -> Result<ureq::Agent, &'static str> {
+    let builder = agent_builder(timeout);
+    Ok(match proxy_for(url)? {
+        Some(proxy) => builder.proxy(proxy).build(),
+        None => builder.build(),
+    })
+}
+
+fn agent_builder(timeout: Duration) -> ureq::AgentBuilder {
     ureq::AgentBuilder::new()
         .timeout(timeout)
         .timeout_connect(Duration::from_secs(5))
         .redirects(0)
-        .build()
+}
+
+/// Where the saved settings live, so requests follow the proxy chosen there.
+static PROXY_SETTINGS: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn follow_proxy_setting(settings_path: &Path) {
+    PROXY_SETTINGS.get_or_init(|| settings_path.to_path_buf());
+}
+
+/// The proxy a request to `url` must use. `Ok(None)` is a direct connection.
+pub(crate) fn proxy_for(url: &str) -> Result<Option<ureq::Proxy>, &'static str> {
+    if is_local_url(url) {
+        return Ok(None);
+    }
+    saved_proxy(PROXY_SETTINGS.get().ok_or("proxy")?)
+}
+
+fn saved_proxy(settings_path: &Path) -> Result<Option<ureq::Proxy>, &'static str> {
+    use crate::jsonfile::Loaded;
+    let settings = match crate::jsonfile::read_cached::<crate::settings::Settings>(settings_path) {
+        Loaded::Ok(settings) | Loaded::Recovered(settings) => settings,
+        Loaded::Missing => return Ok(None),
+        Loaded::Corrupt => return Err("proxy"),
+    };
+    let Some(url) = crate::proxy::url_for(&settings).map_err(|_| "proxy")? else {
+        return Ok(None);
+    };
+    ureq::Proxy::new(url.as_str())
+        .map(Some)
+        .map_err(|_| "proxy")
+}
+
+/// Loopback, private-network and `.local` hosts, which a proxy cannot reach.
+fn is_local_url(url: &str) -> bool {
+    let Ok(url) = tauri::Url::parse(url) else {
+        return false;
+    };
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(IpAddr::V6(ip)) => {
+            let first = ip.segments()[0];
+            ip.is_loopback() || first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfe80
+        }
+        Err(_) => host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local"),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -546,7 +632,10 @@ fn exchange(
     outbound: &Outbound,
     timeout: Duration,
 ) -> Result<(u16, String), ApiError> {
-    let agent = client(timeout);
+    let agent = client_for(&outbound.url, timeout).map_err(|_| {
+        crate::dlog::log("voice: llm proxy could not be applied");
+        ApiError::plain(0, FailKind::Unreachable, tr("Endereço do proxy inválido."))
+    })?;
     let mut request = if method == "GET" {
         agent.get(&outbound.url)
     } else {
@@ -1047,13 +1136,44 @@ pub fn summary_prompt(transcript: &str) -> (String, String) {
     )
 }
 
+const CLIP_BYTES: usize = 20_000;
+
+/// Text that must be sent in full, such as a translation source. Refuses what
+/// [`clip`] would have shortened.
+pub fn whole(text: &str) -> Result<&str, &'static str> {
+    if text.len() > CLIP_BYTES {
+        Err("too_long")
+    } else {
+        Ok(text)
+    }
+}
+
+/// Say so under a summary of text that [`clip`] shortened.
+pub fn note_clipped(summary: String, source: &str) -> String {
+    if source.len() <= CLIP_BYTES {
+        return summary;
+    }
+    format!("{summary}\n{}", tr("(Só o começo do texto foi resumido.)"))
+}
+
+/// Output cap for a short summary, with room for a thinking model.
+pub const SUMMARY_TOKENS: u32 = 4_096;
+
+/// Output cap for translating `text`: the answer grows with the input, and a
+/// thinking model spends part of the budget before it.
+pub fn translation_tokens(text: &str) -> u32 {
+    u32::try_from(text.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(4_096)
+        .min(16_384)
+}
+
 /// Bound how much transcript text is sent to a provider.
 pub fn clip(text: &str) -> &str {
-    const MAX: usize = 20_000;
-    if text.len() <= MAX {
+    if text.len() <= CLIP_BYTES {
         return text;
     }
-    let mut end = MAX;
+    let mut end = CLIP_BYTES;
     while !text.is_char_boundary(end) {
         end -= 1;
     }
@@ -1614,6 +1734,70 @@ pub fn cli_plan(
     }
 }
 
+/// [`cli_plan`] with the program's own tools, saved sessions, project rules, and
+/// alternate endpoints switched off. Text tasks and the stand-in both hand the
+/// program words written by other people, so both launch it through this.
+pub fn locked_cli_plan(
+    backend: CliBackend,
+    model: &str,
+    system_file: &std::path::Path,
+    system_text: &str,
+    schema: &str,
+    schema_file: &std::path::Path,
+    cwd: &std::path::Path,
+) -> CliPlan {
+    let mut plan = cli_plan(
+        backend,
+        model,
+        system_file,
+        system_text,
+        schema,
+        schema_file,
+        cwd,
+    );
+    match backend {
+        CliBackend::Claude => {
+            plan.args.push("--no-session-persistence".into());
+            plan.strip_env = &[
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "CLAUDE_CODE_USE_BEDROCK",
+                "CLAUDE_CODE_USE_VERTEX",
+                "CLAUDE_CODE_USE_FOUNDRY",
+            ];
+        }
+        CliBackend::Codex => {
+            for arg in [
+                "--ignore-rules",
+                "--sandbox",
+                "read-only",
+                "--disable",
+                "shell_tool",
+                "--disable",
+                "unified_exec",
+                "--disable",
+                "apps",
+                "--disable",
+                "plugins",
+                "--disable",
+                "multi_agent",
+                "-c",
+                "approval_policy=never",
+                "-c",
+                "web_search=disabled",
+            ] {
+                plan.args.push(arg.into());
+            }
+            plan.strip_env = &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
+            // A failed run can stop after a preamble, which is not an answer.
+            plan.require_success = true;
+        }
+        CliBackend::Antigravity | CliBackend::Grok => {}
+    }
+    plan
+}
+
 #[derive(Clone)]
 pub enum TextBackend {
     Api {
@@ -1706,7 +1890,7 @@ async fn complete_cli_text(
         }
         CliBackend::Grok => return Err("llm"),
     };
-    let mut plan = cli_plan(
+    let mut plan = locked_cli_plan(
         backend,
         model,
         &system_file,
@@ -1716,45 +1900,6 @@ async fn complete_cli_text(
         dir,
     );
     plan.require_success = true;
-    match backend {
-        CliBackend::Claude => {
-            plan.args.push("--no-session-persistence".into());
-            plan.strip_env = &[
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_BASE_URL",
-                "CLAUDE_CODE_USE_BEDROCK",
-                "CLAUDE_CODE_USE_VERTEX",
-                "CLAUDE_CODE_USE_FOUNDRY",
-            ];
-        }
-        CliBackend::Codex => {
-            for arg in [
-                "--ignore-rules",
-                "--sandbox",
-                "read-only",
-                "--disable",
-                "shell_tool",
-                "--disable",
-                "unified_exec",
-                "--disable",
-                "apps",
-                "--disable",
-                "plugins",
-                "--disable",
-                "multi_agent",
-                "-c",
-                "approval_policy=never",
-                "-c",
-                "web_search=disabled",
-            ] {
-                plan.args.push(arg.into());
-            }
-            plan.strip_env = &["OPENAI_API_KEY", "CODEX_API_KEY", "OPENAI_BASE_URL"];
-        }
-        CliBackend::Antigravity => {}
-        CliBackend::Grok => unreachable!(),
-    }
     let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let raw = run_cli(program, backend, plan, &stdin, dir, cancel)
         .await
@@ -1766,6 +1911,20 @@ async fn complete_cli_text(
             _ => "cli_failed",
         })?;
     cli_text_answer(backend, &raw).ok_or("cli_failed")
+}
+
+/// The answer in `codex exec --json` output: the text of the last completed
+/// `agent_message`. Reasoning, tool items, and other events are never it.
+pub fn codex_agent_message(raw: &str) -> Option<String> {
+    let event = raw
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|event| {
+            event.get("type").and_then(Value::as_str) == Some("item.completed")
+                && event.pointer("/item/type").and_then(Value::as_str) == Some("agent_message")
+        })?;
+    Some(event.pointer("/item/text")?.as_str()?.to_string())
 }
 
 fn cli_text_answer(backend: CliBackend, raw: &str) -> Option<String> {
@@ -1780,15 +1939,7 @@ fn cli_text_answer(backend: CliBackend, raw: &str) -> Option<String> {
                 .cloned()
                 .or_else(|| serde_json::from_str(result.get("result")?.as_str()?).ok())?
         }
-        CliBackend::Codex => raw
-            .lines()
-            .rev()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .find(|event| {
-                event.get("type").and_then(Value::as_str) == Some("item.completed")
-                    && event.pointer("/item/type").and_then(Value::as_str) == Some("agent_message")
-            })
-            .and_then(|event| serde_json::from_str(event.pointer("/item/text")?.as_str()?).ok())?,
+        CliBackend::Codex => serde_json::from_str(&codex_agent_message(raw)?).ok()?,
         CliBackend::Antigravity => serde_json::from_str(raw).ok()?,
         CliBackend::Grok => return None,
     };
@@ -2021,19 +2172,23 @@ pub async fn run_cli(
     } else {
         stdin_text.to_string()
     };
+    let timeout = cli_timeout(owned_stdin.len());
+    let mut plan = plan;
+    if backend == CliBackend::Antigravity {
+        // The program's own limit has to end before ours, and grow with it.
+        let print = format!("--print-timeout={}s", timeout.as_secs() - 15);
+        for arg in &mut plan.args {
+            if arg.starts_with("--print-timeout=") {
+                arg.clone_from(&print);
+            }
+        }
+    }
     let cwd = cwd.to_path_buf();
     let raw = tauri::async_runtime::spawn_blocking(move || {
         if backend == CliBackend::Antigravity {
             list_antigravity_models(&program, &cwd, Some(cancel.clone()))?;
         }
-        run_capturing(
-            &program,
-            plan,
-            owned_stdin,
-            &cwd,
-            Duration::from_secs(90),
-            Some(cancel),
-        )
+        run_capturing(&program, plan, owned_stdin, &cwd, timeout, Some(cancel))
     })
     .await
     .map_err(|err| err.to_string())??;
@@ -2042,6 +2197,13 @@ pub async fn run_cli(
     } else {
         Ok(raw)
     }
+}
+
+/// A long transcript takes longer to read and answer. Bounded, so a stalled
+/// program is still stopped.
+fn cli_timeout(input_bytes: usize) -> Duration {
+    let extra = u64::try_from(input_bytes / 1_000).unwrap_or(u64::MAX);
+    Duration::from_secs(extra.saturating_add(90).min(600))
 }
 
 const ANTIGRAVITY_SETTINGS: &str = r#"{
@@ -2958,6 +3120,97 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_cut_off_at_the_output_cap_is_an_error() {
+        for (provider, body) in [
+            (
+                OPENROUTER,
+                r#"{"choices":[{"finish_reason":"length","message":{"content":"Half"}}]}"#,
+            ),
+            (
+                GEMINI,
+                r#"{"candidates":[{"finishReason":"MAX_TOKENS","content":{"parts":[{"text":"Half"}]}}]}"#,
+            ),
+            (
+                ANTHROPIC,
+                r#"{"stop_reason":"max_tokens","content":[{"type":"text","text":"Half"}]}"#,
+            ),
+        ] {
+            assert_eq!(parse(provider, body), Err("llm_truncated"), "{provider}");
+        }
+        assert_eq!(
+            parse(
+                OPENROUTER,
+                r#"{"choices":[{"finish_reason":"stop","message":{"content":"All"}}]}"#
+            ),
+            Ok("All".to_string())
+        );
+    }
+
+    #[test]
+    fn translations_refuse_clipped_input_and_size_their_output() {
+        let long = "a".repeat(CLIP_BYTES + 1);
+        assert_eq!(whole(&long), Err("too_long"));
+        assert_eq!(whole("short"), Ok("short"));
+        assert_eq!(translation_tokens(""), 4_096);
+        assert_eq!(translation_tokens(&"a".repeat(3_000)), 7_096);
+        assert_eq!(translation_tokens(&long), 16_384);
+        assert_eq!(note_clipped("Point".into(), "short"), "Point");
+        assert!(note_clipped("Point".into(), &long).starts_with("Point\n("));
+    }
+
+    #[test]
+    fn cli_waits_grow_with_the_input_up_to_a_bound() {
+        assert_eq!(cli_timeout(100), Duration::from_secs(90));
+        assert_eq!(cli_timeout(200_000), Duration::from_secs(290));
+        assert_eq!(cli_timeout(4_000_000), Duration::from_secs(600));
+    }
+
+    #[test]
+    fn only_local_hosts_skip_the_proxy() {
+        for url in [
+            "http://127.0.0.1:47733/v1/health",
+            "http://localhost:8642",
+            "http://[::1]:80",
+            "http://192.168.1.4:8642",
+            "http://10.0.0.2",
+            "http://[fd00::1]",
+            "http://studio.local:8642",
+        ] {
+            assert!(is_local_url(url), "{url}");
+        }
+        for url in [
+            "https://api.anthropic.com/v1/messages",
+            "https://8.8.8.8",
+            "http://[2001:db8::1]",
+            "http://localhost.example.com",
+            "not a url",
+        ] {
+            assert!(!is_local_url(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_proxy_that_cannot_be_applied_is_not_bypassed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        assert!(matches!(saved_proxy(&path), Ok(None)));
+        let mut settings = crate::settings::Settings {
+            proxy_mode: "socks5".into(),
+            proxy_host: "proxy.example.com".into(),
+            proxy_port: 1080,
+            ..Default::default()
+        };
+        crate::jsonfile::save(&path, &settings).unwrap();
+        assert!(matches!(saved_proxy(&path), Ok(Some(_))));
+        settings.proxy_port = 0;
+        crate::jsonfile::save(&path, &settings).unwrap();
+        assert!(saved_proxy(&path).is_err());
+        std::fs::write(&path, b"broken").unwrap();
+        std::fs::write(crate::jsonfile::backup_path(&path), b"broken").unwrap();
+        assert!(saved_proxy(&path).is_err());
+    }
+
+    #[test]
     fn clip_stops_on_a_char_boundary() {
         let text = format!("{}é", "a".repeat(20_000));
         let clipped = clip(&text);
@@ -3509,6 +3762,47 @@ mod tests {
         assert_eq!(codex.args[0], "exec");
         assert!(codex.strip_env.contains(&"OPENAI_API_KEY"));
         assert!(codex.strip_env.contains(&"CODEX_API_KEY"));
+    }
+
+    #[test]
+    fn locked_cli_plans_switch_off_tools_and_alternate_endpoints() {
+        let dir = std::env::temp_dir().join("whatrust-locked-plan");
+        let plan = |backend| {
+            locked_cli_plan(
+                backend,
+                "",
+                &dir.join("system.md"),
+                "system",
+                "{}",
+                &dir.join("schema.json"),
+                &dir,
+            )
+        };
+
+        let codex = plan(CliBackend::Codex);
+        for pair in [
+            ["--sandbox", "read-only"],
+            ["--disable", "shell_tool"],
+            ["--disable", "unified_exec"],
+            ["--disable", "apps"],
+            ["--disable", "plugins"],
+            ["--disable", "multi_agent"],
+            ["-c", "approval_policy=never"],
+            ["-c", "web_search=disabled"],
+        ] {
+            assert!(codex.args.windows(2).any(|args| args == pair), "{pair:?}");
+        }
+        assert!(codex.args.iter().any(|arg| arg == "--ignore-rules"));
+        assert!(codex.strip_env.contains(&"OPENAI_BASE_URL"));
+        assert!(codex.require_success);
+
+        let claude = plan(CliBackend::Claude);
+        assert!(claude
+            .args
+            .iter()
+            .any(|arg| arg == "--no-session-persistence"));
+        assert!(claude.strip_env.contains(&"ANTHROPIC_BASE_URL"));
+        assert!(claude.strip_env.contains(&"ANTHROPIC_AUTH_TOKEN"));
     }
 
     #[test]

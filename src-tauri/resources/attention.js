@@ -12,6 +12,17 @@
   const MAX_PAGES = 4;
   const MAX_CHATS = 32;
   const L = (pt, en) => root.__WR_LANG === "en" ? en : pt;
+  // Rust rejects a whole request over one unpaired surrogate. With the u flag
+  // this class matches only unpaired ones. Older WebViews lack toWellFormed().
+  function wellFormed(value) {
+    if (typeof value === "string") return value.replace(/[\uD800-\uDFFF]/gu, "\uFFFD");
+    if (Array.isArray(value)) return value.map(wellFormed);
+    if (!value || typeof value !== "object") return value;
+    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, wellFormed(item)]));
+  }
+  // slice() that does not cut a surrogate pair in half.
+  const clip = (text, length) => text.length > length
+    ? text.slice(0, /[\uD800-\uDBFF]/.test(text[length - 1]) ? length - 1 : length) : text;
   let boundIdentity = "", identityRequest = null, suspension = Promise.resolve(), observedScope = null, scopeVersion = 0;
   function attentionIdentity() {
     if (typeof root.__wrScheduleIdentity === "function") {
@@ -69,7 +80,8 @@
       if ((command === "attention_list" || command === "attention_action" || command === "attention_matches" || command === "attention_move" || undoMove) && typeof root.__wrTodoEnsureIdentity === "function") {
         if (!await root.__wrTodoEnsureIdentity() || !sameAttentionScope(scope)) throw new Error("identity_unavailable");
       }
-      const result = await root.__TAURI__.core.invoke(command, scope.identity === null ? args : { ...args, identity: scope.identity });
+      const safe = wellFormed(args);
+      const result = await root.__TAURI__.core.invoke(command, scope.identity === null ? safe : { ...safe, identity: scope.identity });
       if (!sameAttentionScope(scope)) throw new Error("identity_changed");
       return result;
     });
@@ -390,12 +402,13 @@
         credit: L("Confira o saldo do provedor.", "Check the provider balance."),
         throttled: L("Limite temporário do provedor.", "Temporary provider rate limit."),
         offline: L("WhatsApp desconectado. As verificações serão retomadas após a conexão.", "WhatsApp is offline. Checks resume after reconnecting."),
+        held: L("O provedor não conseguiu processar uma ou mais conversas. Elas continuam na fila e serão tentadas novamente.", "The provider couldn't process one or more chats. They stay queued and will be retried."),
         review: L("Uma parte da conversa precisa de revisão.", "Some conversation history needs review."),
         request: L("O provedor não conseguiu processar a solicitação. As conversas continuam na fila.", "The provider couldn't process the request. Pending chats stay queued."),
         provider: L("Provedor indisponível. As conversas continuam na fila.", "Provider unavailable. Pending chats stay queued."),
       };
       if (state.pause) text(pauses[state.pause] || pauses.provider);
-      if (!state.key_configured || state.pause === "request") status.append(button(L("Abrir configurações", "Open settings"), () => invoke("open_app_panel").catch(error)));
+      if (!state.key_configured || state.pause === "request" || state.pause === "held") status.append(button(L("Abrir configurações", "Open settings"), () => invoke("open_app_panel").catch(error)));
     }
 
     function renderScope() {
@@ -1035,7 +1048,7 @@
         if (typeof source !== "string") return "";
         const name = source.replace(/\s+/g, " ").trim();
         if (!name || /^(?:@?\d{6,}|\+?\d[\d\s().-]{5,}|\S+@\S+)$/.test(name)) return "";
-        return name.slice(0, 120);
+        return clip(name, 120);
       }
       const names = [safeField(contact, "name"), safeField(contact, "shortName"), safeField(contact, "pushname"),
         safeField(value, "name"), safeField(value, "pushname"), fallbackName].map(humanName).filter(Boolean);
@@ -1075,10 +1088,10 @@
       if (candidate && (includeRoster || named) && !participants.some(existing => existing.id === candidate.id)) participants.push(candidate);
     }
     let selfName = "";
-    try { selfName = String(root.WPP?.profile?.getMyProfileName?.() || "").slice(0, 48); } catch {}
+    try { selfName = clip(String(root.WPP?.profile?.getMyProfileName?.() || ""), 48); } catch {}
     return {
       self_name: selfName, self_identity_known: selfIds.some(id => id.endsWith("@c.us")) && selfIds.some(id => id.endsWith("@lid")), quote_known: quoteKnown, mentions, mentions_incomplete: !!mentionPeople && mentionPeople.length > mentions.length, quoted_author: quotedAuthor,
-      quoted_text: quoteId ? String(safeField(quoted, "body") || safeField(quoted, "caption") || "").slice(0, 200) : "",
+      quoted_text: quoteId ? clip(String(safeField(quoted, "body") || safeField(quoted, "caption") || ""), 200) : "",
       everyone: (Number(safeField(raw, "nonJidMentions") ?? safeField(data, "nonJidMentions")) & 1) === 1,
       participants: includeRoster ? participants : participants.slice(0, 12), roster_incomplete: true,
     };
@@ -1097,15 +1110,15 @@
     const kinds = { chat: "text", ptt: "voice", audio: "voice", image: "image", video: "video", ptv: "video", document: "document" };
     if (!Object.hasOwn(kinds, format) && format !== "revoked") return null;
     const deleted = format === "revoked";
-    const snippet = deleted ? "" : String(raw.caption || data.caption || (format === "chat" ? (raw.body || data.body || "") : "")).slice(0, 1000);
+    const snippet = deleted ? "" : clip(String(raw.caption || data.caption || (format === "chat" ? (raw.body || data.body || "") : "")), 1000);
     if (!deleted && format === "chat" && !snippet.trim()) return null;
     const fromMe = msgKey?.fromMe === true || id.startsWith("true_");
     const quoted = safeField(raw, "quotedMsg") || safeField(data, "quotedMsg");
     const quote = idOf(safeField(quoted, "id") || safeField(raw, "quotedStanzaID") || safeField(data, "quotedStanzaID"));
     const senderObject = safeField(raw, "sender");
     const chatObject = safeField(raw, "chat");
-    const sender = fromMe ? L("Você", "You") : String(safeField(senderObject, "formattedName") || safeField(senderObject, "name") || safeField(raw, "notifyName") || safeField(data, "notifyName") || "").slice(0, 160);
-    const chatName = String(nameHint || safeField(chatObject, "formattedTitle") || safeField(chatObject, "name") || "").slice(0, 160);
+    const sender = fromMe ? L("Você", "You") : clip(String(safeField(senderObject, "formattedName") || safeField(senderObject, "name") || safeField(raw, "notifyName") || safeField(data, "notifyName") || ""), 160);
+    const chatName = clip(String(nameHint || safeField(chatObject, "formattedTitle") || safeField(chatObject, "name") || ""), 160);
     const speaker = fromMe ? "" : canonicalChat(safeField(raw, "author") || safeField(data, "author") || safeField(msgKey, "participant") || safeField(raw, "from") || safeField(data, "from")).replace(/@s\.whatsapp\.net$/, "@c.us");
     const duration = Number(safeField(raw, "ephemeralDuration") || safeField(data, "ephemeralDuration") || safeField(chatObject, "ephemeralDuration")) || 0;
     const version = stamp(raw.latestEditSenderTimestampMs || data.latestEditSenderTimestampMs);
@@ -1216,7 +1229,9 @@
 
   function queue(row) {
     syncAttentionScope();
-    if (!snapshot?.enabled || root.__whatrustLocked) return;
+    // A deletion seen while locked or before the first list cannot be replayed
+    // later, so hold its identifiers. flush() sends nothing until unlocked.
+    if (row?.deleted ? snapshot && !snapshot.enabled : !snapshot?.enabled || root.__whatrustLocked) return;
     if (!row || (!row.deleted && row.at_ms < (snapshot?.backfill_from || snapshot?.since || 0) - OVERLAP)) return;
     const id = row.message.msg_id;
     const previous = liveQueue.get(id);
@@ -1244,7 +1259,8 @@
     const id = idOf(reference);
     const token = messageToken(id);
     const chat = chatFor(reference);
-    if (!token || !allowed(chat)) return;
+    // Without a snapshot the chat filters are unknown; ingest applies them.
+    if (!token || !chat || (snapshot && !root.__whatrustLocked && !allowed(chat))) return;
     queue({
       message: { msg_id: id, msg_token: token, chat_id: chat, kind: "other" },
       at_ms: Date.now(), from_me: id.startsWith("true_"), deleted: true,

@@ -69,6 +69,13 @@ assert(api.shouldSuppress(photoHold, "Ada", "📷 Foto", 1_000).hit, "a photo po
 assert(api.shouldSuppress(photoHold, "Ada", "Photo", 1_000).hit, "a photo popup holds the Photo notification");
 assert(api.shouldSuppress(photoHold, "Family", "Ada: 📷 Photo", 1_000).hit === false, "a photo label from another chat is not held");
 assert(!api.shouldSuppress(photoHold, "Ada", "hello there", 1_000).hit, "a later text from the same person is not held");
+for (const label of ["📷 תמונה", "📷 Фото", "📷 صورة", "📷 照片", "🎥 動画", "📷", "0:05", "🎤 0:05",
+  "🎤 Voice message (0:05)", "\u200e📷 Photo"]) {
+  assert(api.shouldSuppress(photoHold, "Ada", label, 1_000).hit, `a media label is held: ${label}`);
+}
+for (const words of ["מה שלומך?", "Привет", "مرحبا", "你好", "おはよう", "📷 תראה את זה", "Ada: שלום", "???", "123"]) {
+  assert(!api.shouldSuppress(photoHold, "Ada", words, 1_000).hit, `a real text is not held: ${words}`);
+}
 assert(api.shouldSuppress(
   [{ key: "look at this", media: true, sender: "Ada", chat: "Ada", until: 5_000 }],
   "Ada",
@@ -855,6 +862,9 @@ bridge.__whatrustMentionPrefs({ direct: true, popup: true });
 bridge.__whatrustMentionSend("999@g.us", "false_999@g.us_MSG", "hello", "mention-3", "text", "race-1");
 await new Promise(resolve => setImmediate(resolve));
 assert(!events.some(([cmd]) => cmd === "mention_settled"), "the popup's pending outgoing event does not dismiss its draft");
+bridge.__whatrustAutomatedSend("true_999@g.us_AUTOMATED");
+live.emit("chat.new_message", outgoing({ id: "true_999@g.us_AUTOMATED", to: "999@g.us", t: Date.now() }));
+assert(!events.some(([cmd]) => cmd === "mention_settled"), "an auto-reply or scheduled send does not dismiss a popup");
 live.emit("chat.new_message", outgoing({ id: "true_999@g.us_OTHER", to: "999@g.us", t: Date.now() }));
 assert(events.some(([cmd]) => cmd === "mention_settled"), "a different outgoing message still settles the chat");
 events.length = 0;

@@ -121,6 +121,11 @@ impl Rule {
         });
         self.schedule.next_run_ms = Some(now + if failed == 0 { WEEK_MS } else { RETRY_MS });
     }
+
+    /// A run that never finished has no result to show, only a later attempt.
+    fn postpone(&mut self, now: i64) {
+        self.schedule.next_run_ms = Some(now + RETRY_MS);
+    }
 }
 
 type Rules = BTreeMap<String, Rule>;
@@ -325,6 +330,23 @@ fn checked_dispatch_allowed(
     }
 }
 
+/// Update the rule that started a run, unless it was edited meanwhile.
+fn update_rule(path: &std::path::Path, id: &str, revision: u64, change: impl FnOnce(&mut Rule)) {
+    let _guard = RULES.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(mut rules) = read(path) else { return };
+    if let Some(latest) = rules
+        .get_mut(id)
+        .filter(|latest| latest.revision == revision)
+    {
+        change(latest);
+        if let Err(error) = jsonfile::save(path, &rules) {
+            crate::dlog::log(&format!(
+                "media cleanup: could not save run result: {error}"
+            ));
+        }
+    }
+}
+
 // Queue authorization and cancellation in the same order as changes to the rule.
 fn dispatch_if_due(
     path: &std::path::Path,
@@ -400,23 +422,17 @@ async fn run(app: &AppHandle, path: &std::path::Path, id: &str, rule: &Rule) {
                 if lock::require_generation(app, generation).is_err() {
                     break;
                 }
-                let _guard = RULES.lock().unwrap_or_else(|e| e.into_inner());
-                let Ok(mut rules) = read(path) else { return };
-                if let Some(latest) = rules
-                    .get_mut(id)
-                    .filter(|latest| latest.revision == rule.revision)
-                {
+                update_rule(path, id, rule.revision, |latest| {
                     latest.record(now(), removed, failed);
-                    if let Err(error) = jsonfile::save(path, &rules) {
-                        crate::dlog::log(&format!(
-                            "media cleanup: could not save run result: {error}"
-                        ));
-                    }
-                }
+                });
                 return;
             }
             Some(Progress::Paused) | None => break,
         }
+    }
+    // Without a retry time a run that always times out restarts immediately.
+    if tokio::time::Instant::now() >= deadline {
+        update_rule(path, id, rule.revision, |latest| latest.postpone(now()));
     }
     let _ = view.eval(&cancel);
 }
@@ -483,6 +499,23 @@ mod tests {
         rule.record(WEEK_MS + 10, 2, 1);
         assert_eq!(rule.schedule.next_run_ms, Some(WEEK_MS + 10 + RETRY_MS));
         assert_eq!(rule.schedule.last_run.unwrap().removed, 2);
+    }
+
+    #[test]
+    fn a_timed_out_run_waits_before_retrying_without_claiming_a_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("media-cleanup.json");
+        let mut rules = Rules::new();
+        let rule = Rule::replace(None, enabled(), Some(fingerprint("first")), 1);
+        rules.insert("default".into(), rule.clone());
+        jsonfile::save(&path, &rules).unwrap();
+        update_rule(&path, "default", rule.revision + 1, |r| r.postpone(WEEK_MS));
+        assert!(read(&path).unwrap()["default"].due(WEEK_MS + 1));
+        update_rule(&path, "default", rule.revision, |r| r.postpone(WEEK_MS + 1));
+        let saved = read(&path).unwrap().remove("default").unwrap();
+        assert!(!saved.due(WEEK_MS + 1));
+        assert!(saved.due(WEEK_MS + 1 + RETRY_MS));
+        assert!(saved.schedule.last_run.is_none());
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Permanent voice and video transcripts, one SQLite file per WhatsApp account.
 //!
 //! Notes live in `app_data_dir/transcripts/<account-id>.sqlite`, beside that
-//! account's profile. A row is never pruned. Lookup reads one row. A second
+//! account's profile. A row is pruned only when the page reports that its
+//! message disappeared or was deleted for everyone. Lookup reads one row. A second
 //! transcription of the same note claims the existing row instead of calling
 //! FluidVoice again.
 //!
@@ -87,6 +88,14 @@ CREATE TABLE IF NOT EXISTS auto_translate_boundary (
   generation INTEGER NOT NULL,
   token TEXT NOT NULL,
   PRIMARY KEY(chat, generation, token)
+);
+CREATE TABLE IF NOT EXISTS message_expiry (
+  token TEXT PRIMARY KEY,
+  expires_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS message_edit (
+  token TEXT PRIMARY KEY,
+  edited_ms INTEGER NOT NULL
 );
 ";
 
@@ -409,9 +418,136 @@ pub fn recover_interrupted(dir: &Path) -> Result<(), String> {
         if path.extension().and_then(|ext| ext.to_str()) != Some("sqlite") || !path.is_file() {
             continue;
         }
-        open_path(&path)?
-            .execute("DELETE FROM note WHERE state = 'running'", [])
+        let conn = open_path(&path)?;
+        conn.execute("DELETE FROM note WHERE state = 'running'", [])
             .map_err(|err| err.to_string())?;
+        purge_expired(&conn, now_ms())?;
+    }
+    Ok(())
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// What the page knows about how long a message's saved text may be kept.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageLifetime {
+    pub id: String,
+    /// When a disappearing message goes away.
+    #[serde(default)]
+    pub expires_ms: Option<u64>,
+    /// Deleted for everyone.
+    #[serde(default)]
+    pub revoked: bool,
+    /// The latest edit of the message text.
+    #[serde(default)]
+    pub edited_ms: Option<u64>,
+}
+
+/// Delete the text saved for messages whose time has passed. The expiry rows
+/// stay, so a result that was still in flight is removed by a later call.
+fn purge_expired(conn: &Connection, now: u64) -> Result<(), String> {
+    for table in [
+        "note",
+        "message_translation",
+        "message_summary",
+        "auto_translate_job",
+    ] {
+        conn.execute(
+            &format!(
+                "DELETE FROM {table} WHERE token IN (
+                   SELECT token FROM message_expiry WHERE expires_ms <= ?1
+                   UNION ALL
+                   SELECT token || '_out' FROM message_expiry WHERE expires_ms <= ?1)"
+            ),
+            [now],
+        )
+        .map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+fn record_lifetimes(
+    conn: &mut Connection,
+    items: &[MessageLifetime],
+    now: u64,
+) -> Result<(), String> {
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|err| err.to_string())?;
+    for item in items {
+        let Ok(token) = token_of(&item.id) else {
+            continue;
+        };
+        let token = if item.id.starts_with("true_") {
+            token.strip_suffix("_out").unwrap_or(&token).to_owned()
+        } else {
+            token
+        };
+        let expires = if item.revoked {
+            Some(0)
+        } else {
+            item.expires_ms
+        };
+        if let Some(expires) = expires {
+            tx.execute(
+                "INSERT INTO message_expiry(token, expires_ms) VALUES (?1, ?2)
+                 ON CONFLICT(token) DO UPDATE SET expires_ms = MIN(expires_ms, excluded.expires_ms)",
+                params![token, expires.min(i64::MAX as u64)],
+            )
+            .map_err(|err| err.to_string())?;
+        }
+        let Some(edited) = item.edited_ms else {
+            continue;
+        };
+        let newer = tx
+            .execute(
+                "INSERT INTO message_edit(token, edited_ms) VALUES (?1, ?2)
+                 ON CONFLICT(token) DO UPDATE SET edited_ms = excluded.edited_ms
+                 WHERE excluded.edited_ms > message_edit.edited_ms",
+                params![token, edited.min(i64::MAX as u64)],
+            )
+            .map_err(|err| err.to_string())?;
+        if newer == 0 {
+            continue;
+        }
+        // Results made from the earlier text. A running translation is left
+        // alone: it may already be working on the new text.
+        for sql in [
+            "DELETE FROM message_translation WHERE token = ?1 OR token = ?1 || '_out'",
+            "DELETE FROM message_summary WHERE token = ?1 OR token = ?1 || '_out'",
+            "DELETE FROM auto_translate_job WHERE (token = ?1 OR token = ?1 || '_out') AND state = 'done'",
+        ] {
+            tx.execute(sql, [&token]).map_err(|err| err.to_string())?;
+        }
+    }
+    purge_expired(&tx, now)?;
+    tx.commit().map_err(|err| err.to_string())
+}
+
+/// Record what the page reported and remove whatever has expired by `now`.
+pub fn apply_lifetimes(
+    dir: &Path,
+    account: &str,
+    items: &[MessageLifetime],
+    now: u64,
+) -> Result<(), String> {
+    let path = db_path(dir, account)?;
+    // An expiry is recorded before anything is saved for the message, so a
+    // report creates the database. A bare purge does not.
+    if !items.is_empty() || path.exists() {
+        let mut conn = open_path(&path)?;
+        record_lifetimes(&mut conn, items, now)?;
+    }
+    let legacy = legacy_path(dir);
+    if !account.contains('~') && legacy.exists() {
+        let mut conn = open_path(&legacy)?;
+        record_lifetimes(&mut conn, items, now)?;
     }
     Ok(())
 }
@@ -736,6 +872,29 @@ pub fn finish(
         )
         .map_err(|err| err.to_string())?;
     Ok(updated == 1)
+}
+
+/// Keep a claim from going stale while its transcription is queued or retrying.
+/// Returns the new generation, or `None` if this caller no longer owns the note.
+pub fn refresh_claim(
+    dir: &Path,
+    account: &str,
+    id: &str,
+    generation: u64,
+    now: u64,
+) -> Result<Option<u64>, String> {
+    let conn = open_account(dir, account)?;
+    let Some(note) = find_in_table(&conn, "note", id)? else {
+        return Ok(None);
+    };
+    let updated = conn
+        .execute(
+            "UPDATE note SET claimed_ms = ?1
+             WHERE storage_key = ?2 AND state = 'running' AND claimed_ms = ?3",
+            params![now, note.id, generation],
+        )
+        .map_err(|err| err.to_string())?;
+    Ok((updated == 1).then_some(now))
 }
 
 pub fn release(dir: &Path, account: &str, id: &str, generation: u64) -> Result<bool, String> {
@@ -1335,6 +1494,9 @@ pub fn search(dir: &Path, account: &str, query: &str) -> Result<SearchResults, S
         .case_insensitive(true)
         .build()
         .map_err(|err| err.to_string())?;
+    let writer = open_path(&path)?;
+    purge_expired(&writer, now_ms())?;
+    drop(writer);
     let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
         .map_err(|err| err.to_string())?;
     conn.busy_timeout(Duration::from_secs(5))
@@ -1533,6 +1695,87 @@ pub fn import_legacy(dir: &Path, json_path: &Path, marker: &Path) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_text_is_removed_when_its_message_expires_is_deleted_or_edited() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let id = "true_1555@c.us_LIFETIMEMESSAGE000001";
+        let seed = NewNote {
+            id: id.into(),
+            at_ms: 1,
+            media: "voice",
+        };
+        claim(dir, "default", &seed, 10, 5).unwrap();
+        assert!(finish(dir, "default", id, "secret", 1, 11, 10).unwrap());
+        save_message_summary(dir, "default", "1555@c.us", id, "point").unwrap();
+        let expiring = [MessageLifetime {
+            id: format!("{id}_out"),
+            expires_ms: Some(100),
+            ..Default::default()
+        }];
+        apply_lifetimes(dir, "default", &expiring, 99).unwrap();
+        assert!(load(dir, "default", id).unwrap().is_some());
+        apply_lifetimes(dir, "default", &[], 100).unwrap();
+        assert!(load(dir, "default", id).unwrap().is_none());
+        let ids = [id.to_string()];
+        assert!(message_summaries(dir, "default", "1555@c.us", &ids)
+            .unwrap()
+            .is_empty());
+
+        let edited = "false_1555@c.us_LIFETIMEMESSAGE000002";
+        let report = [MessageLifetime {
+            id: edited.into(),
+            edited_ms: Some(50),
+            ..Default::default()
+        }];
+        let ids = [edited.to_string()];
+        save_message_summary(dir, "default", "1555@c.us", edited, "old").unwrap();
+        apply_lifetimes(dir, "default", &report, 100).unwrap();
+        assert!(message_summaries(dir, "default", "1555@c.us", &ids)
+            .unwrap()
+            .is_empty());
+        save_message_summary(dir, "default", "1555@c.us", edited, "new").unwrap();
+        apply_lifetimes(dir, "default", &report, 100).unwrap();
+        assert_eq!(
+            message_summaries(dir, "default", "1555@c.us", &ids)
+                .unwrap()
+                .len(),
+            1
+        );
+        let revoked = [MessageLifetime {
+            id: edited.into(),
+            revoked: true,
+            ..Default::default()
+        }];
+        apply_lifetimes(dir, "default", &revoked, 100).unwrap();
+        assert!(message_summaries(dir, "default", "1555@c.us", &ids)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn a_refreshed_claim_is_not_taken_over() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path();
+        let id = "false_1555@c.us_HEARTBEATMESSAGE0001";
+        let seed = NewNote {
+            id: id.into(),
+            at_ms: 1,
+            media: "voice",
+        };
+        claim(dir, "default", &seed, 100, 50).unwrap();
+        assert_eq!(
+            refresh_claim(dir, "default", id, 100, 140).unwrap(),
+            Some(140)
+        );
+        assert!(matches!(
+            claim(dir, "default", &seed, 160, 50).unwrap(),
+            Claim::Busy
+        ));
+        assert_eq!(refresh_claim(dir, "default", id, 100, 170).unwrap(), None);
+        assert!(finish(dir, "default", id, "text", 1, 180, 140).unwrap());
+    }
 
     #[test]
     fn connections_are_reused_but_never_outlive_a_deleted_database() {

@@ -6,7 +6,6 @@ use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Read,
-    sync::OnceLock,
     time::Duration,
 };
 
@@ -215,10 +214,13 @@ impl Prepared {
     }
 
     fn send(&self, key: &str) -> DecisionResult {
-        static CLIENT: OnceLock<ureq::Agent> = OnceLock::new();
-        let client = CLIENT.get_or_init(|| crate::llm::client(Duration::from_secs(30)));
+        let endpoint = self.provider.endpoint();
+        // Not sent, so no tokens were spent.
+        let Ok(client) = crate::llm::client_for(endpoint, Duration::from_secs(30)) else {
+            return failed(Failure::Retryable, Some(0));
+        };
         let request = client
-            .post(self.provider.endpoint())
+            .post(endpoint)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json");
         let request = match self.provider {

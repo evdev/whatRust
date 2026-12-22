@@ -15,6 +15,10 @@ on:
         description: "Replace Windows assets on the current stable release"
         type: boolean
         default: false
+      local_macos:
+        description: "Skip the macOS build; its assets are built by hand and already on the draft release"
+        type: boolean
+        default: false
       resume_run:
         description: "Previous release run ID to resume after manually supplying macOS assets"
         required: false
@@ -32,8 +36,27 @@ jobs:
       tag: ${{ steps.tag.outputs.tag }}
       windows_refresh: ${{ steps.tag.outputs.windows_refresh }}
       resume_run: ${{ steps.tag.outputs.resume_run }}
+      build_matrix: ${{ steps.matrix.outputs.include }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      # Build both Windows and Linux architectures, and Apple Silicon macOS.
+      # Windows ARM64 runs natively so both installer formats are available.
+      - name: Choose build targets
+        id: matrix
+        env:
+          LOCAL_MACOS: ${{ inputs.local_macos }}
+        run: |
+          include=$(jq -c --arg local "$LOCAL_MACOS" 'map(select($local != "true" or (.platform | startswith("macos-") | not)))' <<'JSON'
+          [
+            {"platform": "ubuntu-22.04"},
+            {"platform": "ubuntu-22.04-arm"},
+            {"platform": "windows-latest"},
+            {"platform": "windows-11-arm", "target": "aarch64-pc-windows-msvc", "args": "--target aarch64-pc-windows-msvc"},
+            {"platform": "macos-15", "target": "aarch64-apple-darwin", "args": "--target aarch64-apple-darwin --bundles dmg", "signing_identity": "-"}
+          ]
+          JSON
+          )
+          echo "include=$include" >> "$GITHUB_OUTPUT"
       - name: Resolve the release tag
         id: tag
         env:
@@ -55,7 +78,12 @@ jobs:
             esac
           fi
           if [ "$WINDOWS_REFRESH" = true ]; then
-            [ "$GITHUB_REF_TYPE" != tag ] && [ -n "$tag" ] && [ -z "$INPUT_RUN" ] || { echo 'Windows refresh requires a tag and no resume run'; exit 1; }
+            [ -n "$tag" ] && [ -z "$INPUT_RUN" ] || { echo 'Windows refresh requires a tag and no resume run'; exit 1; }
+            # The dispatched ref is what gets built and published.
+            case "$GITHUB_REF" in
+              refs/heads/master | "refs/tags/$tag") ;;
+              *) echo "::error::Windows refresh must run from master or $tag, not $GITHUB_REF"; exit 1 ;;
+            esac
             latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
             [ "$latest" = "$tag" ] || { echo 'Windows refresh requires the latest stable release'; exit 1; }
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
@@ -107,19 +135,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Build both Windows and Linux architectures, and Apple Silicon macOS.
-        # Windows ARM64 runs natively so both installer formats are available.
-        include:
-          - platform: ubuntu-22.04
-          - platform: ubuntu-22.04-arm
-          - platform: windows-latest
-          - platform: windows-11-arm
-            target: aarch64-pc-windows-msvc
-            args: --target aarch64-pc-windows-msvc
-          - platform: macos-15
-            target: aarch64-apple-darwin
-            args: --target aarch64-apple-darwin --bundles dmg
-            signing_identity: '-'
+        include: ${{ fromJSON(needs.prepare.outputs.build_matrix) }}
     name: build (${{ matrix.platform }}${{ matrix.target && format(', {0}', matrix.target) || '' }})
     runs-on: ${{ matrix.platform }}
     steps:
@@ -480,21 +496,32 @@ jobs:
           [ "$(gh api "repos/$GH_REPO/releases/latest" --jq .tag_name)" = "$RELEASE_TAG" ] || { echo 'Latest release changed'; exit 1; }
           mkdir release-assets
           gh release download "$RELEASE_TAG" --dir release-assets
-          (cd release-assets && sha256sum -c SHA256SUMS)
           version=${RELEASE_TAG#v}
-          for name in "whatRust_${version}_x64-setup.exe" "whatRust_${version}_arm64-setup.exe" "whatRust_${version}_x64_en-US.msi" "whatRust_${version}_arm64_en-US.msi"; do
+          windows=("whatRust_${version}_x64-setup.exe" "whatRust_${version}_arm64-setup.exe" "whatRust_${version}_x64_en-US.msi" "whatRust_${version}_arm64_en-US.msi")
+          # Check the assets being kept. The Windows ones may already differ from
+          # SHA256SUMS (or be missing) when an earlier attempt stopped half way.
+          if [ -f release-assets/SHA256SUMS ]; then
+            cp release-assets/SHA256SUMS current.sums
+          else
+            # Lost by an interrupted upload: use the digests GitHub recorded.
+            gh api "repos/$GH_REPO/releases/tags/$RELEASE_TAG" \
+              --jq '.assets[] | "\((.digest // "missing") | ltrimstr("sha256:"))  \(.name)"' > current.sums
+          fi
+          grep -vE " \*?whatRust_${version}_(x64|arm64)(-setup\.exe|_en-US\.msi)\$" current.sums > kept.sums
+          (cd release-assets && sha256sum --strict -c ../kept.sums)
+          for name in "${windows[@]}"; do
             mapfile -t matches < <(find new-assets -type f -name "$name")
-            [ "${#matches[@]}" -eq 1 ] && [ -s "${matches[0]}" ] && [ -f "release-assets/$name" ] || { echo "Missing or duplicate $name"; exit 1; }
+            [ "${#matches[@]}" -eq 1 ] && [ -s "${matches[0]}" ] || { echo "Missing or duplicate $name"; exit 1; }
             cp "${matches[0]}" "release-assets/$name"
           done
-          rm release-assets/SHA256SUMS
+          rm -f release-assets/SHA256SUMS
           (cd release-assets && sha256sum -- * > SHA256SUMS)
-          # An absent checksum is safer than a stale checksum while assets change.
-          gh release delete-asset "$RELEASE_TAG" SHA256SUMS --yes
-          for name in "whatRust_${version}_x64-setup.exe" "whatRust_${version}_arm64-setup.exe" "whatRust_${version}_x64_en-US.msi" "whatRust_${version}_arm64_en-US.msi"; do
+          # SHA256SUMS is replaced last and never deleted up front. Until then the
+          # updater rejects a replaced installer as a checksum mismatch.
+          for name in "${windows[@]}"; do
             gh release upload "$RELEASE_TAG" "release-assets/$name" --clobber
           done
-          gh release upload "$RELEASE_TAG" release-assets/SHA256SUMS
+          gh release upload "$RELEASE_TAG" release-assets/SHA256SUMS --clobber
           mkdir verify-assets
           gh release download "$RELEASE_TAG" --dir verify-assets
           (cd verify-assets && sha256sum -c SHA256SUMS)

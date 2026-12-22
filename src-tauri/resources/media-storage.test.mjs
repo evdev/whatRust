@@ -297,7 +297,7 @@ test("batch removal protects references that arrived after the confirmation scan
     if (hash === "first") messages.push(msg(4, "shared", "image", cutoff + 1));
     await del(hash);
   };
-  const result = await remove(cache, confirmed, () => true, null, recheck);
+  const result = await remove(cache, confirmed, () => true, null, recheck, 1);
   assert.equal(result.skipped, 1);
   assert.deepEqual(cache.deleted, ["first", "last"]);
   assert.ok(await cache.has("shared"));
@@ -320,10 +320,32 @@ test("batch removal protects an existing message row that gains a newer media re
     if (hash === "first") Object.assign(messages[1], { filehash: "shared", type: "image" });
     await del(hash);
   };
-  const result = await remove(cache, confirmed, () => true, null, watchNewReferences(read(messages), cursor, selected, signal));
+  const result = await remove(cache, confirmed, () => true, null, watchNewReferences(read(messages), cursor, selected, signal), 1);
   assert.equal(result.skipped, 1);
   assert.deepEqual(cache.deleted, ["first"]);
   assert.ok(await cache.has("shared"));
+});
+
+test("removal checks the message index once per batch, after the batch is looked up", async () => {
+  const rows = Array.from({ length: 25 }, (_, i) => msg(i + 1, `k${i}`, "image"));
+  const cache = storage(Object.fromEntries(rows.map(row => [row.filehash, 10])));
+  const signal = new AbortController().signal;
+  const confirmed = await inventory(read(rows), cache, signal);
+  const selected = new Map(confirmed.map(entry => [entry.hash, { filter: options() }]));
+  let scans = 0;
+  const has = cache.has;
+  cache.has = async key => {
+    // A newer use that appears while the batch is being prepared still counts.
+    if (key === "k3" && rows.length === 25) rows.push(msg(26, "k3", "image", cutoff + 1));
+    return has(key);
+  };
+  const recheck = watchNewReferences(input => { if (!input.minRowId) scans++; return read(rows)(input); },
+    0, selected, signal);
+  const result = await remove(cache, confirmed, () => true, null, recheck);
+  assert.equal(scans, 2);
+  assert.equal(result.removed, 24);
+  assert.equal(result.skipped, 1);
+  assert.ok(await has("k3"));
 });
 
 test("a deletion without an authorized selection fails closed", async () => {
@@ -450,8 +472,10 @@ test("weekly cleanup uses age, checked media types, and local cache keys only", 
 
 test("weekly cleanup keeps a file when an existing newer message gains its reference", async () => {
   const age = Math.floor(Date.now() / 1000) - 60 * 86_400;
-  const rows = [msg(1, "first", "image", age - 1), { rowId: 2, type: "chat", t: age + 1 }, msg(3, "shared", "image", age - 2)];
-  const cache = storage({ first: 10, shared: 20 });
+  // Enough newer copies to put the shared one in a later removal batch.
+  const fillers = Array.from({ length: 19 }, (_, i) => msg(i + 4, `filler${i}`, "image", age - 1));
+  const rows = [msg(1, "first", "image", age - 1), { rowId: 2, type: "chat", t: age + 1 }, msg(3, "shared", "image", age - 2), ...fillers];
+  const cache = storage({ first: 10, shared: 20, ...Object.fromEntries(fillers.map(row => [row.filehash, 10])) });
   const del = cache.del;
   cache.del = async hash => {
     if (hash === "first") Object.assign(rows[1], { filehash: "shared", type: "image" });
@@ -462,8 +486,8 @@ test("weekly cleanup keeps a file when an existing newer message gains its refer
   assert.equal(page.__wrStartMediaCleanup(job), true);
   const result = await cleanupResult(page, job.id);
   assert.equal(result.status, "done");
-  assert.equal(result.removed, 1);
-  assert.deepEqual(cache.deleted, ["first"]);
+  assert.equal(result.removed, 20);
+  assert.equal(cache.deleted.includes("shared"), false);
   assert.ok(await cache.has("shared"));
 });
 

@@ -7,6 +7,7 @@
   const THUMBNAIL_BUDGET = 32 * 1024 * 1024;
   const CACHE_INDEX_LIMIT = 50_000;
   const AUTOMATIC_PREVIEW_LIMIT = 16_000_000;
+  const REMOVAL_BATCH = 20;
   const messageKinds = new Map([["ptt", "voice"], ["image", "photo"], ["video", "video"], ["ptv", "video"]]);
   const attachmentReads = new WeakMap();
   let pendingBitmapDecode;
@@ -234,12 +235,14 @@
 
   function watchNewReferences(read, _cursor, selected, signal) {
     const protectedKeys = new Set();
-    return async hash => {
-      if (!selected.has(hash) || protectedKeys.has(hash)) return false;
+    return async hashes => {
+      const candidates = hashes.filter(hash => selected.has(hash) && !protectedKeys.has(hash));
+      if (!candidates.length) return new Set();
       // WhatsApp can fill or edit an existing message row after the initial
       // inventory. A row-id tail scan would miss a newly attached reference
       // whose row already existed, so recheck the full message index before
-      // each deletion. Keep a key protected if any scan found a newer use.
+      // each batch of deletions. Keep a key protected if any scan found a
+      // newer use.
       await visitMessages(read, signal, msg => {
         const item = metadata(msg);
         const filter = item && selected.get(item.hash)?.filter;
@@ -248,7 +251,7 @@
           protectedKeys.add(item.hash);
         }
       });
-      return !protectedKeys.has(hash);
+      return new Set(candidates.filter(hash => !protectedKeys.has(hash)));
     };
   }
 
@@ -364,50 +367,64 @@
     }
   }
 
-  async function remove(store, entries, canContinue, onProgress, recheck) {
+  // Each batch is checked against the message index once, and all of its
+  // deletions start in the same turn as that answer, so no copy waits behind
+  // another deletion on a stale check.
+  async function remove(store, entries, canContinue, onProgress, recheck, batchSize = REMOVAL_BATCH) {
     const result = { removed: 0, missing: 0, skipped: 0, failed: 0, bytes: 0 };
-    for (const { hash, bytes } of entries) {
+    // A timed-out operation may still finish later. Do not start another batch.
+    let stalled = false;
+    const report = (hash, status) => {
+      result[status]++;
+      onProgress?.({ ...result }, { hash, status });
+    };
+    const fail = (hash, error) => {
+      stalled ||= error?.message === "Media cache read timed out";
+      report(hash, "failed");
+    };
+    const queue = [...entries];
+    for (let start = 0; start < queue.length && !stalled; start += batchSize) {
       if (!canContinue()) break;
-      let status = "failed";
-      try {
-        if (!await bounded(store.has(hash))) {
-          result.missing++;
-          status = "missing";
-        } else {
-          if (!canContinue()) break;
-          if (recheck) {
-            let allowed;
-            try { allowed = await recheck(hash); }
-            catch {
-              // A failed reference scan makes the rest of this batch unsafe to apply.
-              result.failed++;
-              onProgress?.({ ...result }, { hash, status: "failed" });
-              break;
-            }
-            if (!canContinue()) break;
-            if (!allowed) {
-              result.skipped++;
-              onProgress?.({ ...result }, { hash, status: "skipped" });
-              continue;
-            }
-          }
-          await bounded(store.del(hash));
-          if (await bounded(store.has(hash))) {
-            result.failed++;
-          } else {
-            result.removed++;
-            result.bytes += bytes;
-            status = "removed";
-          }
+      const present = [];
+      for (const entry of queue.slice(start, start + batchSize)) {
+        try {
+          if (await bounded(store.has(entry.hash))) present.push(entry);
+          else report(entry.hash, "missing");
+        } catch (error) {
+          fail(entry.hash, error);
+          if (stalled) break;
         }
-      } catch (error) {
-        result.failed++;
-        // A timed-out operation may still finish later. Do not start another deletion.
-        if (onProgress) onProgress({ ...result }, { hash, status });
-        if (error?.message === "Media cache read timed out") break;
-        continue;
+        if (!canContinue()) return result;
       }
-      if (onProgress) onProgress({ ...result }, { hash, status });
+      if (stalled || !present.length) continue;
+      let allowed;
+      if (recheck) {
+        try { allowed = await recheck(present.map(entry => entry.hash)); }
+        catch {
+          // A failed reference scan makes the rest of the removal unsafe to apply.
+          report(present[0].hash, "failed");
+          break;
+        }
+        if (!canContinue()) break;
+      }
+      const deletions = present.map(entry => {
+        if (allowed && !allowed.has(entry.hash)) return { entry };
+        const done = (async () => {
+          await bounded(store.del(entry.hash));
+          return !await bounded(store.has(entry.hash));
+        })();
+        return { entry, done: done.then(gone => ({ gone }), error => ({ error })) };
+      });
+      for (const { entry: { hash, bytes }, done } of deletions) {
+        if (!done) { report(hash, "skipped"); continue; }
+        const { gone, error } = await done;
+        if (error) fail(hash, error);
+        else if (!gone) report(hash, "failed");
+        else {
+          result.bytes += bytes;
+          report(hash, "removed");
+        }
+      }
     }
     return result;
   }

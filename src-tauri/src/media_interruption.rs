@@ -5,15 +5,58 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(windows, test))]
+mod mute_journal;
 #[cfg(windows)]
 mod windows;
 #[cfg(any(target_os = "macos", windows))]
 mod worker;
+
+/// A paused voice note keeps other apps quiet only this long, in case the user
+/// meant to carry on listening.
+const PAUSED_HOLD: Duration = Duration::from_secs(5 * 60);
+
+/// Muting a call would hide the other person, so the output fallback leaves
+/// recognised call apps alone. Takes a macOS bundle ID or a Windows file name.
+#[cfg(any(target_os = "macos", windows, test))]
+fn is_call_app(identity: &str) -> bool {
+    const CALL_APPS: &[&str] = &[
+        "us.zoom.xos",
+        "com.microsoft.teams",
+        "com.microsoft.teams2",
+        "com.apple.facetime",
+        "com.hnc.discord",
+        "com.tinyspeck.slackmacgap",
+        "com.cisco.webexmeetingsapp",
+        "cisco-systems.spark",
+        "com.skype.skype",
+        "net.whatsapp.whatsapp",
+        "org.whispersystems.signal-desktop",
+        "ru.keepcoder.telegram",
+        "zoom.exe",
+        "teams.exe",
+        "ms-teams.exe",
+        "discord.exe",
+        "slack.exe",
+        "webex.exe",
+        "ciscocollabhost.exe",
+        "atmgr.exe",
+        "skype.exe",
+        "lync.exe",
+        "whatsapp.exe",
+        "signal.exe",
+        "telegram.exe",
+    ];
+    CALL_APPS
+        .iter()
+        .any(|app| identity.eq_ignore_ascii_case(app))
+}
 
 #[cfg(any(windows, test))]
 fn media_manager_retry_due(
@@ -121,6 +164,13 @@ pub(crate) fn cancel_pending() {
     worker::send(worker::Event::Cancel);
 }
 
+/// Release other apps' mutes left over from a run that was killed. Only Windows
+/// keeps a mute after the process that set it exits.
+pub(crate) fn recover_mutes() {
+    #[cfg(windows)]
+    worker::send_recover();
+}
+
 pub(crate) fn abandon_view(label: &str) {
     #[cfg(any(target_os = "macos", windows))]
     worker::send(worker::Event::AbandonView(label.to_owned()));
@@ -168,7 +218,10 @@ pub(crate) fn transfer_video_view(previous_view: &str, id: &str, next_view: &str
 }
 
 pub(crate) fn shutdown() {
-    SHUTTING_DOWN.store(true, Ordering::Relaxed);
+    // A normal quit reaches this twice; only the first call has work to wait for.
+    if SHUTTING_DOWN.swap(true, Ordering::Relaxed) {
+        return;
+    }
     #[cfg(any(target_os = "macos", windows))]
     worker::shutdown();
 }
@@ -197,7 +250,7 @@ pub(crate) enum Effect {
 #[derive(Default)]
 struct Interruption {
     sources: HashSet<Source>,
-    paused_voices: HashSet<Source>,
+    paused_voices: HashMap<Source, Instant>,
     pending: HashSet<Player>,
     paused: HashSet<Player>,
     snapshot_complete: bool,
@@ -220,7 +273,7 @@ impl Coordinator {
                 // Newly played WhatsApp media takes over from paused notes,
                 // including notes in another account or notification window.
                 // Playing notes and video viewers remain independently active.
-                for previous in state.paused_voices.drain() {
+                for (previous, _) in state.paused_voices.drain() {
                     state.sources.remove(&previous);
                 }
             }
@@ -269,7 +322,7 @@ impl Coordinator {
             .and_then(|generation| self.generations.get_mut(&generation))?;
         let previous = state.sources.len();
         state.sources.retain(|source| source.view != view);
-        state.paused_voices.retain(|source| source.view != view);
+        state.paused_voices.retain(|source, _| source.view != view);
         if state.sources.len() == previous || !state.sources.is_empty() {
             return None;
         }
@@ -282,8 +335,8 @@ impl Coordinator {
     }
 
     /// A manual pause holds the interruption until another voice starts or
-    /// this same note eventually ends; it never resumes background media.
-    fn pause_voice(&mut self, source: &Source) {
+    /// this same note eventually ends, or until the hold expires.
+    fn pause_voice(&mut self, source: &Source, now: Instant) {
         if source.id != "voice" {
             return;
         }
@@ -292,9 +345,36 @@ impl Coordinator {
             .and_then(|generation| self.generations.get_mut(&generation))
         {
             if state.sources.contains(source) {
-                state.paused_voices.insert(source.clone());
+                state.paused_voices.insert(source.clone(), now);
             }
         }
+    }
+
+    /// When the oldest paused hold runs out.
+    fn paused_deadline(&self) -> Option<Instant> {
+        let state = self.generations.get(&self.current?)?;
+        state
+            .paused_voices
+            .values()
+            .min()
+            .map(|paused| *paused + PAUSED_HOLD)
+    }
+
+    /// End voice notes that stayed paused too long, as if they had finished.
+    fn expire_paused(&mut self, now: Instant) -> Vec<Effect> {
+        let Some(state) = self
+            .current
+            .and_then(|generation| self.generations.get(&generation))
+        else {
+            return Vec::new();
+        };
+        let expired: Vec<Source> = state
+            .paused_voices
+            .iter()
+            .filter(|(_, paused)| now.saturating_duration_since(**paused) >= PAUSED_HOLD)
+            .map(|(source, _)| source.clone())
+            .collect();
+        expired.iter().flat_map(|source| self.end(source)).collect()
     }
 
     fn video_sources(&self, view: &str) -> Vec<Source> {
@@ -524,6 +604,44 @@ mod tests {
     }
 
     #[test]
+    fn a_voice_left_paused_eventually_releases_other_apps() {
+        let mut c = Coordinator::default();
+        let generation = start(&mut c, "voice");
+        c.snapshot(generation, vec![player("music")]);
+        c.pause_result(generation, player("music"), true);
+        assert_eq!(c.paused_deadline(), None);
+        let paused = Instant::now();
+        c.pause_voice(&source("voice"), paused);
+        assert_eq!(c.paused_deadline(), Some(paused + PAUSED_HOLD));
+        assert!(c
+            .expire_paused(paused + PAUSED_HOLD - Duration::from_secs(1))
+            .is_empty());
+        assert_eq!(
+            c.expire_paused(paused + PAUSED_HOLD),
+            vec![Effect::Resume {
+                generation,
+                players: vec![player("music")],
+            }]
+        );
+        assert_eq!(c.paused_deadline(), None);
+
+        // Playing the note again before the deadline clears the hold.
+        let generation = start(&mut c, "voice");
+        c.pause_voice(&source("voice"), paused);
+        c.begin(source("voice"));
+        assert_eq!(c.paused_deadline(), None);
+        assert!(c.expire_paused(paused + PAUSED_HOLD).is_empty());
+        assert!(c.active(generation));
+    }
+
+    #[test]
+    fn call_apps_are_recognised_on_both_platforms() {
+        assert!(is_call_app("us.zoom.xos"));
+        assert!(is_call_app("MS-Teams.exe"));
+        assert!(!is_call_app("com.spotify.client"));
+    }
+
+    #[test]
     fn paused_voice_hands_off_to_another_account_without_resuming_early() {
         let mut c = Coordinator::default();
         let first = Source {
@@ -539,7 +657,7 @@ mod tests {
         };
         c.snapshot(generation, vec![player("music")]);
         c.pause_result(generation, player("music"), true);
-        c.pause_voice(&first);
+        c.pause_voice(&first, Instant::now());
         assert!(c.contains(&first));
         assert!(c.begin(second.clone()).is_none());
         assert!(!c.contains(&first));
@@ -570,7 +688,7 @@ mod tests {
             };
             c.snapshot(generation, vec![player("music")]);
             c.pause_result(generation, player("music"), true);
-            c.pause_voice(&first);
+            c.pause_voice(&first, Instant::now());
             assert!(c.begin(video.clone()).is_none());
             assert!(!c.contains(&first));
             assert!(c.contains(&video));
@@ -629,7 +747,7 @@ mod tests {
         let generation = start(&mut c, "voice");
         c.snapshot(generation, vec![player("music")]);
         c.pause_result(generation, player("music"), true);
-        c.pause_voice(&first);
+        c.pause_voice(&first, Instant::now());
         c.begin(first.clone());
         c.begin(other.clone());
         assert!(c.end(&other).is_empty());

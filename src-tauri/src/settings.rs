@@ -166,6 +166,9 @@ pub struct Settings {
     /// only from Settings. `set_settings` does not change it.
     #[serde(default)]
     pub chat_summary_consent: bool,
+    /// The provider that approval was given for. Another provider asks again.
+    #[serde(default)]
+    pub chat_summary_consent_provider: String,
     /// Linux: window title bar. `auto` hides it on tiling window managers
     /// (Hyprland, Sway, i3, ...) where the compositor draws none and GTK's
     /// fallback buttons do nothing useful; `show` / `hide` force it.
@@ -293,6 +296,7 @@ impl Default for Settings {
             auto_update_check: true,
             auto_update_install: true,
             chat_summary_consent: false,
+            chat_summary_consent_provider: String::new(),
             title_bar: crate::decorations::AUTO.to_string(),
             theme: crate::theme::SYSTEM.to_string(),
             rendering: RENDERING_AUTO.to_string(),
@@ -848,6 +852,10 @@ impl Settings {
     }
 
     /// Repair values an older or hand-edited settings.json can carry.
+    pub fn chat_summary_consented(&self) -> bool {
+        self.chat_summary_consent && self.chat_summary_consent_provider == self.text_provider()
+    }
+
     pub fn sanitized(mut self) -> Self {
         self.zoom = sanitize_zoom(self.zoom);
         self.mention_alert_sound_file = self
@@ -1037,7 +1045,9 @@ fn apply_flatpak_autostart(flatpak_id: &str, enabled: bool) -> std::io::Result<(
 fn settings_path(app: &AppHandle) -> tauri::Result<PathBuf> {
     let dir = app.path().app_config_dir()?;
     std::fs::create_dir_all(&dir)?;
-    Ok(dir.join("settings.json"))
+    let path = dir.join("settings.json");
+    crate::llm::follow_proxy_setting(&path);
+    Ok(path)
 }
 
 static MENTION_MIGRATE: Mutex<()> = Mutex::new(());
@@ -1163,6 +1173,9 @@ pub fn mention_migration_pending(app: &AppHandle, settings: &Settings) -> bool {
 /// the settings window loaded earlier.
 pub fn preserve_chat_summary_consent(incoming: &mut Settings, stored: &Settings) {
     incoming.chat_summary_consent = stored.chat_summary_consent;
+    incoming
+        .chat_summary_consent_provider
+        .clone_from(&stored.chat_summary_consent_provider);
 }
 
 fn save_preserving_consent(path: &std::path::Path, incoming: &Settings) -> std::io::Result<()> {
@@ -1341,40 +1354,27 @@ pub fn step_zoom_saved(app: &AppHandle, action: ZoomAction) -> tauri::Result<f64
     Ok(step_zoom_at(&settings_path(app)?, action)?)
 }
 
-fn ensure_chat_summary_consent_at(
-    path: &std::path::Path,
-    acknowledged: bool,
-) -> Result<(), String> {
+fn record_chat_summary_consent_at(path: &std::path::Path, provider: &str) -> Result<(), String> {
     let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
     let mut settings = read_for_update(path).map_err(|error| error.to_string())?;
-    crate::chat_summary::allow_summary(settings.chat_summary_consent, acknowledged)
-        .map_err(str::to_string)?;
-    if !settings.chat_summary_consent {
-        settings.chat_summary_consent = true;
-        crate::jsonfile::save(path, &settings).map_err(|err| err.to_string())?;
-    }
-    Ok(())
+    settings.chat_summary_consent = true;
+    settings.chat_summary_consent_provider = provider.to_string();
+    crate::jsonfile::save(path, &settings).map_err(|err| err.to_string())
 }
 
-pub fn ensure_chat_summary_consent(app: &AppHandle, acknowledged: bool) -> Result<(), String> {
+/// Call only after the user approved `provider` in a native dialog.
+pub fn record_chat_summary_consent(app: &AppHandle, provider: &str) -> Result<(), String> {
     let path = settings_path(app).map_err(|err| err.to_string())?;
-    ensure_chat_summary_consent_at(&path, acknowledged)
+    record_chat_summary_consent_at(&path, provider)
 }
 
 fn clear_chat_summary_consent_at(path: &std::path::Path) -> std::io::Result<()> {
     let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
     let mut settings = read_for_update(path)?;
     settings.chat_summary_consent = false;
-    crate::jsonfile::save(path, &settings)?;
-    // The normal save keeps the previous file as a backup. It may contain an
-    // approval that was just revoked, so do not let recovery resurrect it.
-    let backup = crate::jsonfile::backup_path(path);
-    match std::fs::remove_file(&backup) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
-    crate::jsonfile::save(&backup, &settings)
+    settings.chat_summary_consent_provider.clear();
+    // A backup with the revoked approval must not be able to resurrect it.
+    crate::jsonfile::save_without_history(path, &settings)
 }
 
 pub fn clear_chat_summary_consent(app: &AppHandle) -> Result<(), String> {
@@ -1613,7 +1613,7 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::InvalidData
         );
-        assert!(super::ensure_chat_summary_consent_at(&path, true).is_err());
+        assert!(super::record_chat_summary_consent_at(&path, "gemini").is_err());
         assert_eq!(
             super::clear_chat_summary_consent_at(&path)
                 .unwrap_err()
@@ -1672,6 +1672,22 @@ mod tests {
     }
 
     #[test]
+    fn consent_covers_only_the_approved_provider() {
+        let mut settings = Settings {
+            chat_summary_consent: true,
+            ..Settings::default()
+        };
+        assert!(
+            !settings.chat_summary_consented(),
+            "approval saved without a provider is asked again"
+        );
+        settings.chat_summary_consent_provider = settings.text_provider().to_string();
+        assert!(settings.chat_summary_consented());
+        settings.chat_summary_consent_provider = "another".into();
+        assert!(!settings.chat_summary_consented());
+    }
+
+    #[test]
     fn a_settings_save_does_not_change_chat_summary_consent() {
         let stored = Settings {
             chat_summary_consent: true,
@@ -1697,13 +1713,11 @@ mod tests {
             ..Settings::default()
         };
         crate::jsonfile::save(&path, &initial).unwrap();
-        assert_eq!(
-            super::ensure_chat_summary_consent_at(&path, false),
-            Err("needs_consent".into())
-        );
-        super::ensure_chat_summary_consent_at(&path, true).unwrap();
+        let provider = initial.text_provider().to_string();
+        assert!(!initial.chat_summary_consented());
+        super::record_chat_summary_consent_at(&path, &provider).unwrap();
         let stale_approved = super::read_sanitized(&path).unwrap();
-        assert!(stale_approved.chat_summary_consent);
+        assert!(stale_approved.chat_summary_consented());
 
         let (go, wait) = std::sync::mpsc::channel();
         let writer_path = path.clone();
@@ -1727,7 +1741,7 @@ mod tests {
         assert_eq!(saved.zoom, 0.9);
 
         let stale_unapproved = saved;
-        super::ensure_chat_summary_consent_at(&path, true).unwrap();
+        super::record_chat_summary_consent_at(&path, &provider).unwrap();
         super::save_preserving_consent(&path, &stale_unapproved).unwrap();
         assert!(super::read_sanitized(&path).unwrap().chat_summary_consent);
         super::clear_chat_summary_consent_at(&path).unwrap();

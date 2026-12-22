@@ -152,6 +152,13 @@ impl Helper {
         })
     }
 
+    /// Release mutes that an earlier, killed run could not.
+    pub fn recover_mutes(&mut self) {
+        if self.muted_sessions.has_unrecovered() {
+            let _ = self.muted_sessions.list();
+        }
+    }
+
     pub fn list(&mut self) -> Result<Vec<Source>, String> {
         if self.manager.is_none()
             && super::media_manager_retry_due(self.manager_failure, Instant::now())

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 #[derive(Debug)]
 pub(super) enum Event {
@@ -27,7 +28,10 @@ enum Message {
     #[cfg(target_os = "macos")]
     BrowserSnapshot(Generation, Vec<Player>),
     Pause(Generation, Player),
-    Resume(Generation, Vec<Player>),
+    /// Play back whatever is waiting in the worker's list of owed resumes.
+    Resume,
+    #[cfg(windows)]
+    Recover,
     Shutdown(Sender<()>),
 }
 
@@ -78,6 +82,11 @@ pub(super) fn send(event: Event) {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn send_recover() {
+    let _ = sender().send(Message::Recover);
+}
+
 fn begin_if_current(
     coordinator: &mut Coordinator,
     source: Source,
@@ -109,17 +118,51 @@ pub(super) fn shutdown() {
     }
 }
 
-fn schedule(sender: &Sender<Message>, effects: Vec<Effect>) {
+/// Players that are due to be played back. They stay here, not inside a queued
+/// message, so a cancel or shutdown that overtakes the message still has them.
+type Owed = Vec<(Generation, Vec<Player>)>;
+
+fn schedule(sender: &Sender<Message>, owed: &mut Owed, effects: Vec<Effect>) {
     for effect in effects {
         let message = match effect {
             Effect::SnapshotAndPause(generation) => Message::Snapshot(generation),
             Effect::Resume {
                 generation,
                 players,
-            } => Message::Resume(generation, players),
+            } => {
+                owed.push((generation, players));
+                Message::Resume
+            }
         };
         let _ = sender.send(message);
     }
+}
+
+/// Retry owed resumes once no interruption is holding them back.
+fn flush_owed(sender: &Sender<Message>, coordinator: &Coordinator, owed: &Owed) {
+    if coordinator.current.is_none() && !owed.is_empty() {
+        let _ = sender.send(Message::Resume);
+    }
+}
+
+/// Play back everything still paused: what a cancel released and what was
+/// already owed.
+fn restore_all(
+    helper: &mut Option<platform::Helper>,
+    targets: &mut TargetRecords,
+    owed: &mut Owed,
+    effects: Vec<Effect>,
+) {
+    let mut players: Vec<Player> = owed.drain(..).flat_map(|(_, players)| players).collect();
+    for effect in effects {
+        if let Effect::Resume {
+            players: released, ..
+        } = effect
+        {
+            players.extend(released);
+        }
+    }
+    resume_players(helper, targets, players);
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -257,9 +300,27 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
     let mut helper: Option<platform::Helper> = None;
     let mut targets = TargetRecords::new();
     let mut coverage = PauseCoverage::default();
-    let mut deferred = Vec::new();
+    let mut owed = Owed::new();
     let mut applied_cancel_epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
-    while let Ok(message) = receiver.recv() {
+    loop {
+        let message = match coordinator.paused_deadline() {
+            Some(deadline) => {
+                match receiver.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let effects = coordinator.expire_paused(Instant::now());
+                        schedule(&sender, &mut owed, effects);
+                        flush_owed(&sender, &coordinator, &owed);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            None => match receiver.recv() {
+                Ok(message) => message,
+                Err(_) => break,
+            },
+        };
         match message {
             Message::Shutdown(done) => {
                 // Play back anything this interruption paused before the helper
@@ -267,13 +328,8 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                 // target records identify what to play, so they are only
                 // cleared after the resume has used them.
                 let effects = coordinator.cancel();
-                for effect in effects {
-                    if let Effect::Resume { players, .. } = effect {
-                        resume_players(&mut helper, &mut targets, players);
-                    }
-                }
+                restore_all(&mut helper, &mut targets, &mut owed, effects);
                 targets.clear();
-                deferred.clear();
                 coverage.0.clear();
                 drop(helper.take());
                 let _ = done.send(());
@@ -283,42 +339,31 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                 if let Some(effect) =
                     begin_if_current(&mut coordinator, source, captured, cancel_epoch())
                 {
-                    schedule(&sender, vec![effect]);
+                    schedule(&sender, &mut owed, vec![effect]);
                 }
                 PENDING_BEGINS.fetch_sub(1, Ordering::SeqCst);
-                if coordinator.current.is_none() && PENDING_BEGINS.load(Ordering::SeqCst) == 0 {
-                    for message in deferred.drain(..) {
-                        let _ = sender.send(message);
-                    }
+                if PENDING_BEGINS.load(Ordering::SeqCst) == 0 {
+                    flush_owed(&sender, &coordinator, &owed);
                 }
             }
             Message::Event(Event::Transfer(previous, next)) => {
                 coordinator.replace(&previous, next);
             }
             Message::Event(Event::PauseVoice(source)) => {
-                coordinator.pause_voice(&source);
+                coordinator.pause_voice(&source, Instant::now());
             }
             Message::Event(Event::End(source)) => {
-                schedule(&sender, coordinator.end(&source));
-                if coordinator.current.is_none() {
-                    for message in deferred.drain(..) {
-                        let _ = sender.send(message);
-                    }
-                }
+                schedule(&sender, &mut owed, coordinator.end(&source));
+                flush_owed(&sender, &coordinator, &owed);
             }
             Message::Event(Event::Cancel) => {
                 applied_cancel_epoch = CANCEL_EPOCH.load(Ordering::SeqCst);
                 let effects = coordinator.cancel();
-                deferred.clear();
                 coverage.0.clear();
                 // Resume with the helper that made the pauses. Its browser
                 // records and mute handles are what identify those sessions;
                 // dropping it first would silently skip them.
-                for effect in effects {
-                    if let Effect::Resume { players, .. } = effect {
-                        resume_players(&mut helper, &mut targets, players);
-                    }
-                }
+                restore_all(&mut helper, &mut targets, &mut owed, effects);
                 targets.clear();
                 // Dropping the helper now releases any mute or tap this
                 // interruption still owned.
@@ -326,13 +371,8 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
             }
             Message::Event(Event::AbandonView(view)) => {
                 if let Some(effects) = coordinator.abandon_view(&view) {
-                    deferred.clear();
                     coverage.0.clear();
-                    for effect in effects {
-                        if let Effect::Resume { players, .. } = effect {
-                            resume_players(&mut helper, &mut targets, players);
-                        }
-                    }
+                    restore_all(&mut helper, &mut targets, &mut owed, effects);
                     targets.clear();
                     helper = None;
                 }
@@ -346,26 +386,18 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                 // media like any other end. Abandoning it would leave the
                 // paused player paused with no owner.
                 if coordinator.contains(&voice) {
-                    schedule(&sender, coordinator.end(&voice));
-                    if coordinator.current.is_none() {
-                        for message in deferred.drain(..) {
-                            let _ = sender.send(message);
-                        }
-                    }
+                    schedule(&sender, &mut owed, coordinator.end(&voice));
                 } else {
                     for video in coordinator.video_sources(&view) {
-                        schedule(&sender, coordinator.end(&video));
-                    }
-                    if coordinator.current.is_none() {
-                        for message in deferred.drain(..) {
-                            let _ = sender.send(message);
-                        }
+                        schedule(&sender, &mut owed, coordinator.end(&video));
                     }
                 }
+                flush_owed(&sender, &coordinator, &owed);
             }
             Message::Snapshot(generation) => {
                 if !coordinator.active(generation) || cancel_epoch() != applied_cancel_epoch {
-                    schedule(&sender, coordinator.snapshot(generation, Vec::new()));
+                    let effects = coordinator.snapshot(generation, Vec::new());
+                    schedule(&sender, &mut owed, effects);
                     continue;
                 }
                 if helper.is_none() {
@@ -406,7 +438,8 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                         players.push(player);
                     }
                 }
-                schedule(&sender, coordinator.snapshot(generation, players.clone()));
+                let effects = coordinator.snapshot(generation, players.clone());
+                schedule(&sender, &mut owed, effects);
                 for player in players {
                     if fallback.contains(&player) {
                         continue;
@@ -490,22 +523,31 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
                 if !succeeded {
                     targets.remove(&(generation, player.clone()));
                 }
-                schedule(
-                    &sender,
-                    coordinator.pause_result(generation, player, succeeded),
-                );
+                let effects = coordinator.pause_result(generation, player, succeeded);
+                schedule(&sender, &mut owed, effects);
             }
-            Message::Resume(generation, players) => {
-                if CANCEL_EPOCH.load(Ordering::SeqCst) != applied_cancel_epoch {
+            Message::Resume => {
+                // A stale epoch means a cancel is queued and will play these.
+                if CANCEL_EPOCH.load(Ordering::SeqCst) != applied_cancel_epoch
+                    || coordinator.current.is_some()
+                    || PENDING_BEGINS.load(Ordering::SeqCst) != 0
+                {
                     continue;
                 }
-                if coordinator.current.is_some() || PENDING_BEGINS.load(Ordering::SeqCst) != 0 {
-                    deferred.push(Message::Resume(generation, players));
-                    continue;
+                for (generation, players) in std::mem::take(&mut owed) {
+                    resume_players(&mut helper, &mut targets, players);
+                    coverage.0.retain(|(item, _), _| *item != generation);
                 }
-                resume_players(&mut helper, &mut targets, players);
-                coverage.0.retain(|(item, _), _| *item != generation);
             }
+            #[cfg(windows)]
+            Message::Recover => match helper.as_mut() {
+                Some(helper) => helper.recover_mutes(),
+                None => {
+                    if let Ok(mut helper) = platform::Helper::start() {
+                        helper.recover_mutes();
+                    }
+                }
+            },
         }
     }
 }
@@ -513,7 +555,31 @@ fn run(receiver: Receiver<Message>, sender: Sender<Message>) {
 #[cfg(all(test, target_os = "macos"))]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    #[test]
+    fn a_cancel_that_overtakes_a_queued_resume_still_plays_it_back() {
+        let (sender, _receiver) = mpsc::channel();
+        let mut owed = Owed::new();
+        let player = Player("7:com.example.player".into());
+        schedule(
+            &sender,
+            &mut owed,
+            vec![Effect::Resume {
+                generation: Generation(3),
+                players: vec![player.clone()],
+            }],
+        );
+        let mut targets = TargetRecords::new();
+        let target = platform::Target {
+            pid: 7,
+            client_bundle: "com.example.player".into(),
+        };
+        targets.insert((Generation(3), player), (target, None, None));
+        restore_all(&mut None, &mut targets, &mut owed, Vec::new());
+        assert!(owed.is_empty());
+        assert!(targets.is_empty());
+    }
 
     #[test]
     fn cancelled_playback_events_cannot_start_a_new_interruption() {

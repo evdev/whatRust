@@ -293,6 +293,7 @@
       if (!allowed(job, generation)) { outcome = "rejected"; return; }
       var opts = { messageId: messageId, createChat: false, markIsRead: false, waitForAck: true };
       var sending;
+      if (typeof root.__whatrustAutomatedSend === "function") root.__whatrustAutomatedSend(messageId);
       submitted = true;
       outcome = "unknown";
       if (job.kind === "text") sending = root.WPP.chat.sendTextMessage(chat, job.text, opts);

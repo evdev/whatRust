@@ -34,6 +34,7 @@
     "allow-voice-lookup",
     "allow-voice-transcript-text",
     "allow-voice-saved-view",
+    "allow-message-lifetimes",
     "allow-preview-voice-wav",
     "allow-transcribe-voice",
     "allow-transcribe-video",

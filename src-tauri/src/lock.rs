@@ -159,11 +159,22 @@ pub fn require_generation(app: &AppHandle, generation: u64) -> Result<(), String
     }
 }
 
+/// Document-start value for account pages. Init scripts are fixed when the
+/// webview is built and run again on every reload, so they must not capture the
+/// lock state of that moment. Pages start locked until `lock_state_script`
+/// delivers the current state.
+pub(crate) const INITIAL_LOCK_SCRIPT: &str = "window.__whatrustLocked=true;";
+
+/// Tell an account page the lock state and let its features react.
+pub(crate) fn lock_state_script(locked: bool) -> String {
+    format!(
+        "window.__whatrustLocked={locked};window.__wrAutoTranslateLockChanged?.();window.__wrChatSummaryLockChanged?.();window.__wrMediaStorageLockChanged?.();window.__wrMessageActionsLockChanged?.();window.__wrBookmarksLockChanged?.();window.__wrScheduleDeliveryRefresh?.();window.__wrScheduleChanged?.();window.__whatrustAttentionRefresh?.();window.__wrSyncRefresh?.()"
+    )
+}
+
 fn sync_scheduled_lock(app: &AppHandle, locked: bool) {
     crate::scheduled_messages::wake(app);
-    let script = format!(
-        "window.__whatrustLocked={locked};window.__wrAutoTranslateLockChanged?.();window.__wrChatSummaryLockChanged?.();window.__wrMediaStorageLockChanged?.();window.__wrMessageActionsLockChanged?.();window.__wrBookmarksLockChanged?.();window.__wrScheduleDeliveryRefresh?.();window.__wrScheduleChanged?.();window.__whatrustAttentionRefresh?.();window.__wrSyncRefresh?.()"
-    );
+    let script = lock_state_script(locked);
     for (label, view) in app.webviews() {
         if crate::accounts::id_from_label(&label).is_some() {
             let _ = view.eval(&script);
@@ -210,6 +221,8 @@ fn lock_on_main(app: &AppHandle, prompt: bool) {
     crate::todo::on_lock(app);
     crate::attention::on_lock(app);
     crate::mention::on_lock(app);
+    // A locked app must not keep other apps paused or muted.
+    crate::media_interruption::cancel_pending();
     for (label, view) in app.webviews() {
         if label.starts_with("wa-") {
             let _ = view.eval("window.__whatrustCloseTranscriptSearch?.()");
@@ -268,7 +281,23 @@ fn unlock_on_main(app: &AppHandle) {
         let _ = w.destroy();
     }
     let hidden = std::mem::take(&mut *guard(&state.hidden));
-    if crate::settings::load_checked(app).is_err() || crate::accounts::load_checked(app).is_err() {
+    let unreadable =
+        crate::settings::load_checked(app).is_err() || crate::accounts::load_checked(app).is_err();
+    // Windows hidden by the lock come back even when a saved file is unreadable.
+    for label in &hidden {
+        // A menu-bar window goes back to how it was: presented panel or dismissed.
+        #[cfg(target_os = "macos")]
+        if crate::menubar::restore_after_lock(app, label) {
+            continue;
+        }
+        if let Some(w) = app.get_window(label) {
+            let _ = w.show();
+            if crate::sessions::enabled() && !crate::window::is_call_popout_window(label) {
+                crate::sessions::layout(app, label);
+            }
+        }
+    }
+    if unreadable {
         crate::window::open_settings_window(app);
         return;
     }
@@ -281,20 +310,6 @@ fn unlock_on_main(app: &AppHandle) {
             return;
         }
         crate::window::show_active(app);
-    } else {
-        for label in hidden {
-            // A menu-bar window goes back to how it was: presented panel or dismissed.
-            #[cfg(target_os = "macos")]
-            if crate::menubar::restore_after_lock(app, &label) {
-                continue;
-            }
-            if let Some(w) = app.get_window(&label) {
-                let _ = w.show();
-                if crate::sessions::enabled() && !crate::window::is_call_popout_window(&label) {
-                    crate::sessions::layout(app, &label);
-                }
-            }
-        }
     }
     if crate::sessions::enabled() {
         crate::sessions::restore_pending(app);
@@ -395,6 +410,16 @@ mod tests {
         assert!(!state.mark_locked(), "relocking is idempotent");
         *guard(&state.unlocked) = true;
         assert_ne!(state.generation_if_unlocked().unwrap(), initial);
+    }
+
+    #[test]
+    fn pages_start_locked_and_receive_the_current_state() {
+        assert_eq!(INITIAL_LOCK_SCRIPT, "window.__whatrustLocked=true;");
+        for locked in [true, false] {
+            let script = lock_state_script(locked);
+            assert!(script.starts_with(&format!("window.__whatrustLocked={locked};")));
+            assert!(script.contains("window.__wrScheduleDeliveryRefresh?.()"));
+        }
     }
 
     #[test]

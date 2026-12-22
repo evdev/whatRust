@@ -465,12 +465,43 @@
     return String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
   }
 
+  // What a media notification says when it has no words of its own. WhatsApp
+  // Web follows its own language, not ours, so common ones are listed. An
+  // unlisted label only costs a second popup; a real text must never match.
+  var MEDIA_LABELS = [
+    "photo", "image", "video", "gif", "audio", "voice message", "document", "sticker",
+    "foto", "imagem", "mensagem de voz", "documento", "figurinha",
+    "imagen", "mensaje de voz", "pegatina",
+    "message vocal", "autocollant", "vidéo",
+    "bild", "sprachnachricht", "dokument",
+    "immagine", "messaggio vocale", "adesivo",
+    "afbeelding", "spraakbericht",
+    "zdjęcie", "film", "wiadomość głosowa", "naklejka",
+    "fotoğraf", "sesli mesaj", "belge", "çıkartma",
+    "pesan suara", "dokumen", "stiker",
+    "фото", "изображение", "видео", "аудио", "голосовое сообщение", "документ", "стикер",
+    "зображення", "відео", "голосове повідомлення", "наліпка",
+    "תמונה", "סרטון", "וידאו", "הודעה קולית", "מסמך", "סטיקר", "מדבקה",
+    "صورة", "فيديو", "رسالة صوتية", "مستند", "ملصق",
+    "عکس", "ویدیو", "پیام صوتی", "سند", "استیکر",
+    "फ़ोटो", "वीडियो", "वॉइस मैसेज", "दस्तावेज़", "स्टिकर",
+    "照片", "图片", "圖片", "相片", "视频", "影片", "语音", "語音", "语音消息", "語音訊息", "文件", "文档", "贴图", "貼圖",
+    "写真", "動画", "ボイスメッセージ", "ドキュメント", "スタンプ",
+    "사진", "동영상", "음성 메시지", "문서", "스티커",
+  ].map(fold);
+
   function mediaLabel(text) {
-    var bare = String(text || "").replace(/^[^:]{1,40}:\s*/, "");
-    bare = bare.replace(/[^a-z0-9: ]/g, " ").replace(/\s+/g, " ").trim();
+    // The space keeps a bare "0:05" from reading as a sender prefix.
+    var bare = String(text || "").replace(/^[^:]{1,40}:\s+/, "");
+    bare = bare.replace(/[\p{Extended_Pictographic}\p{Emoji_Modifier}\p{Regional_Indicator}\p{Cf}\uFE0F\u20E3]/gu, " ")
+      .replace(/\s+/g, " ").trim();
     if (!bare) return true;
-    if (/^\d{1,2}:\d{2}$/.test(bare)) return true;
-    return /^(foto|photo|image|imagem|video|gif|audio|voice message|mensagem de voz|document|documento|sticker|figurinha)$/.test(bare);
+    // A voice or video label may carry its duration.
+    var duration = /^\(?(?:\d{1,2}:)?\d{1,2}:\d{2}\)?$/;
+    if (duration.test(bare)) return true;
+    bare = bare.replace(/ \((?:\d{1,2}:)?\d{1,2}:\d{2}\)$| (?:\d{1,2}:)?\d{1,2}:\d{2}$/, "");
+    bare = bare.replace(/[^\p{L}\p{M}\p{N} ]/gu, " ").replace(/\s+/g, " ").trim();
+    return MEDIA_LABELS.indexOf(bare) !== -1;
   }
 
   function namesOverlap(title, name) {
@@ -778,6 +809,15 @@
     prunePopupSendTokens();
     return id;
   }
+  // Auto-replies and scheduled sends are not the user answering, so their
+  // messages must not close an unread popup. A large scheduled file can take
+  // minutes to reach the chat.
+  root.__whatrustAutomatedSend = function (id) {
+    var token = popupSendToken(widText(id));
+    if (!token) return;
+    popupSendTokens.set(token, Date.now() + 10 * 60 * 1000);
+    prunePopupSendTokens();
+  };
   function isPopupSend(id) {
     prunePopupSendTokens();
     return !!id && popupSendTokens.has(popupSendToken(id));

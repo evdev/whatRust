@@ -387,6 +387,7 @@ fn backup_settings(settings: &Settings) -> Result<serde_json::Value, String> {
     let mut value = serde_json::to_value(settings).map_err(|error| error.to_string())?;
     if let Some(object) = value.as_object_mut() {
         object.remove("chat_summary_consent");
+        object.remove("chat_summary_consent_provider");
     }
     Ok(value)
 }
@@ -503,6 +504,7 @@ fn merge_backup(
         "standin_agent_timeout_secs",
         "standin_agent_runs_per_hour",
         "chat_summary_consent",
+        "chat_summary_consent_provider",
     ];
     for key in FORK_FIELDS {
         if !object.contains_key(*key) {
@@ -975,7 +977,7 @@ pub async fn choose_app_icon(
 
 /// Store a profile photo for an account. The settings page sends a small square
 /// PNG it made from the user's PNG/JPEG; it is validated again here.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_account_photo(
     window: tauri::Webview,
     app: tauri::AppHandle,
@@ -999,7 +1001,7 @@ pub fn set_account_photo(
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn remove_account_photo(
     window: tauri::Webview,
     app: tauri::AppHandle,
@@ -1117,7 +1119,7 @@ pub async fn choose_mention_sound(
     Ok(Some(name))
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn reset_mention_sound(
     window: tauri::Webview,
     app: tauri::AppHandle,
@@ -1327,7 +1329,7 @@ pub fn list_accounts(
     account_views(&app)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn set_default_account(
     window: tauri::Webview,
     app: tauri::AppHandle,

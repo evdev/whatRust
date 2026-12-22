@@ -209,6 +209,9 @@ header { display: flex; align-items: flex-start; gap: 8px; flex-shrink: 0; }
 #reply { display: flex; flex-direction: column; gap: 6px; flex-shrink: 0; }
 textarea {
   width: 100%;
+  flex-shrink: 0;
+  max-height: 180px;
+  overflow-y: auto;
   resize: none;
   border: 0;
   border-radius: 10px;
@@ -404,6 +407,6 @@ textarea {
   .card { gap: 4px; padding: 6px; border-width: 2px; border-radius: 10px; }
   #avatar { flex-basis: 28px; width: 28px; height: 28px; }
   #reply { gap: 4px; }
-  textarea { height: 30px; min-height: 30px; padding: 5px 8px; }
+  textarea { padding: 5px 8px; }
   #mark-read, #send { padding: 5px 8px; }
 }

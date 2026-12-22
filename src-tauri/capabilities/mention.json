@@ -13,6 +13,7 @@
     "allow-mention-video-popout",
     "allow-media-interruption-event",
     "allow-mention-select",
+    "allow-mention-draft",
     "allow-mention-listen",
     "allow-mention-voice-begin",
     "allow-mention-voice-stop",

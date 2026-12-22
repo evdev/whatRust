@@ -25,7 +25,10 @@ struct Candidate {
 
 impl Candidate {
     fn source(self) -> Option<Source> {
-        if self.pid <= 0 || self.bundle.is_empty() || self.bundle.starts_with("com.karem.whatrust")
+        if self.pid <= 0
+            || self.bundle.is_empty()
+            || self.bundle.starts_with("com.karem.whatrust")
+            || crate::media_interruption::is_call_app(&self.bundle)
         {
             return None;
         }
@@ -127,6 +130,12 @@ mod tests {
         assert!(Candidate {
             pid: 1,
             bundle: "com.karem.whatrust".into()
+        }
+        .source()
+        .is_none());
+        assert!(Candidate {
+            pid: 1,
+            bundle: "us.zoom.xos".into()
         }
         .source()
         .is_none());

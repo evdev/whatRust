@@ -659,6 +659,8 @@
     if (text.indexOf("summary_context_changed") !== -1) return L("O modelo mudou. Tente criar o resumo novamente.", "The model or its context limit changed. Please try again.");
     if (text.indexOf("llm_rejected") !== -1) return L("O provedor recusou o pedido. Tente um intervalo menor ou confira o modelo.", "The provider rejected the request. Try a shorter interval or check the model settings.");
     if (text.indexOf("empty") !== -1) return L("Não há mensagens nesse intervalo.", "No messages in that range.");
+    if (text.indexOf("llm_truncated") !== -1) return L("A resposta da IA veio incompleta.", "The AI provider's answer was cut off.");
+    if (text.indexOf("too_long") !== -1) return L("Este texto é longo demais.", "This text is too long.");
     if (text.indexOf("llm") !== -1) return L("A IA não respondeu.", "The AI provider did not respond.");
     return L("Não foi possível resumir.", "Could not summarize.");
   }

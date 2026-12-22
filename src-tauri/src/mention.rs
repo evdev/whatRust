@@ -7,7 +7,7 @@ use crate::i18n::tr;
 use crate::lock;
 use crate::settings::{mention_alert_plan, MentionAccountPrefs, MentionAlertPlan, MentionMatch};
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -26,6 +26,8 @@ const POPUP_GAP: f64 = 8.0;
 const POPUP_MARGIN: f64 = 12.0;
 const POPUP_MAX: usize = 4;
 const HOLD_MAX: usize = 20;
+/// Messages a popup keeps beside the selected one.
+const HISTORY_MAX: usize = 30;
 const HOLD_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const SEEN_FOR: Duration = Duration::from_secs(120);
 const REPLY_MAX: usize = 4096;
@@ -136,6 +138,8 @@ struct Card {
     message_order: u64,
     selection_revision: u64,
     voice_active: bool,
+    /// The popup holds unsent text, a recording, or an attachment.
+    draft: bool,
     chat_id: String,
     msg_id: String,
     chat_name: String,
@@ -331,6 +335,8 @@ pub fn popup_origin(
     (x, y.min(bottom))
 }
 
+/// The popup grows to fit what it shows, up to the height of the work area.
+/// The control minimum takes priority on small screens.
 fn automatic_popup_height(
     desired: f64,
     minimum: f64,
@@ -348,6 +354,33 @@ fn automatic_popup_height(
     desired
         .max(minimum)
         .min((outer_limit - frame_height).max(minimum))
+}
+
+/// Height of the native title bar that lies over the page. macOS counts it in
+/// the window's inner size, so the page is that much shorter than the window.
+#[cfg(target_os = "macos")]
+fn covered_height(win: &WebviewWindow, inner_height: f64) -> f64 {
+    let Ok(ns) = win.ns_window() else {
+        return 0.0;
+    };
+    let ns = ns as *mut objc2::runtime::AnyObject;
+    // SAFETY: a live NSWindow, read on the main thread.
+    let usable: objc2_core_foundation::CGRect = unsafe { objc2::msg_send![ns, contentLayoutRect] };
+    (inner_height - usable.size.height).clamp(0.0, 100.0)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn covered_height(_win: &WebviewWindow, _inner_height: f64) -> f64 {
+    0.0
+}
+
+/// Top edge that keeps a popup of this height inside the work area.
+fn on_screen_top(top: i32, height: u32, work_top: i32, work_height: u32) -> i32 {
+    let height = i32::try_from(height).unwrap_or(i32::MAX);
+    let lowest = work_top
+        .saturating_add_unsigned(work_height)
+        .saturating_sub(height);
+    top.min(lowest).max(work_top)
 }
 
 fn popup_slots(
@@ -1256,9 +1289,11 @@ pub fn mention_resize(
             )
         });
         let frame_height = f64::from(actual.size.height.saturating_sub(inner_size.height)) / scale;
+        // The page measures its own viewport, so add back what it cannot see.
+        let covered = covered_height(&win, f64::from(inner_size.height) / scale);
         let target = automatic_popup_height(
-            height,
-            minimum_height,
+            height + covered,
+            minimum_height + covered,
             work_width,
             work_height,
             f64::from(actual.size.width) / scale,
@@ -1316,7 +1351,7 @@ fn finish_popup_resize(
         return;
     };
     let Ok(size) = win.inner_size() else { return };
-    let automatic = {
+    let (automatic, moved) = {
         let state = popups(app);
         let mut inner = lock::guard(&state.inner);
         let Some(card) = inner.cards.get_mut(label) else {
@@ -1344,8 +1379,23 @@ fn finish_popup_resize(
         } else {
             card.automatic_geometry = Some(actual);
         }
-        automatic
+        // Automatic layout places the others; a popup the user moved stays
+        // where it is unless growing took it off the screen.
+        (automatic, pending.moved_before)
     };
+    if automatic && moved {
+        if let (Ok(position), Ok(size), Ok(Some(monitor))) = (
+            win.outer_position(),
+            win.outer_size(),
+            win.current_monitor(),
+        ) {
+            let area = monitor.work_area();
+            let top = on_screen_top(position.y, size.height, area.position.y, area.size.height);
+            if top != position.y {
+                let _ = win.set_position(PhysicalPosition::new(position.x, top));
+            }
+        }
+    }
     if automatic {
         let (placements, scale) = popup_layout(app);
         layout(app, &placements, scale);
@@ -1400,6 +1450,21 @@ fn select_card_message(card: &mut Card, msg_id: &str) -> bool {
     let sound = card.sound;
     apply_held(card, selected, sound);
     true
+}
+
+/// The popup says whether it holds something unsent. While it does, a new
+/// alert does not replace the selected message and the popup is not removed
+/// behind the user's back.
+#[tauri::command]
+pub fn mention_draft(window: tauri::Webview, app: AppHandle, active: bool) -> Result<(), String> {
+    if !local_popup(&window) {
+        return Err("forbidden".into());
+    }
+    let state = popups(&app);
+    if let Some(card) = lock::guard(&state.inner).cards.get_mut(window.label()) {
+        card.draft = active;
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1672,11 +1737,18 @@ pub async fn mention_reply(
             }
             _ => card.msg_id.clone(),
         };
+        let answered: HashSet<String> = card
+            .history
+            .iter()
+            .map(|item| item.msg_id.clone())
+            .chain([card.msg_id.clone()])
+            .collect();
         (
             card.account_label.clone(),
             card.chat_id.clone(),
             message_id,
             card.identity_address.clone(),
+            answered,
         )
     };
     let (tx, rx) = tokio::sync::oneshot::channel();
@@ -1740,7 +1812,7 @@ pub async fn mention_reply(
         }
     };
     if result.is_ok() && prepared.kind != "reaction" {
-        close_popup(&app, &label);
+        finish_reply(&app, &label, &card.4);
     }
     result
 }
@@ -2146,16 +2218,61 @@ fn merge_card(card: &mut Card, held: Held, sound: bool) -> bool {
         item.everyone |= held.everyone;
         return false;
     }
-    if card.voice_active {
+    if card.voice_active || card.draft {
         card.history.push(held);
         card.history.sort_by_key(|item| item.order);
+        cap_history(&mut card.history);
         return false;
     }
     let old = held_from_card(card);
     card.history.push(old);
     card.history.sort_by_key(|item| item.order);
+    cap_history(&mut card.history);
     apply_held(card, held, sound);
     true
+}
+
+/// Drop the oldest entries of a history that is sorted oldest first.
+fn cap_history(history: &mut Vec<Held>) {
+    let extra = history.len().saturating_sub(HISTORY_MAX);
+    history.drain(..extra);
+}
+
+/// After a confirmed send, keep only what arrived while it was in flight.
+/// `answered` holds the message ids the popup had when Send was pressed.
+/// Returns false when nothing is left to show.
+fn keep_unanswered(card: &mut Card, answered: &HashSet<String>) -> bool {
+    card.history.retain(|item| !answered.contains(&item.msg_id));
+    if answered.contains(&card.msg_id) {
+        let Some(next) = card.history.pop() else {
+            return false;
+        };
+        let sound = card.sound;
+        apply_held(card, next, sound);
+    }
+    card.selection_revision = card.selection_revision.saturating_add(1);
+    card.voice_active = false;
+    card.draft = false;
+    true
+}
+
+fn finish_reply(app: &AppHandle, label: &str, answered: &HashSet<String>) {
+    let state = popups(app);
+    let remains = lock::guard(&state.inner)
+        .cards
+        .get_mut(label)
+        .map(|card| keep_unanswered(card, answered));
+    if remains != Some(true) {
+        close_popup(app, label);
+        return;
+    }
+    lock::guard(&state.media).remove(label);
+    fail_audio(app, label);
+    voice::clear(app, label);
+    video::clear(app, label);
+    if let Some(win) = app.get_webview_window(label) {
+        let _ = win.eval("window.__whatrustRefreshMention && window.__whatrustRefreshMention()");
+    }
 }
 
 fn card_from_held(held: Held, sound: bool) -> Card {
@@ -2171,6 +2288,7 @@ fn card_from_held(held: Held, sound: bool) -> Card {
         message_order: held.order,
         selection_revision: 0,
         voice_active: false,
+        draft: false,
         chat_id: held.chat_id,
         msg_id: held.msg_id,
         chat_name: held.chat_name,
@@ -2317,6 +2435,7 @@ fn settle(
     msg_id: &str,
     sent_at: u64,
 ) {
+    let sending = sending_labels(app);
     let (labels, refresh, changed) = {
         let state = popups(app);
         let mut inner = lock::guard(&state.inner);
@@ -2334,6 +2453,13 @@ fn settle(
             if card.account_label != account {
                 continue;
             }
+            // A popup with something unsent keeps its message. Only removing
+            // the whole account closes it.
+            let keep = (!chat_id.is_empty() || !msg_id.is_empty())
+                && (card.draft || sending.contains(label));
+            if keep && msg_id.is_empty() {
+                continue;
+            }
             let matches = |item: &Held| {
                 if (!chat_id.is_empty() || !msg_id.is_empty()) && item.identity != identity {
                     return false;
@@ -2348,7 +2474,7 @@ fn settle(
             };
             let before = card.history.len();
             card.history.retain(|item| !matches(item));
-            let latest_matches = matches(&held_from_card(card));
+            let latest_matches = !keep && matches(&held_from_card(card));
             if latest_matches {
                 card.voice_active = false;
                 if let Some(last) = card.history.pop() {
@@ -2478,7 +2604,7 @@ fn pump(app: &AppHandle) {
         let mut inner = lock::guard(&state.inner);
         hold_prune(&mut inner.waiting, Instant::now());
         let pending: Vec<Held> = inner.waiting.drain(..).collect();
-        let mut chats: std::collections::HashSet<(String, String)> = inner
+        let mut chats: HashSet<(String, String)> = inner
             .cards
             .values()
             .map(|card| (card.account_label.clone(), card.chat_id.clone()))
@@ -2545,16 +2671,38 @@ fn account_name(app: &AppHandle, label: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Popups waiting for the outcome of a send.
+fn sending_labels(app: &AppHandle) -> HashSet<String> {
+    let state = popups(app);
+    let labels = lock::guard(&state.pending).keys().cloned().collect();
+    labels
+}
+
+/// Take the oldest popups over the limit out of `order`. The newest one and
+/// busy ones stay, even if that leaves more than the limit on screen.
+fn take_overflow(order: &mut VecDeque<String>, busy: impl Fn(&str) -> bool) -> Vec<String> {
+    let mut taken = Vec::new();
+    let mut index = order.len();
+    while order.len() > POPUP_MAX && index > 1 {
+        index -= 1;
+        if !busy(&order[index]) {
+            taken.extend(order.remove(index));
+        }
+    }
+    taken
+}
+
 fn evict_overflow(app: &AppHandle) {
+    let sending = sending_labels(app);
     let extra = {
         let state = popups(app);
         let mut inner = lock::guard(&state.inner);
-        let mut extra = Vec::new();
-        while inner.order.len() > POPUP_MAX {
-            if let Some(label) = inner.order.pop_back() {
-                inner.cards.remove(&label);
-                extra.push(label);
-            }
+        let Inner { order, cards, .. } = &mut *inner;
+        let extra = take_overflow(order, |label| {
+            sending.contains(label) || cards.get(label).is_some_and(|card| card.draft)
+        });
+        for label in &extra {
+            cards.remove(label);
         }
         extra
     };
@@ -2668,7 +2816,10 @@ fn present(app: &AppHandle, label: &str) {
         win.on_window_event(move |event| match event {
             WindowEvent::CloseRequested { api, .. } => {
                 api.prevent_close();
-                close_popup(&handle, &popup_label);
+                // The outcome of a send in flight must stay visible.
+                if !lock::guard(&popups(&handle).pending).contains_key(&popup_label) {
+                    close_popup(&handle, &popup_label);
+                }
             }
             WindowEvent::Resized(size) => {
                 finish_popup_resize(&handle, &popup_label, Some(*size), None);
@@ -3070,6 +3221,7 @@ fn reveal_account(app: &AppHandle, label: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::on_screen_top;
     use super::{
         answered_by, automatic_popup_height, boot_script_from, card_from_held, duplicate_photo,
         hold_drop_chat, hold_push, merge_card, message_token, observe_resize, popup_origin,
@@ -3079,8 +3231,9 @@ mod tests {
         PendingAudio, PendingPopupResize, PendingReply, Release, ResizeObservation, FILE_MAX,
         POPUP_H, POPUP_W,
     };
+    use super::{keep_unanswered, take_overflow, HISTORY_MAX};
     use crate::settings::MentionAccountPrefs;
-    use std::collections::{HashMap, VecDeque};
+    use std::collections::{HashMap, HashSet, VecDeque};
     use std::time::{Duration, Instant};
     use tauri::{LogicalSize, PhysicalSize};
 
@@ -3140,6 +3293,13 @@ mod tests {
             automatic_popup_height(2000.0, 2000.0, 400.0, 600.0, 400.0, 25.0),
             551.0
         );
+    }
+
+    #[test]
+    fn a_popup_that_grows_low_on_the_screen_moves_up() {
+        assert_eq!(on_screen_top(100, 400, 60, 1968), 100);
+        assert_eq!(on_screen_top(1600, 984, 60, 1968), 1044);
+        assert_eq!(on_screen_top(500, 3000, 60, 1968), 60);
     }
 
     #[test]
@@ -3353,6 +3513,56 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![1, 3]
         );
+    }
+
+    fn numbered(msg: &str, order: u64) -> Held {
+        let mut item = sample("one", msg, Instant::now());
+        item.order = order;
+        item
+    }
+
+    #[test]
+    fn a_draft_keeps_its_message_and_history_is_capped() {
+        let mut card = card_from_held(numbered("first", 1), false);
+        card.draft = true;
+        let last = HISTORY_MAX as u64 + 5;
+        for order in 2..=last {
+            assert!(!merge_card(
+                &mut card,
+                numbered(&order.to_string(), order),
+                false
+            ));
+        }
+        assert_eq!(card.msg_id, "first");
+        assert_eq!(card.history.len(), HISTORY_MAX);
+        assert_eq!(card.history.last().map(|item| item.order), Some(last));
+    }
+
+    #[test]
+    fn a_confirmed_send_keeps_what_arrived_during_it() {
+        let mut card = card_from_held(numbered("first", 1), false);
+        card.draft = true;
+        let answered: HashSet<String> = ["first".to_string()].into();
+        assert!(!merge_card(&mut card, numbered("second", 2), false));
+        assert!(keep_unanswered(&mut card, &answered));
+        assert_eq!(card.msg_id, "second");
+        assert!(card.history.is_empty());
+        assert!(!card.draft);
+        let answered: HashSet<String> = ["second".to_string()].into();
+        assert!(!keep_unanswered(&mut card, &answered));
+    }
+
+    #[test]
+    fn eviction_skips_busy_popups_and_the_newest() {
+        let labels = |names: &[&str]| -> VecDeque<String> {
+            names.iter().map(|name| name.to_string()).collect()
+        };
+        let mut order = labels(&["5", "4", "3", "2", "1"]);
+        assert_eq!(take_overflow(&mut order, |label| label == "1"), ["2"]);
+        assert_eq!(order, labels(&["5", "4", "3", "1"]));
+        let mut order = labels(&["5", "4", "3", "2", "1"]);
+        assert!(take_overflow(&mut order, |label| label != "5").is_empty());
+        assert_eq!(order.len(), 5);
     }
 
     #[test]

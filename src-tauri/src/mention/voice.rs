@@ -82,6 +82,7 @@ fn select_next(card: &mut Card, next: NextVoice) -> Result<(String, bool), Strin
         card.voice_active = false;
         return Err(ERROR.into());
     }
+    super::cap_history(&mut card.history);
     card.voice_active = true;
     card.selection_revision = card.selection_revision.saturating_add(1);
     Ok((selected_id, inserted))

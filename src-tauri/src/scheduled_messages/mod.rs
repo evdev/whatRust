@@ -26,6 +26,11 @@ const MAX_VOICE: u64 = 4 * 1024 * 1024;
 const MAX_VOICE_SECONDS: u64 = 120;
 const WARM_MS: i64 = 60_000;
 const GRACE_MS: i64 = 15_000;
+/// The latest an automatic send may start after its due time when it was held
+/// back only because its account was busy with another send.
+const MAX_QUEUE_MS: i64 = 5 * 60_000;
+/// How often to confirm that held sends are still connected and awake.
+const HOLD_RECHECK: Duration = Duration::from_secs(5);
 const STAGE_TTL: Duration = Duration::from_secs(15 * 60);
 const RELEASE_DELAY: Duration = Duration::from_secs(15);
 const FILE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
@@ -55,6 +60,9 @@ struct Inner {
     /// wall time for the next one. A chat whose history is still loading can
     /// answer "not found" the first time, so one lookup is not evidence.
     reconciled: HashMap<(String, u32), (String, i64)>,
+    /// Occurrences that were on time but found their account busy, with the
+    /// last wall time that was confirmed. Deliberately not persisted.
+    held: HashMap<String, i64>,
     started: i64,
     blocked_until: i64,
     unlocked: bool,
@@ -566,19 +574,27 @@ fn tick(app: &AppHandle, inner: &mut Inner, now: i64, mono: Instant) -> Result<T
     }
 
     let mut jobs = vec![];
+    // Rebuilt on every pass, so an occurrence that stops qualifying even once
+    // goes back to the ordinary deadline.
+    let held = std::mem::take(&mut inner.held);
     for candidate in candidates {
-        if inner.jobs.contains_key(&candidate.account) {
-            continue;
-        }
+        let seen = held.get(&candidate.occurrence_id).copied();
         let session = inner
             .views
             .get(&candidate.account)
             .filter(|view| {
                 unlocked
                     && view.identity.as_deref() == Some(&candidate.identity)
-                    && dispatch_allowed(&candidate, now, awake_since, view.ready_since)
+                    && (dispatch_allowed(&candidate, now, awake_since, view.ready_since)
+                        || held_allowed(&candidate, now, awake_since, view.ready_since, seen))
             })
             .map(|view| view.session.clone());
+        if inner.jobs.contains_key(&candidate.account) {
+            if session.is_some() && !candidate.reconciliation {
+                inner.held.insert(candidate.occurrence_id.clone(), now);
+            }
+            continue;
+        }
         let Some(session) = session else {
             if !candidate.reconciliation {
                 inner
@@ -678,6 +694,9 @@ fn tick(app: &AppHandle, inner: &mut Inner, now: i64, mono: Instant) -> Result<T
     for stage in inner.stages.values().filter(|stage| !stage.cancelled) {
         earlier(&mut next_mono, stage.expires);
     }
+    if !inner.held.is_empty() {
+        earlier(&mut next_mono, mono + HOLD_RECHECK);
+    }
     if retry_lookup {
         earlier(&mut next_wall, now.saturating_add(RECONCILE_RETRY_MS));
     }
@@ -712,6 +731,21 @@ fn dispatch_allowed(
             || candidate.approved_at.is_some()
             || candidate.partially_sent
             || now.saturating_sub(candidate.due_ms) <= GRACE_MS)
+}
+
+/// Whether a send that waited for its busy account may still start. A gap in
+/// the confirmations means the computer slept or the scheduler stalled; sleep,
+/// lock, restart and reconnection are also caught by `dispatch_authorized`.
+fn held_allowed(
+    candidate: &Candidate,
+    now: i64,
+    awake_since: i64,
+    ready_since: Option<i64>,
+    seen: Option<i64>,
+) -> bool {
+    seen.is_some_and(|seen| now.saturating_sub(seen) <= GRACE_MS)
+        && now.saturating_sub(candidate.due_ms) <= MAX_QUEUE_MS
+        && dispatch_authorized(candidate, now, awake_since, ready_since)
 }
 
 fn dispatch_authorized(
@@ -882,6 +916,14 @@ pub fn schedule_report(
     let same = view.is_some_and(|view| view.session == session_id && view.identity == identity);
     if same && view.is_some_and(|view| view.ready_since.is_some() == ready) {
         return Ok(());
+    }
+    if let Some(identity) = &identity {
+        let linked = inner
+            .storage(&app)
+            .and_then(|store| store.link(&account, identity));
+        if linked.is_err() {
+            crate::dlog::log("scheduler: could not remember the linked number");
+        }
     }
     inner.views.insert(
         account.clone(),
@@ -1864,6 +1906,39 @@ mod tests {
         assert!(dispatch_allowed(&pending, 116_000, 99_000, Some(90_000)));
         assert!(!dispatch_allowed(&pending, 116_000, 101_000, Some(90_000)));
         assert!(!dispatch_allowed(&pending, 116_000, 99_000, Some(101_000)));
+    }
+
+    #[test]
+    fn a_send_queued_on_time_outlives_a_busy_account_but_not_an_interruption() {
+        let pending = candidate();
+        let late = 160_000;
+        let seen = Some(late - 1_000);
+        let ready = Some(90_000);
+        assert!(!dispatch_allowed(&pending, late, 99_000, ready));
+        assert!(held_allowed(&pending, late, 99_000, ready, seen));
+        // Never held while on time, or a gap such as sleep since the last check.
+        assert!(!held_allowed(&pending, late, 99_000, ready, None));
+        assert!(!held_allowed(
+            &pending,
+            late,
+            99_000,
+            ready,
+            Some(late - GRACE_MS - 1)
+        ));
+        // Lock or resume, reconnection, and disconnection.
+        assert!(!held_allowed(&pending, late, 120_000, ready, seen));
+        assert!(!held_allowed(&pending, late, 99_000, Some(120_000), seen));
+        assert!(!held_allowed(&pending, late, 99_000, None, seen));
+        // A hung send cannot delay it without limit.
+        let limit = pending.due_ms + MAX_QUEUE_MS;
+        assert!(held_allowed(&pending, limit, 99_000, ready, Some(limit)));
+        assert!(!held_allowed(
+            &pending,
+            limit + 1,
+            99_000,
+            ready,
+            Some(limit)
+        ));
     }
 
     #[test]

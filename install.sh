@@ -1,13 +1,13 @@
 #!/bin/sh
 # whatRust one-line installer — Linux & macOS.
 #
-#   curl -fsSL https://raw.githubusercontent.com/karem505/whatRust/master/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/evdev/whatRust/master/install.sh | sh
 #
 # Downloads the latest published GitHub release and installs it
 # (AppImage on Linux, .app into /Applications on macOS). No build toolchain needed.
 set -eu
 
-REPO="karem505/whatRust"
+REPO="evdev/whatRust"
 APP="whatRust"
 API="https://api.github.com/repos/${REPO}/releases/latest"
 
@@ -41,7 +41,8 @@ case "$OS" in
   Linux)
     case "$ARCH" in
       aarch64|arm64) PAT='_aarch64\.AppImage$' ;;
-      *)             PAT='_(amd64|x86_64)\.AppImage$' ;;
+      x86_64|amd64)  PAT='_(amd64|x86_64)\.AppImage$' ;;
+      *)             red "No Linux build for ${ARCH}; releases cover x86_64 and ARM64."; exit 1 ;;
     esac
     URL=$(pick "$PAT")
     [ -n "$URL" ] || { red "No ${ARCH} .AppImage asset in the latest release."; exit 1; }
@@ -71,13 +72,14 @@ EOF
     grn "(If it won't start, your system may need FUSE: 'sudo apt install libfuse2', or run with --appimage-extract-and-run.)"
     ;;
   Darwin)
+    # uname says x86_64 in a Rosetta shell, so ask the hardware too.
     case "$ARCH" in
-      arm64|aarch64) PAT='aarch64|arm64' ;;
-      *)             PAT='x64|x86_64|intel' ;;
+      arm64|aarch64) ;;
+      *) [ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" = 1 ] || {
+           red "${APP} releases are built for Apple Silicon only; Intel Macs are not supported."; exit 1; } ;;
     esac
-    URL=$(pick "(${PAT}).*\.dmg$")
-    [ -n "$URL" ] || URL=$(pick '\.dmg$')
-    [ -n "$URL" ] || { red "No .dmg asset in the latest release."; exit 1; }
+    URL=$(pick '(aarch64|arm64).*\.dmg$')
+    [ -n "$URL" ] || { red "No Apple Silicon .dmg asset in the latest release."; exit 1; }
     TMP=$(mktemp -d); DMG="${TMP}/${APP}.dmg"
     # Mount at a private path instead of parsing hdiutil's output: with the
     # image already open, macOS picks "/Volumes/whatRust 1", whose space the old

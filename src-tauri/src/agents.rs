@@ -193,6 +193,45 @@ pub fn callback_line(port: u16, token: &str) -> String {
     format!("CALLBACK http://127.0.0.1:{port}/{token}")
 }
 
+const GROK_RULES_CAP: usize = 4_500;
+
+/// The stand-in rules, access line, persona and chat notes within the cap. The
+/// persona and the chat notes are clipped separately, so a long persona cannot
+/// push out this chat's restrictions. A clipped part keeps both ends, because
+/// the "never" sections are written last.
+fn grok_rules(system: &str) -> String {
+    const PERSONA: &str = "\n\n# Personality\n";
+    const CHAT: &str = "\n\n# This chat\n";
+    let parts = system.split_once(PERSONA).and_then(|(fixed, rest)| {
+        rest.rsplit_once(CHAT)
+            .map(|(persona, chat)| (fixed, persona, chat))
+    });
+    let Some((fixed, persona, chat)) = parts else {
+        return head_str(system, GROK_RULES_CAP).to_string();
+    };
+    let room = GROK_RULES_CAP.saturating_sub(fixed.len() + PERSONA.len() + CHAT.len());
+    // The chat notes have at least half, and whatever the persona leaves.
+    let chat = clip_middle(chat, room - persona.len().min(room / 2));
+    let persona = clip_middle(persona, room.saturating_sub(chat.len()));
+    format!("{fixed}{PERSONA}{persona}{CHAT}{chat}")
+}
+
+fn clip_middle(text: &str, max: usize) -> String {
+    const CUT: &str = "\n[...]\n";
+    if text.len() <= max {
+        return text.to_string();
+    }
+    if max <= CUT.len() {
+        return head_str(text, max).to_string();
+    }
+    let half = (max - CUT.len()) / 2;
+    let mut start = text.len() - half;
+    while !text.is_char_boundary(start) {
+        start += 1;
+    }
+    format!("{}{CUT}{}", head_str(text, half), &text[start..])
+}
+
 /// The callback address and the rules come first, then the messages that need
 /// an answer, then as much recent history as fits. The rules and the callback
 /// instruction are above the untrusted text, so a message cannot ask the agent
@@ -204,7 +243,7 @@ pub fn grok_context(callback: &str, system: &str, user: &str) -> String {
     let preface = format!(
         "{callback}\nPOST one JSON object, and nothing else, to that CALLBACK address from this computer. Content-Type: application/json. Do not message anyone.\n\n"
     );
-    let rules = head_str(system, 4_500);
+    let rules = grok_rules(system);
     let head = format!("{preface}{rules}\n\n<contact_name>\n");
     let close_contact = "\n</contact_name>\n<incoming_messages>\n";
     let contact = tail_str(contact.trim(), 200);
@@ -678,7 +717,7 @@ fn post_raw(
     if timeout.is_zero() {
         return Err(AgentError::TimedOut);
     }
-    let agent = http_agent(timeout);
+    let agent = http_agent(url, timeout)?;
     let mut request = agent.post(url);
     for (name, value) in headers {
         request = request.set(name, value);
@@ -694,7 +733,7 @@ fn post_raw(
 }
 
 fn get_raw(url: &str, bearer: &str, timeout: Duration) -> Result<(u16, String), AgentError> {
-    let agent = http_agent(timeout);
+    let agent = http_agent(url, timeout)?;
     match agent.get(url).set("Authorization", bearer).call() {
         Ok(response) => read_response(response),
         Err(ureq::Error::Status(status, response)) => {
@@ -719,12 +758,8 @@ fn read_response(response: ureq::Response) -> Result<(u16, String), AgentError> 
     Ok((status, text))
 }
 
-fn http_agent(timeout: Duration) -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout(timeout)
-        .timeout_connect(Duration::from_secs(5))
-        .redirects(0)
-        .build()
+fn http_agent(url: &str, timeout: Duration) -> Result<ureq::Agent, AgentError> {
+    crate::llm::client_for(url, timeout).map_err(|_| AgentError::Unreachable)
 }
 
 fn grok_webhook(raw: &str, bearer: &str) -> Option<String> {
@@ -1049,6 +1084,22 @@ mod tests {
             "x"
         )
         .is_err());
+    }
+
+    #[test]
+    fn a_long_persona_does_not_cut_off_the_chat_restrictions() {
+        let system = format!(
+            "RULES\n\n# Personality\nVOICE {} NEVER-PROMISE\n\n# This chat\nWHO {} NO-MONEY-TALK",
+            "é".repeat(8_000),
+            "n".repeat(8_000)
+        );
+        let rules = grok_rules(&system);
+        assert!(rules.len() <= GROK_RULES_CAP);
+        for kept in ["RULES", "VOICE", "NEVER-PROMISE", "WHO", "NO-MONEY-TALK"] {
+            assert!(rules.contains(kept), "{kept}");
+        }
+        let short = "RULES\n\n# Personality\nbrief\n\n# This chat\nnotes";
+        assert_eq!(grok_rules(short), short);
     }
 
     #[test]

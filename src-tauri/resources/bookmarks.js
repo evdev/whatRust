@@ -16,6 +16,8 @@
   let writes = Promise.resolve();
   const unavailable = new Set();
   const actions = new WeakMap();
+  // Ids the last request treated as one direct chat.
+  let oneChat = [];
 
   function identity() { return typeof root.__wrMediaAccountIdentity === "function" ? root.__wrMediaAccountIdentity() : ""; }
   function wid(value) {
@@ -56,6 +58,7 @@
     left = normalize(left); right = normalize(right);
     if (!left || !right) return false;
     if (left === right) return true;
+    if (oneChat.includes(left) && oneChat.includes(right)) return true;
     try {
       const get = root.WPP && root.WPP.chat && root.WPP.chat.get;
       if (typeof get !== "function") return false;
@@ -74,15 +77,38 @@
     if (row.participant && saved.participant && !sameChat(row.participant, saved.participant)) return false;
     return true;
   }
+  // The other id (phone or LID) of a direct chat, so a bookmark saved under
+  // one is still listed when WhatsApp opens the chat under the other.
+  function chatAliases(chat) {
+    const found = [];
+    const other = /@c\.us$/.test(chat) ? /@lid$/ : /@lid$/.test(chat) ? /@c\.us$/ : null;
+    if (!other) return Promise.resolve(found);
+    function add(source) {
+      if (!source) return;
+      [source.id, source.lid, source.phoneNumber].forEach(function (value) {
+        const id = normalize(value);
+        if (other.test(id) && !found.includes(id)) found.push(id);
+      });
+    }
+    try { const model = root.WPP.chat.get(chat); add(model); add(model && model.contact); } catch (_) {}
+    const contact = root.WPP && root.WPP.contact;
+    if (found.length || !contact || typeof contact.getPnLidEntry !== "function") return Promise.resolve(found);
+    let timer;
+    return Promise.race([
+      Promise.resolve().then(function () { return contact.getPnLidEntry(chat); }),
+      new Promise(function (resolve) { timer = setTimeout(resolve, 1000); })
+    ]).then(add).catch(function () {}).then(function () { clearTimeout(timer); return found; });
+  }
   function invoke(action, chat, item, name) {
     const expectedIdentity = identity();
     const epoch = lockEpoch;
     if (!expectedIdentity || !key(chat) || activeChat() !== chat) return Promise.reject(new Error("context_changed"));
     const wpp = root.WPP, model = wpp && wpp.conn;
     const verify = typeof root.__wrVerifyLegacyAccountIdentity === "function" ? root.__wrVerifyLegacyAccountIdentity() : Promise.resolve();
-    return Promise.resolve(verify).catch(() => "").then(function () {
+    return Promise.resolve(verify).catch(() => "").then(function () { return chatAliases(chat); }).then(function (aliases) {
       if (lockEpoch !== epoch || !key(chat) || identity() !== expectedIdentity || activeChat() !== chat || root.WPP !== wpp || (wpp && wpp.conn) !== model) throw new Error("context_changed");
-      return root.__TAURI__.core.invoke("bookmarks", { request: { action: action, chat_id: chat,
+      oneChat = aliases.length ? [chat].concat(aliases) : [];
+      return root.__TAURI__.core.invoke("bookmarks", { request: { action: action, chat_id: chat, chat_aliases: aliases,
         expected_identity: expectedIdentity,
         msg_token: item ? item.msg_token : null, msg_id: item ? item.msg_id : null, sent_at: item ? item.sent_at || null : null, name: name == null ? null : name } });
     }).then(function (result) {

@@ -223,3 +223,28 @@ test("a synchronous history error does not stop another chat and is retryable", 
   await flush();
   assert.deepEqual(attempts, ["1@c.us", "2@c.us", "1@c.us"]);
 });
+
+test("only the user's own reply clears a reply they owe", async () => {
+  const cleared = [];
+  const document = { getElementById: () => null, querySelector: () => null };
+  const root = { location: { origin: "https://web.whatsapp.com", pathname: "/" }, document,
+    WPP: { chat: { get: () => null } },
+    __TAURI__: { core: { invoke: async (cmd, args) => { if (cmd === "todo_toggle_done") cleared.push(args.id); return {}; } } },
+  };
+  root.window = root;
+  const live = readFileSync(new URL("./todo.js", import.meta.url), "utf8").replace("  root.__whatrustTodoAlarm = function (payload) {",
+    "  root.testOwe = { signal: applySignal, setItems: value => { items = value; } }; return;\n  root.__whatrustTodoAlarm = function (payload) {");
+  runInNewContext(live, { window: root, document, setTimeout: () => 1, clearTimeout() {} });
+  const item = { id: "1", kind: "owe", done: false, created_at: 1, message: { chat_id: "1@c.us", msg_token: "THEIRS" } };
+  root.testOwe.setItems([item]);
+  const reply = token => ({ chat_id: "1@c.us", from_me: true, at_ms: 100, msg_id: token, msg_token: token, type: "chat" });
+  for (const sent of [true, null]) {
+    root.__wrStandinSent = () => sent;
+    root.testOwe.signal(reply("AUTO"));
+  }
+  assert.deepEqual(cleared, []);
+  root.__wrStandinSent = () => false;
+  root.testOwe.signal(reply("MINE"));
+  await flush();
+  assert.deepEqual(cleared, ["1"]);
+});

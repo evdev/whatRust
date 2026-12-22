@@ -1,6 +1,6 @@
 [package]
 name = "whatrust"
-version = "0.7.18"
+version = "0.7.19"
 edition = "2021"
 rust-version = "1.90"
 
@@ -33,7 +33,7 @@ tempfile = "3"
 # Loopback calls to FluidVoice and the configured LLM. ureq 2's API is what
 # those callers use. The updater needs ureq 3 (SOCKS proxy); the crates are
 # not API-compatible, so it is imported as `ureq3`.
-ureq = { version = "2.12", default-features = false, features = ["tls"] }
+ureq = { version = "2.12", default-features = false, features = ["tls", "socks-proxy"] }
 ureq3 = { package = "ureq", version = "3", default-features = false, features = ["rustls", "socks-proxy"] }
 argon2 = { version = "0.5.3", features = ["std"] }  # Argon2id password hashing for the app lock (PHC strings)
 getrandom = "0.2.17"

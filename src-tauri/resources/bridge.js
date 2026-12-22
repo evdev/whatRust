@@ -232,6 +232,9 @@
     var el = node.closest("button, [role='button']");
     if (!el || !el.closest) return null;
     if (el.closest("[id^='__whatrust'], [data-whatrust-standin], [data-wr-todo-menu], [data-wr-todo-badge], [data-wr-voice], [data-wr-summary-menu], [data-wr-chat-summary], [data-wr-bookmark-card]")) return null;
+    // Messages, chat rows, names and the composer are other people's text. A
+    // short button there saying "reload" must not replace the page.
+    if (el.closest("#pane-side, #main header, #main footer, #main [data-id], [data-testid='conversation-panel-messages'], [data-testid='msg-container'], .message-in, .message-out, [role='row'], [role='listitem']")) return null;
     var testid = el.getAttribute("data-testid") || "";
     if (testid === "link_device_qr_expired_refresh_button" || testid === "link_device_qr_offline_refresh_button") return null;
     var label = [el.getAttribute("aria-label"), el.getAttribute("title"), el.innerText]

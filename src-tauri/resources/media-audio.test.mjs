@@ -54,7 +54,9 @@ function harness({ top = false, copyPlay = 'resolve' } = {}) {
     addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
     play() {
       if (copyPlay === 'reject') return Promise.reject(Object.assign(new Error('refused'), { name: 'NotAllowedError' }));
-      this.paused = false; return Promise.resolve();
+      this.paused = false;
+      if (copyPlay === 'defer') return new Promise((resolve, reject) => { this.reject = reject; });
+      return Promise.resolve();
     }
     pause() { this.paused = true; }
     end(type = 'ended') { this.paused = true; (this.listeners[type] || []).forEach(fn => fn()); }
@@ -280,6 +282,23 @@ test('a refused copy falls back to the engine, so the sound is never lost', asyn
   assert.equal(engine.streams.size, 1, 'and plays it');
   assert.equal(frames(body).length, 0, 'the unused iframe is removed');
   assert.ok(logs.some(m => /alert sound copy refused \(NotAllowedError\)/.test(m)));
+});
+
+test('a late rejection from a replaced or paused copy leaves the sound alone', async () => {
+  const { window, engine, body, copies, logs } = harness({ top: true, copyPlay: 'defer' });
+  const a = new window.Audio(NOTIFICATION);
+  const first = a.play();
+  a.play(); // replaces the first copy
+  copies[0].reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+  await first;
+  assert.equal(frames(body).length, 1, 'the newer copy keeps sounding');
+  assert.equal(copies[1].paused, false);
+  const second = a.play();
+  a.pause();
+  copies[2].reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+  await second;
+  assert.equal(engine.streams.size, 0, 'a paused alert is not restarted natively');
+  assert.ok(!logs.some(m => /refused/.test(m)));
 });
 
 test('inside an iframe nothing is held or copied', async () => {

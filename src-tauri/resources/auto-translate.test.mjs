@@ -622,3 +622,43 @@ console.log("automatic translation controls and listener passed");
   }
   console.log("automatic translation reads only recent messages between full passes");
 }
+
+// One message that keeps failing is capped and does not hold back later ones.
+{
+  const start = Date.now();
+  let now = start;
+  context.Date = { now: () => now };
+  let sent = [], failure = "invalid_response";
+  const failState = { enabled: true, offered: true, since_ms: start - 60_000, generation: 200 };
+  root.__TAURI__.core.invoke = (command, args) => {
+    if (command === "auto_translate_chats") return Promise.resolve({ [chat]: { ...failState } });
+    if (command !== "auto_translate_message") return Promise.resolve(null);
+    const name = args.id.split("_").at(-1);
+    sent.push(name);
+    if (name === "BAD") return Promise.reject(failure);
+    return Promise.resolve({ done: true, translation: null });
+  };
+  const item = name => ({ id: { _serialized: `false_${chat}_${name}` }, body: name, type: "chat", t: Math.floor(start / 1000) });
+  root.WPP.chat.getMessages = () => Promise.resolve([item("BAD"), item("GOOD")]);
+  const scan = async () => { sent = []; await root.__whatrustAutoTranslateTest.refresh(); now += 11 * 60_000; return sent; };
+  for (const global of ["no_key", "identity_unavailable"]) {
+    failure = global;
+    for (let i = 0; i < 4; i++) assert.deepEqual(await scan(), ["BAD"], `${global} stops the scan and costs no attempt`);
+  }
+  failure = "invalid_response";
+  assert.deepEqual(await scan(), ["BAD", "GOOD"], "later messages are still caught up");
+  assert.deepEqual(await scan(), ["BAD"]);
+  assert.deepEqual(await scan(), ["BAD"]);
+  assert.deepEqual(await scan(), [], "a message is given up after three attempts");
+
+  // "llm" may mean offline or rate limited: back off, but never give up
+  // unless other translations are succeeding.
+  failState.generation++;
+  failure = "llm";
+  for (let i = 0; i < 6; i++) assert.ok((await scan()).includes("BAD"), "an outage never uses up the attempts");
+  now = start;
+  await scan();
+  now -= 11 * 60_000;
+  assert.deepEqual(await scan(), [], "a repeated failure waits before it is sent again");
+  console.log("automatic translation caps failing messages and continues past them");
+}

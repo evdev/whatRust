@@ -90,6 +90,13 @@ mod ipc_acl_tests;
 
 use tauri::Manager;
 
+#[cfg(desktop)]
+fn window_state_flags() -> tauri_plugin_window_state::StateFlags {
+    tauri_plugin_window_state::StateFlags::all()
+        & !tauri_plugin_window_state::StateFlags::VISIBLE
+        & !tauri_plugin_window_state::StateFlags::DECORATIONS
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = integration::STARTED.set(std::time::Instant::now());
@@ -211,11 +218,7 @@ pub fn run() {
                 // decorated, so a saved value can only be the menu-bar panel's
                 // transient borderless state leaking into the next launch.
                 tauri_plugin_window_state::Builder::default()
-                    .with_state_flags(
-                        tauri_plugin_window_state::StateFlags::all()
-                            & !tauri_plugin_window_state::StateFlags::VISIBLE
-                            & !tauri_plugin_window_state::StateFlags::DECORATIONS,
-                    )
+                    .with_state_flags(window_state_flags())
                     // Popup window labels are transient.
                     .with_filter(|label| {
                         !label.starts_with("mention-")
@@ -375,6 +378,7 @@ pub fn run() {
             voice::auto_translate_set,
             voice::auto_translate_message,
             voice::message_summaries,
+            voice::message_lifetimes,
             voice::voice_transcripts,
             voice::search_transcripts,
             chat_summary::chat_summary_consent,
@@ -460,6 +464,7 @@ pub fn run() {
             mention::video::notification_video_info,
             mention::video::notification_video_chunk,
             mention::mention_select,
+            mention::mention_draft,
             mention::mention_listen,
             mention::mention_voice_begin,
             mention::mention_voice_stop,
@@ -719,6 +724,7 @@ pub fn run() {
             if smoke_mode {
                 smoke::start(handle);
             }
+            media_interruption::recover_mutes();
             let todo_app = handle.clone();
             std::thread::spawn(move || todo::scheduler(todo_app));
             tauri::async_runtime::spawn(attention::scheduler(app.handle().clone()));
@@ -727,7 +733,12 @@ pub fn run() {
         .build(context)
         .expect("error while building whatRust")
         .run(|_app_handle, _event| {
-            if matches!(_event, tauri::RunEvent::ExitRequested { .. }) {
+            // macOS Cmd+Q and Dock Quit terminate the app without an
+            // ExitRequested, so other apps' media is also restored on Exit.
+            if matches!(
+                _event,
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
+            ) {
                 media_interruption::shutdown();
             }
             #[cfg(windows)]
@@ -740,6 +751,15 @@ pub fn run() {
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::ExitRequested { .. } = &_event {
                 menubar::restore_all(_app_handle);
+            }
+            // Cmd+Q sends only Exit, after the plugin has already saved the
+            // panel's geometry. Restore and save again.
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Exit = &_event {
+                if menubar::restore_all(_app_handle) {
+                    use tauri_plugin_window_state::AppHandleExt;
+                    let _ = _app_handle.save_window_state(window_state_flags());
+                }
             }
 
             // macOS delivers scheme links (whatsapp://…, issue #23) as an Apple

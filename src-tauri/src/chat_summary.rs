@@ -4,11 +4,13 @@
 //! process calls the summary model and stores the bullet points per account.
 //! The transcript is not written to disk and is not logged.
 
+use crate::i18n::{tr, trf};
 use crate::jsonfile::Loaded;
 use crate::llm::TextBackend;
 use crate::settings::{self, Settings};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager, Webview};
 
@@ -298,10 +300,18 @@ fn context_limit(model: &str) -> Option<usize> {
 }
 
 fn output_budget(provider: &str, model: &str) -> u32 {
-    if !provider.ends_with("_cli") && context_limit(model).is_some() {
-        65_536
-    } else {
-        FALLBACK_OUTPUT_TOKENS
+    if provider.ends_with("_cli") || context_limit(model).is_none() {
+        return FALLBACK_OUTPUT_TOKENS;
+    }
+    let name = model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase();
+    match name.as_str() {
+        // Haiku 4.5 rejects requests above its 64,000 output cap.
+        "claude-haiku-4-5" | "claude-haiku-4-5-20251001" => 64_000,
+        _ => 65_536,
     }
 }
 
@@ -473,6 +483,33 @@ pub fn points_of(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether the period at `dot` belongs to an abbreviation or an initial rather
+/// than ending the sentence that starts at `start`.
+fn abbreviates(line: &str, start: usize, dot: usize) -> bool {
+    let word = line[start..dot]
+        .rsplit(char::is_whitespace)
+        .next()
+        .unwrap_or("")
+        .trim_start_matches(|c: char| !c.is_alphanumeric());
+    let next = line[dot + 1..].trim_start().chars().next();
+    if next.is_some_and(char::is_lowercase) {
+        return true;
+    }
+    let mut letters = word.chars();
+    if letters.next().is_some_and(|c| c.is_uppercase() && c != 'I') && letters.next().is_none() {
+        return true;
+    }
+    let word = word.to_lowercase();
+    if word == "no" {
+        return next.is_some_and(|c| c.is_ascii_digit());
+    }
+    const TITLES: &[&str] = &[
+        "mr", "mrs", "ms", "dr", "dra", "prof", "profa", "sr", "sra", "srta", "st", "vs", "e.g",
+        "i.e", "approx", "av",
+    ];
+    TITLES.contains(&word.as_str())
+}
+
 /// Split on sentence endings. A period inside a number, such as 3.14, stays.
 fn sentences(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
@@ -483,7 +520,10 @@ fn sentences(line: &str) -> Vec<&str> {
         let (idx, ch) = chars[i];
         let ends = matches!(ch, '.' | '!' | '?' | '。' | '؟');
         let next = chars.get(i + 1).map(|(_, c)| *c);
-        if ends && next.is_none_or(char::is_whitespace) {
+        if ends
+            && next.is_none_or(char::is_whitespace)
+            && !(ch == '.' && abbreviates(line, start, idx))
+        {
             let end = idx + ch.len_utf8();
             let piece = line[start..end].trim();
             if !piece.is_empty() {
@@ -760,7 +800,7 @@ pub async fn chat_summary_consent(window: Webview, app: AppHandle) -> Result<Con
     // The user may have changed models while the metadata query was running.
     let settings = settings::load(&app);
     Ok(ConsentView {
-        consented: settings.chat_summary_consent,
+        consented: settings.chat_summary_consented(),
         provider: crate::llm::provider_label(settings.text_provider()).to_string(),
         transcript_bytes: transcript_budget(
             settings.text_provider(),
@@ -817,11 +857,15 @@ pub async fn summarize_chat(
     check_window(window_start_ms, window_end_ms, now_ms()).map_err(str::to_string)?;
     check_transcript(&transcript).map_err(str::to_string)?;
     let state = app.state::<ChatSummaryState>();
+    {
+        let _gate = crate::lock::guard(&state.state);
+        require_account(&app, &account)?;
+        load_file(&account_path(&app, &account)?)?;
+    }
+    let provider = require_summary_consent(&window, &app, acknowledged).await?;
     let draft_id = {
         let mut state = crate::lock::guard(&state.state);
         require_account(&app, &account)?;
-        load_file(&account_path(&app, &account)?)?;
-        settings::ensure_chat_summary_consent(&app, acknowledged)?;
         state.next_draft += 1;
         let id = state.next_draft;
         state
@@ -830,6 +874,9 @@ pub async fn summarize_chat(
         id
     };
     let settings = settings::load(&app);
+    if settings.text_provider() != provider {
+        return Err("summary_context_changed".into());
+    }
     let budget = summary_token_budget(&settings);
     let exceeds_budget = if let Some(token_budget) = budget {
         if transcript.len() > MAX_TRANSCRIPT {
@@ -883,9 +930,66 @@ pub async fn summarize_chat(
     Ok(draft_id)
 }
 
+/// The provider this summary may be sent to. The page can claim the user
+/// agreed, so the approval itself is taken from a dialog it cannot answer.
+async fn require_summary_consent(
+    window: &Webview,
+    app: &AppHandle,
+    acknowledged: bool,
+) -> Result<String, String> {
+    let settings = settings::load(app);
+    let provider = settings.text_provider().to_string();
+    if settings.chat_summary_consented() {
+        return Ok(provider);
+    }
+    allow_summary(false, acknowledged).map_err(str::to_string)?;
+    let generation = crate::lock::unlocked_generation(app)?;
+    if !confirm_provider(window, app, crate::llm::provider_label(&provider)).await? {
+        return Err("needs_consent".into());
+    }
+    // The app may have been locked while the dialog was open.
+    crate::lock::require_generation(app, generation)?;
+    settings::record_chat_summary_consent(app, &provider)?;
+    Ok(provider)
+}
+
+/// Ask in a native dialog, off the main thread. A request that arrives while one
+/// is open is refused, so the page cannot stack dialogs.
+async fn confirm_provider(window: &Webview, app: &AppHandle, label: &str) -> Result<bool, String> {
+    use tauri_plugin_dialog::{
+        DialogExt, MessageDialogButtons, MessageDialogKind, MessageDialogResult,
+    };
+    static OPEN: AtomicBool = AtomicBool::new(false);
+    if OPEN.swap(true, Ordering::SeqCst) {
+        return Ok(false);
+    }
+    let allow = tr("Permitir envio").into_owned();
+    let dialog = app
+        .dialog()
+        .message(trf(
+            "Enviar mensagens deste chat para {0} a fim de criar o resumo? Em grupos, isso inclui o que as outras pessoas escreveram.",
+            &[&label],
+        ))
+        .title(tr("Resumo do chat"))
+        .kind(MessageDialogKind::Warning)
+        .parent(&window.window())
+        .buttons(MessageDialogButtons::OkCancelCustom(
+            allow.clone(),
+            tr("Cancelar").into_owned(),
+        ));
+    let answer =
+        tauri::async_runtime::spawn_blocking(move || dialog.blocking_show_with_result()).await;
+    OPEN.store(false, Ordering::SeqCst);
+    Ok(match answer.map_err(|err| err.to_string())? {
+        MessageDialogResult::Custom(label) => label == allow,
+        MessageDialogResult::Ok => true,
+        _ => false,
+    })
+}
+
 /// The page saves only after it has accepted the model result. Discarding a
 /// draft cannot modify a previous summary.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn chat_summary_save(
     window: Webview,
     app: AppHandle,
@@ -928,7 +1032,7 @@ fn require_account(app: &AppHandle, account: &str) -> Result<(), String> {
     }
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_summaries(
     window: Webview,
     app: AppHandle,
@@ -957,7 +1061,7 @@ pub fn chat_summaries(
     Ok(items)
 }
 
-#[tauri::command(rename_all = "snake_case")]
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn chat_summary_delete(
     window: Webview,
     app: AppHandle,
@@ -1171,7 +1275,14 @@ mod tests {
         );
         assert_eq!(budget_with_context("codex_cli", "unknown", None), 20_480);
         assert!(transcript_budget("openrouter", "gpt-6-luna") <= MAX_TRANSCRIPT);
-        assert_eq!(output_budget("anthropic", "claude-haiku-4-5"), 65_536);
+        for model in [
+            "claude-haiku-4-5",
+            "claude-haiku-4-5-20251001",
+            "anthropic/claude-haiku-4-5",
+        ] {
+            assert_eq!(output_budget("anthropic", model), 64_000);
+        }
+        assert_eq!(output_budget("anthropic", "claude-haiku-5-5"), 65_536);
         assert_eq!(
             output_budget("openrouter", "unknown"),
             FALLBACK_OUTPUT_TOKENS
@@ -1364,6 +1475,19 @@ mod tests {
             points_of("- 3.14 was the fare."),
             vec!["3.14 was the fare.".to_string()]
         );
+    }
+
+    #[test]
+    fn abbreviations_and_initials_do_not_split_a_bullet() {
+        for line in [
+            "Dr. Silva will call Mrs. Lee at 5 p.m. on Friday.",
+            "Ada brings snacks, e.g. Bread and J. K. Rowling books.",
+            "Meet at St. Paul, apartment No. 5, approx. 3 km away.",
+        ] {
+            assert_eq!(points_of(line), vec![line.to_string()]);
+        }
+        assert_eq!(points_of("Ben said no. Ada left.").len(), 2);
+        assert_eq!(points_of("They arrive at 5 p.m. Ben drives.").len(), 2);
     }
 
     #[test]

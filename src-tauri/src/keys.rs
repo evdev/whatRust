@@ -107,9 +107,10 @@ pub(crate) fn write_store(path: &Path, provider: &str, key: &str) -> Result<(), 
     } else {
         store.keys.insert(provider.to_string(), key.to_string());
     }
-    crate::jsonfile::save(path, &store).map_err(|_| "keychain")?;
-    // The atomic writer leaves the previous copy in a `.bak` created with the
-    // process umask. Both copies hold the key, so both must be owner-only.
+    // A plain save would leave a removed or replaced key in the `.bak`.
+    crate::jsonfile::save_without_history(path, &store).map_err(|_| "keychain")?;
+    // The atomic writer creates files with the process umask. Both copies hold
+    // keys, so both must be owner-only.
     restrict(path);
     for extra in crate::jsonfile::sidecar_paths(path) {
         restrict(&extra);
@@ -180,6 +181,30 @@ mod tests {
             let bak_mode = std::fs::metadata(&bak).unwrap().permissions().mode() & 0o777;
             assert_eq!(bak_mode, 0o600);
         }
+    }
+
+    #[test]
+    fn a_removed_or_replaced_key_leaves_no_copy_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ai-keys.json");
+        write_store(&path, "gemini", "synthetic-first").unwrap();
+        write_store(&path, "openrouter", "synthetic-other").unwrap();
+        for (key, old) in [
+            ("synthetic-second", "synthetic-first"),
+            ("", "synthetic-second"),
+        ] {
+            write_store(&path, "gemini", key).unwrap();
+            for entry in std::fs::read_dir(dir.path()).unwrap() {
+                let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+                assert!(!text.contains(old));
+            }
+        }
+        std::fs::write(&path, b"{ damaged").unwrap();
+        assert_eq!(
+            read_store(&path, "openrouter").unwrap().as_deref(),
+            Some("synthetic-other"),
+            "the backup still recovers the current keys"
+        );
     }
 
     #[test]

@@ -56,6 +56,11 @@ eval(source);
 const api = globalThis.__whatrustTodoApi;
 const repeatUndo = api.draftFrom({ title: "Call", repeat: "daily", remind_at: 123, repeat_clock_ms: 0 });
 assert(repeatUndo.repeat_clock_ms === 0, "undo preserves a recurring reminder's midnight clock time");
+const doneUndo = api.draftFrom({ id: "todo-1-1", title: "Call", done: true, completed_at: 9, snooze_until: 8, created_at: 7, fired: true });
+assert(JSON.stringify(doneUndo.restore) === JSON.stringify({ id: "todo-1-1", created_at: 7, done: true, fired: true, completed_at: 9, snooze_until: 8 }), "undo restores a deleted item's state");
+const broadcast = api.indexMessages([{ id: "a", message: { msg_token: "SAMETOKEN", chat_id: "1@c.us" } }]);
+assert(api.lookupMapped(broadcast.open, { msg_token: "SAMETOKEN", chat_id: "2@c.us" }) === null, "a token in another chat is another message");
+assert(api.lookupMapped(broadcast.open, { msg_token: "SAMETOKEN", chat_id: "1@c.us" }).id === "a", "the same chat still matches");
 
 // Exercise the real rail mount with a small DOM, including late schedule-ui
 // initialization. Only startup is skipped; placement and click handlers run.

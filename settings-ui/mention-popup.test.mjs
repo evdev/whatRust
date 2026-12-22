@@ -46,6 +46,7 @@ test("resize requests reserve room for reply controls that overflow the card", (
     cancelAnimationFrame() {},
     setTimeout: () => 1, clearTimeout() {},
     invoke: (command, args) => { request = { command, args }; return Promise.resolve(); },
+    fitReply() {},
   };
   vm.createContext(context);
   const start = source.indexOf("let resizeFrame = 0;");
@@ -68,6 +69,7 @@ test("a background popup measures its growing transcript without an animation fr
     requestAnimationFrame: () => 1, cancelAnimationFrame() {},
     setTimeout: (fn) => { timer = fn; return 1; }, clearTimeout() {},
     invoke: (command, args) => { request = { command, args }; return Promise.resolve(); },
+    fitReply() {},
   };
   vm.createContext(context);
   const start = source.indexOf("let resizeFrame = 0;");
@@ -413,4 +415,38 @@ test("a failed handoff releases the next note's playback claim", async () => {
   assert.equal(player.calls.at(-1)[0], "mention_voice_stop");
   assert.equal(player.calls.at(-1)[1].msgId, "v2");
   assert.deepEqual(player.errors, ["refresh failed"]);
+});
+
+test("Enter that confirms an input method composition does not send", () => {
+  let handler, sends = 0;
+  const context = { document: { getElementById: (id) => id === "text"
+    ? { addEventListener: (event, fn) => { handler = fn; } }
+    : { requestSubmit: () => { sends++; } } } };
+  vm.createContext(context);
+  const start = source.indexOf('document.getElementById("text").addEventListener("keydown"');
+  vm.runInContext(source.slice(start, source.indexOf('document.getElementById("text").addEventListener("input"', start)), context);
+  handler({ key: "Enter", isComposing: true, preventDefault() {} });
+  handler({ key: "Enter", keyCode: 229, preventDefault() {} });
+  assert.equal(sends, 0);
+  handler({ key: "Enter", keyCode: 13, preventDefault() {} });
+  assert.equal(sends, 1);
+});
+
+test("the native side hears when the popup starts and stops holding a draft", () => {
+  const text = { value: "" };
+  const calls = [];
+  const context = {
+    document: { getElementById: () => text },
+    invoke: (command, args) => { calls.push([command, args.active]); return Promise.resolve(); },
+  };
+  vm.createContext(context);
+  const start = source.indexOf("let reportedDraft");
+  vm.runInContext("let voiceStarting = false, voiceBlob = null, attached = null, recorder = null;\n"
+    + source.slice(start, source.indexOf("function clearVoice()", start)), context);
+  const sync = () => vm.runInContext("syncDraft()", context);
+  sync();
+  text.value = "hi"; sync(); sync();
+  text.value = ""; vm.runInContext('recorder = { state: "recording" }', context); sync();
+  vm.runInContext("recorder = null", context); sync();
+  assert.deepEqual(calls, [["mention_draft", false], ["mention_draft", true], ["mention_draft", false]]);
 });

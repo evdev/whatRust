@@ -183,6 +183,22 @@ pub fn save<T: Serialize + DeserializeOwned>(path: &Path, value: &T) -> std::io:
     write_atomic_checked(path, &json, |old| serde_json::from_slice::<T>(old).is_ok())
 }
 
+/// [`save`] for secrets and revocations: the backup gets the new contents, so
+/// a removed or replaced value does not stay on disk.
+pub fn save_without_history<T: Serialize + DeserializeOwned>(
+    path: &Path,
+    value: &T,
+) -> std::io::Result<()> {
+    save(path, value)?;
+    let backup = backup_path(path);
+    match std::fs::remove_file(&backup) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    save(&backup, value)
+}
+
 /// Keep a copy of an unreadable file next to it (once), so a later save of
 /// defaults cannot destroy the only evidence of what was there.
 pub fn preserve_corrupt(path: &Path) {

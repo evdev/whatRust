@@ -376,12 +376,14 @@ mod imp {
     /// Restore every restyled window. Called when menu-bar mode is left,
     /// and on quit before window state is saved. Windows that were dismissed
     /// stay off screen except the active one, which the caller shows.
-    pub fn restore_all(app: &AppHandle) {
+    /// True when there was a panel to restore.
+    pub fn restore_all(app: &AppHandle) -> bool {
         let labels: Vec<String> =
             with_restyled(|m| m.keys().cloned().collect()).unwrap_or_default();
         let active = app
             .try_state::<ActiveAccount>()
             .and_then(|a| a.lock().ok().map(|g| g.clone()));
+        let restored = !labels.is_empty();
         for label in labels {
             let dismissed = is_dismissed(&label);
             restore_window(app, &label);
@@ -391,6 +393,7 @@ mod imp {
                 }
             }
         }
+        restored
     }
 
     /// After an unlock, put a window the lock hid back how it was: the

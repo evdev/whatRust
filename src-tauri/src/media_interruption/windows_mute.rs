@@ -4,13 +4,17 @@
 //! in the worker's COM apartment and are unmuted on cancellation or shutdown.
 
 use super::{CommandResult, Source, Target};
+use crate::media_interruption::mute_journal::Journal;
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 use windows::core::{Interface, GUID, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, S_OK};
 use windows::Win32::Media::Audio::Endpoints::IAudioMeterInformation;
 use windows::Win32::Media::Audio::{
-    eRender, AudioSessionStateActive, IAudioSessionControl2, IAudioSessionManager2,
-    IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eRender, AudioSessionStateActive, AudioSessionStateExpired, IAudioSessionControl2,
+    IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume, MMDeviceEnumerator,
+    DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
@@ -22,6 +26,7 @@ const MUTE_CONTEXT: GUID = GUID::from_u128(0x51ca6865_7ac5_42b4_a143_6a79de18db8
 
 struct Record {
     identity: String,
+    device: String,
     process_id: u32,
     path: String,
     control: IAudioSessionControl2,
@@ -29,10 +34,35 @@ struct Record {
     owned: bool,
 }
 
-#[derive(Default)]
 pub(super) struct MuteControl {
     records: HashMap<i32, Record>,
     next_id: i32,
+    journal: Journal,
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn journal_file() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(
+        PathBuf::from(base)
+            .join("whatRust")
+            .join("muted-sessions.json"),
+    )
+}
+
+impl Default for MuteControl {
+    fn default() -> Self {
+        Self {
+            records: HashMap::new(),
+            next_id: 0,
+            journal: Journal::open(journal_file(), now_secs()),
+        }
+    }
 }
 
 fn eligible_path(pid: u32, path: &str) -> bool {
@@ -44,6 +74,7 @@ fn eligible_path(pid: u32, path: &str) -> bool {
         && !name.eq_ignore_ascii_case("msedgewebview2.exe")
         && !name.eq_ignore_ascii_case("audiodg.exe")
         && !name.eq_ignore_ascii_case("svchost.exe")
+        && !crate::media_interruption::is_call_app(name)
 }
 
 fn process_path(pid: u32) -> Option<String> {
@@ -75,6 +106,30 @@ unsafe fn owned_string(value: PWSTR) -> Option<String> {
 impl MuteControl {
     pub fn owns(target: &Target) -> bool {
         target.client_bundle.starts_with(PREFIX)
+    }
+
+    /// A mute from an earlier run is still waiting for its app to reappear.
+    pub fn has_unrecovered(&self) -> bool {
+        !self.journal.is_empty()
+    }
+
+    fn owns_key(&self, device: &str, path: &str) -> bool {
+        self.records
+            .values()
+            .any(|record| record.owned && record.device == device && record.path == path)
+    }
+
+    /// Drop the journal entry once no live session still holds this app's mute.
+    /// An expired session cannot prove the persisted mute was cleared.
+    fn settle(&mut self, id: i32) {
+        let Some(record) = self.records.get(&id) else {
+            return;
+        };
+        if unsafe { record.control.GetState() }.ok() != Some(AudioSessionStateExpired)
+            && !self.owns_key(&record.device, &record.path)
+        {
+            self.journal.remove(&record.device, &record.path);
+        }
     }
 
     pub fn list(&mut self) -> Vec<Source> {
@@ -150,12 +205,23 @@ impl MuteControl {
                                 self.next_id = self.next_id.saturating_add(1);
                                 self.next_id
                             });
+                        // Undo a mute left behind by a run that was killed.
+                        if self.journal.contains(&device_id, &path)
+                            && !self.owns_key(&device_id, &path)
+                            && unsafe { control.GetState() }.ok() != Some(AudioSessionStateExpired)
+                            && unsafe { volume.GetMute() }.is_ok_and(|muted| {
+                                !muted.as_bool()
+                                    || unsafe { volume.SetMute(false, &MUTE_CONTEXT) }.is_ok()
+                            })
+                        {
+                            self.journal.remove(&device_id, &path);
+                        }
                         let muted = unsafe { volume.GetMute() }
                             .map(|v| v.as_bool())
                             .unwrap_or(true);
                         // If the user has unmuted the session, stop claiming it.
-                        let owned =
-                            muted && self.records.get(&id).is_some_and(|record| record.owned);
+                        let was_owned = self.records.get(&id).is_some_and(|record| record.owned);
+                        let owned = muted && was_owned;
                         let active =
                             unsafe { control.GetState() }.ok() == Some(AudioSessionStateActive);
                         let state = if owned && muted {
@@ -170,6 +236,7 @@ impl MuteControl {
                             id,
                             Record {
                                 identity,
+                                device: device_id.clone(),
                                 process_id: pid,
                                 path: path.clone(),
                                 control,
@@ -177,6 +244,9 @@ impl MuteControl {
                                 owned,
                             },
                         );
+                        if was_owned && !owned {
+                            self.settle(id);
+                        }
                         sources.push(Source {
                             pid: id,
                             client_bundle: Some(format!("{PREFIX}{id}")),
@@ -209,6 +279,8 @@ impl MuteControl {
     }
 
     pub fn command(&mut self, pause: bool, target: &Target) -> CommandResult {
+        let journal = &mut self.journal;
+        let mut release = false;
         let success = self.records.get_mut(&target.pid).is_some_and(|record| {
             if target.client_bundle != format!("{PREFIX}{}", target.pid) {
                 return false;
@@ -229,10 +301,14 @@ impl MuteControl {
                         return false;
                     }
                 }
+                if !journal.add(&record.device, &record.path, now_secs()) {
+                    return false;
+                }
                 if unsafe { record.volume.SetMute(true, &MUTE_CONTEXT) }.is_ok() {
                     record.owned = true;
                     true
                 } else {
+                    release = true;
                     false
                 }
             } else if record.owned {
@@ -243,6 +319,7 @@ impl MuteControl {
                 };
                 if ok {
                     record.owned = false;
+                    release = true;
                 }
                 // A failed unmute keeps `owned` so this control is tried again
                 // on the next resume, cancel, or shutdown instead of leaving the
@@ -252,6 +329,9 @@ impl MuteControl {
                 false
             }
         });
+        if release {
+            self.settle(target.pid);
+        }
         CommandResult {
             pid: target.pid,
             outcome: if success { "done" } else { "skipped" }.into(),
@@ -262,10 +342,17 @@ impl MuteControl {
 
 impl Drop for MuteControl {
     fn drop(&mut self) {
-        for record in self.records.values_mut().filter(|record| record.owned) {
-            if unsafe { record.volume.GetMute() }.is_ok_and(|value| value.as_bool()) {
-                let _ = unsafe { record.volume.SetMute(false, &MUTE_CONTEXT) };
+        let mut released = Vec::new();
+        for (id, record) in self.records.iter_mut().filter(|(_, record)| record.owned) {
+            if unsafe { record.volume.GetMute() }.is_ok_and(|muted| {
+                !muted.as_bool() || unsafe { record.volume.SetMute(false, &MUTE_CONTEXT) }.is_ok()
+            }) {
+                record.owned = false;
+                released.push(*id);
             }
+        }
+        for id in released {
+            self.settle(id);
         }
     }
 }
@@ -279,6 +366,7 @@ mod tests {
         assert!(!eligible_path(4, r"C:\\apps\\whatRust.exe"));
         assert!(!eligible_path(4, r"C:\\apps\\msedgewebview2.exe"));
         assert!(!eligible_path(4, r"C:\\Windows\\System32\\svchost.exe"));
+        assert!(!eligible_path(4, r"C:\\apps\\zoom.exe"));
         assert!(eligible_path(4, r"C:\\apps\\spotify.exe"));
     }
 }

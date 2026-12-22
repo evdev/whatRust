@@ -259,6 +259,27 @@ pub struct TodoDraft {
     pub message: Option<TodoMessageRef>,
     #[serde(default)]
     pub kind: Option<ItemKind>,
+    /// Other ids the page knows for the message's chat (`@lid` / `@c.us`).
+    #[serde(default)]
+    pub chat_aliases: Vec<String>,
+    /// Set only when undoing a delete: the state `todo_add` cannot derive.
+    #[serde(default)]
+    pub restore: Option<TodoRestore>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TodoRestore {
+    pub id: String,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub done: bool,
+    #[serde(default)]
+    pub fired: bool,
+    #[serde(default)]
+    pub completed_at: Option<u64>,
+    #[serde(default)]
+    pub snooze_until: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -541,8 +562,18 @@ fn announce(
             Vec::new()
         };
     }
+    // Same rule as message notices: a masked (or not yet reported) account
+    // must not put chat names or message text on screen.
+    let masked = app.state::<crate::notify::Recent>().privacy_masked(&label);
     let mut delivered = Vec::new();
     for alarm in alarms {
+        if masked {
+            let (title, body) = masked_notice(alarm.kind);
+            if crate::notify::show_for_account_confirmed(app, &label, &title, &body) {
+                delivered.push(alarm.clone());
+            }
+            continue;
+        }
         if alarm.kind.is_watch() {
             let title = watch_notice(alarm);
             let snippet = alarm.title.trim();
@@ -570,6 +601,15 @@ fn announce(
         }
     }
     delivered
+}
+
+fn masked_notice(kind: ItemKind) -> (String, String) {
+    let body = if kind.is_watch() {
+        tr("Abra a conversa.")
+    } else {
+        tr("Toque para ver o item na lista de tarefas.")
+    };
+    (trf("Lembrete: {0}", &[&"WhatsApp"]), body.into_owned())
 }
 
 fn watch_notice(alarm: &TodoAlarm) -> String {
@@ -955,6 +995,8 @@ pub(crate) fn attention_transfer(
         repeat_clock_ms: None,
         message: Some(source),
         kind: Some(kind),
+        chat_aliases: Vec::new(),
+        restore: None,
     };
     let auto_star = crate::settings::load(app).auto_star_todos;
     let (id, snapshot) = with_file(app, account_id, |file| {
@@ -996,6 +1038,10 @@ fn enroll_star(file: &mut TodoFile) {
         return;
     }
     let id = item.id.clone();
+    // A restored item is still listed on the star it had before the delete.
+    if file.stars.iter().any(|star| star.item_ids.contains(&id)) {
+        return;
+    }
     let message = message.clone();
     let owner = file.message_owners.get(&id);
     if let Some(star) = file.stars.iter_mut().find(|star| {
@@ -1419,9 +1465,66 @@ fn dismiss_alarm_in_timezone<T: chrono::TimeZone>(item: &mut TodoItem, now: u64,
     item.fired = false;
 }
 
+/// More missed occurrences than this are caught up over several scans.
+const MAX_MISSED_REPEATS: usize = 5_000;
+
+/// A repeating reminder that rang and was left alone rings again at its next
+/// occurrence. Missed occurrences collapse into the latest one, so a week away
+/// raises one notice rather than seven. A snooze still pending wins.
+fn roll_repeat_in_timezone<T: chrono::TimeZone>(item: &mut TodoItem, now: u64, zone: &T) {
+    let repeat = item.repeat;
+    if repeat == RepeatRule::None || !item.fired || item.done {
+        return;
+    }
+    let Some(base) = item.remind_at else { return };
+    let mut after = base.max(item.snooze_until.unwrap_or(0));
+    if after > now {
+        return;
+    }
+    remember_repeat_clock_in_timezone(item, zone);
+    let clock = item.repeat_clock_ms;
+    let mut latest = base;
+    for _ in 0..MAX_MISSED_REPEATS {
+        let next = clock
+            .and_then(|clock| advance_in_timezone(latest, after, repeat, clock, zone))
+            .or_else(|| advance(latest, after, repeat));
+        match next {
+            Some(at) if at <= now => {
+                latest = at;
+                after = at;
+            }
+            _ => break,
+        }
+    }
+    if latest != base {
+        item.remind_at = Some(latest);
+        item.snooze_until = None;
+        item.fired = false;
+        item.notification_pending = false;
+    }
+}
+
+/// A message item saved under another WhatsApp login of this profile. It stays
+/// on disk, but is not listed or announced until that login returns.
+fn foreign_item(
+    item: &TodoItem,
+    identity: Option<[u8; 32]>,
+    owners: &BTreeMap<String, [u8; 32]>,
+) -> bool {
+    item.message.is_some()
+        && identity
+            .is_some_and(|current| owners.get(&item.id).is_some_and(|owner| *owner != current))
+}
+
 fn take_due(file: &mut TodoFile, now: u64, grace_until: u64) -> Vec<TodoAlarm> {
     let mut alarms = Vec::new();
+    let identity = file.message_identity;
+    let owners = &file.message_owners;
     for item in &mut file.items {
+        if foreign_item(item, identity, owners) {
+            continue;
+        }
+        roll_repeat_in_timezone(item, now, &chrono::Local);
         if item.done || (item.fired && !item.notification_pending) {
             continue;
         }
@@ -1462,6 +1565,7 @@ fn still_pending(file: &TodoFile, alarms: &[TodoAlarm], now: u64) -> Vec<TodoAla
                 .iter()
                 .find(|item| {
                     item.id == alarm.id
+                        && !foreign_item(item, file.message_identity, &file.message_owners)
                         && !item.done
                         && item.fired
                         && item.notification_pending
@@ -1486,8 +1590,11 @@ fn acknowledge_alarms(file: &mut TodoFile, alarms: &[TodoAlarm]) {
 }
 
 fn clear_done(file: &mut TodoFile, watches: bool) {
-    file.items
-        .retain(|item| !item.done || item.kind.is_watch() != watches);
+    let identity = file.message_identity;
+    let owners = &file.message_owners;
+    file.items.retain(|item| {
+        !item.done || item.kind.is_watch() != watches || foreign_item(item, identity, owners)
+    });
 }
 
 fn snapshot_of(file: &TodoFile, now: u64, offset_minutes: i32) -> TodoSnapshot {
@@ -1504,7 +1611,13 @@ fn snapshot_in_bounds(file: &TodoFile, now: u64, start: u64, end: u64) -> TodoSn
     let mut open_count = 0;
     let mut reply_open_count = 0;
     let mut alarms = Vec::new();
-    for item in &file.items {
+    let items: Vec<TodoItem> = file
+        .items
+        .iter()
+        .filter(|item| !foreign_item(item, file.message_identity, &file.message_owners))
+        .cloned()
+        .collect();
+    for item in &items {
         if item.done {
             continue;
         }
@@ -1525,7 +1638,7 @@ fn snapshot_in_bounds(file: &TodoFile, now: u64, start: u64, end: u64) -> TodoSn
         }
     }
     TodoSnapshot {
-        items: file.items.clone(),
+        items,
         overdue_count,
         today_count,
         open_count,
@@ -1538,7 +1651,9 @@ fn snapshot_in_bounds(file: &TodoFile, now: u64, start: u64, end: u64) -> TodoSn
 }
 
 fn add_item(file: &mut TodoFile, draft: TodoDraft, now: u64) -> Result<(), EditError> {
-    save_item(file, draft, now, true)
+    // A restored item is its own record, even beside a newer one on the message.
+    let merge = draft.restore.is_none();
+    save_item(file, draft, now, merge)
 }
 
 fn save_item(
@@ -1557,6 +1672,8 @@ fn save_item(
         repeat_clock_ms,
         message,
         kind,
+        chat_aliases,
+        restore,
     } = draft;
     let kind = kind.unwrap_or_default();
     let message = match message {
@@ -1579,7 +1696,7 @@ fn save_item(
         if let Some(existing) = file.items.iter_mut().find(|item| {
             !item.done
                 && item.kind.same_class(kind)
-                && same_message(item, msg)
+                && same_message(item, msg, &chat_aliases)
                 && file.message_owners.get(&item.id) == file.message_identity.as_ref()
                 && !attention_owns_destination(receipts, &item.id)
         }) {
@@ -1680,6 +1797,16 @@ fn save_item(
         completed_at: None,
         kind,
     };
+    if let Some(restore) = restore {
+        if valid_todo_id(&restore.id) && !file.items.iter().any(|have| have.id == restore.id) {
+            item.id = restore.id;
+        }
+        item.created_at = restore.created_at;
+        item.done = restore.done;
+        item.fired = restore.fired;
+        item.completed_at = restore.completed_at.filter(|_| restore.done);
+        item.snooze_until = checked_time(restore.snooze_until)?;
+    }
     remember_repeat_clock(&mut item);
     if item.message.is_some() {
         if let Some(identity) = file.message_identity {
@@ -1930,12 +2057,29 @@ fn merge_message(previous: TodoMessageRef, incoming: TodoMessageRef) -> TodoMess
     merged
 }
 
-fn same_message(item: &TodoItem, msg: &TodoMessageRef) -> bool {
+/// The same message in the same chat. A broadcast reaches several chats with
+/// one id token, so the token alone does not identify a message.
+fn same_message(item: &TodoItem, msg: &TodoMessageRef, chat_aliases: &[String]) -> bool {
     let Some(existing) = &item.message else {
         return false;
     };
-    (!msg.msg_id.is_empty() && existing.msg_id == msg.msg_id)
-        || (!msg.msg_token.is_empty() && existing.msg_token == msg.msg_token)
+    let same_id = !msg.msg_id.is_empty() && existing.msg_id == msg.msg_id;
+    let same_token = !msg.msg_token.is_empty() && existing.msg_token == msg.msg_token;
+    let normalize =
+        |id: &str| canonical_chat_id(id).map(|id| id.replace("@s.whatsapp.net", "@c.us"));
+    match (
+        existing.chat_id.as_deref().and_then(normalize),
+        msg.chat_id.as_deref().and_then(normalize),
+    ) {
+        (Some(saved), Some(incoming)) => {
+            (same_id || same_token)
+                && (saved == incoming
+                    || chat_aliases
+                        .iter()
+                        .any(|alias| normalize(alias).as_deref() == Some(saved.as_str())))
+        }
+        _ => same_id,
+    }
 }
 
 pub(crate) fn schedule_message_ref(
@@ -2328,6 +2472,8 @@ mod tests {
                 repeat_clock_ms: None,
                 message: None,
                 kind: None,
+                chat_aliases: Vec::new(),
+                restore: None,
             },
             now - DAY_MS,
         )
@@ -2363,6 +2509,8 @@ mod tests {
                     repeat_clock_ms: None,
                     message: None,
                     kind: None,
+                    chat_aliases: Vec::new(),
+                    restore: None,
                 },
                 now - DAY_MS,
             )
@@ -2391,6 +2539,8 @@ mod tests {
                 repeat_clock_ms: None,
                 message: None,
                 kind: None,
+                chat_aliases: Vec::new(),
+                restore: None,
             },
             now - DAY_MS,
         )
@@ -2531,6 +2681,8 @@ mod tests {
             repeat_clock_ms: None,
             message: Some(message(id)),
             kind: None,
+            chat_aliases: Vec::new(),
+            restore: None,
         }
     }
 
@@ -2764,6 +2916,8 @@ mod tests {
                     repeat_clock_ms: None,
                     message: None,
                     kind: None,
+                    chat_aliases: Vec::new(),
+                    restore: None,
                 },
                 1_700_000_000_000 + n as u64,
             )
@@ -2781,6 +2935,8 @@ mod tests {
                 repeat_clock_ms: None,
                 message: None,
                 kind: None,
+                chat_aliases: Vec::new(),
+                restore: None,
             },
             1_800_000_000_000,
         );
@@ -3033,6 +3189,8 @@ mod tests {
                         repeat_clock_ms: None,
                         message: None,
                         kind: None,
+                        chat_aliases: Vec::new(),
+                        restore: None,
                     },
                     now,
                 )
@@ -3060,6 +3218,8 @@ mod tests {
                 repeat_clock_ms: None,
                 message: None,
                 kind: None,
+                chat_aliases: Vec::new(),
+                restore: None,
             },
             start - DAY_MS,
         )
@@ -3076,6 +3236,8 @@ mod tests {
                 repeat_clock_ms: None,
                 message: None,
                 kind: None,
+                chat_aliases: Vec::new(),
+                restore: None,
             },
             start,
         )
@@ -3165,6 +3327,8 @@ mod tests {
                 repeat_clock_ms: None,
                 message: None,
                 kind: None,
+                chat_aliases: Vec::new(),
+                restore: None,
             },
             1_700_000_000_000,
         )
@@ -3181,6 +3345,8 @@ mod tests {
                 repeat_clock_ms: None,
                 message: None,
                 kind: None,
+                chat_aliases: Vec::new(),
+                restore: None,
             },
             1_700_000_000_000,
         )
@@ -3300,6 +3466,8 @@ mod tests {
                 repeat_clock_ms: None,
                 message: None,
                 kind: None,
+                chat_aliases: Vec::new(),
+                restore: None,
             },
             start - DAY_MS,
         )
@@ -3352,6 +3520,8 @@ mod tests {
                 repeat_clock_ms: None,
                 message: None,
                 kind: None,
+                chat_aliases: Vec::new(),
+                restore: None,
             },
             now - DAY_MS,
         )
@@ -3366,5 +3536,83 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].kind, ItemKind::Waiting);
         assert_eq!(due[0].chat_id, "15551212@c.us");
+    }
+
+    #[test]
+    fn an_ignored_repeating_reminder_rings_again_once() {
+        let zone = chrono::Utc;
+        let first = 1_700_000_000_000;
+        let mut file = TodoFile::default();
+        let mut draft = draft_message("false_15551212@c.us_3EB0AAAAAAAAAAAAAAAAAA");
+        draft.remind_at = Some(first);
+        draft.repeat = Some(RepeatRule::Daily);
+        draft.repeat_clock_ms = local_clock(first, &zone);
+        add_item(&mut file, draft, first - DAY_MS).unwrap();
+        let item = &mut file.items[0];
+        item.fired = true;
+        roll_repeat_in_timezone(item, first + DAY_MS - 1, &zone);
+        assert!(item.fired);
+        roll_repeat_in_timezone(item, first + 3 * DAY_MS + 5, &zone);
+        assert_eq!(item.remind_at, Some(first + 3 * DAY_MS));
+        assert!(!item.fired);
+        item.fired = true;
+        item.snooze_until = Some(first + 10 * DAY_MS);
+        roll_repeat_in_timezone(item, first + 5 * DAY_MS, &zone);
+        assert_eq!(item.snooze_until, Some(first + 10 * DAY_MS));
+    }
+
+    #[test]
+    fn another_login_is_hidden_but_kept() {
+        let now = 1_700_000_100_000;
+        let mut file = TodoFile::default();
+        bind_identity(&mut file, [1; 32]);
+        let mut draft = draft_message("false_15551212@c.us_3EB0AAAAAAAAAAAAAAAAAA");
+        draft.remind_at = Some(now - 1_000);
+        add_item(&mut file, draft, now - DAY_MS).unwrap();
+        bind_identity(&mut file, [2; 32]);
+        assert!(snapshot_of(&file, now, 0).items.is_empty());
+        assert!(take_due(&mut file, now, 0).is_empty());
+        set_done(&mut file.items[0], true, now);
+        clear_done(&mut file, false);
+        assert_eq!(file.items.len(), 1);
+        bind_identity(&mut file, [1; 32]);
+        assert_eq!(snapshot_of(&file, now, 0).items.len(), 1);
+    }
+
+    #[test]
+    fn the_same_token_in_another_chat_is_another_message() {
+        let token = "3EB0AAAAAAAAAAAAAAAAAA";
+        let mut file = TodoFile::default();
+        let first = draft_message(&format!("false_15551212@c.us_{token}"));
+        add_item(&mut file, first, 1_700_000_000_000).unwrap();
+        let other = draft_message(&format!("false_15553434@c.us_{token}"));
+        add_item(&mut file, other, 1_700_000_000_001).unwrap();
+        assert_eq!(file.items.len(), 2);
+        let mut alias = draft_message(&format!("false_999@lid_{token}"));
+        alias.chat_aliases = vec!["15551212@c.us".into()];
+        add_item(&mut file, alias, 1_700_000_000_002).unwrap();
+        assert_eq!(file.items.len(), 2);
+    }
+
+    #[test]
+    fn restoring_a_deleted_item_keeps_its_state() {
+        let now = 1_700_000_100_000;
+        let mut file = TodoFile::default();
+        let mut draft = draft_message("false_15551212@c.us_3EB0AAAAAAAAAAAAAAAAAA");
+        draft.restore = Some(TodoRestore {
+            id: "todo-7-7".into(),
+            created_at: now - DAY_MS,
+            done: true,
+            fired: true,
+            completed_at: Some(now),
+            snooze_until: Some(now + DAY_MS),
+        });
+        add_item(&mut file, draft, now + 1).unwrap();
+        let item = &file.items[0];
+        assert_eq!(item.id, "todo-7-7");
+        assert_eq!(item.created_at, now - DAY_MS);
+        assert_eq!(item.completed_at, Some(now));
+        assert_eq!(item.snooze_until, Some(now + DAY_MS));
+        assert!(item.done && item.fired);
     }
 }
