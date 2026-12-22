@@ -4,10 +4,11 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 const source = readFileSync(new URL("./todo.js", import.meta.url), "utf8")
+  .replace("  function closePanel() {", "  function closePanel() { root.panelCloses++; return;")
   .replace("  function showToast(text, action) {", "  function showToast(text, action) { root.notices.push(text); return;")
   .replace(
   "  root.__whatrustTodoAlarm = function (payload) {",
-  "  root.testNavigation = { jumpTo: jumpTo, findRow: findRow, openBottom: openBottom, highlight: highlight, tokenBase: tokenBase, idParts: idParts, setOwner: (id, owner) => { boundTodoIdentity = replyIdentity(); boundTodoFingerprint = '1'; messageOwners[id] = owner; } }; return;\n  root.__whatrustTodoAlarm = function (payload) {"
+  "  root.testNavigation = { jumpTo: jumpTo, openAttentionMessage: openAttentionMessage, openAttentionChat: openAttentionChat, findRow: findRow, openBottom: openBottom, highlight: highlight, tokenBase: tokenBase, idParts: idParts, setOwner: (id, owner) => { boundTodoIdentity = replyIdentity(); boundTodoFingerprint = '1'; messageOwners[id] = owner; } }; return;\n  root.__whatrustTodoAlarm = function (payload) {"
 );
 
 function deferred() {
@@ -30,7 +31,7 @@ function fixture(openAt = () => Promise.resolve(true)) {
   };
   const root = {
     location: { origin: "https://web.whatsapp.com", pathname: "/" }, document,
-    __WR_LANG: "en", notices: [], __wrMediaAccountIdentity: () => identity, __wrStandinAccountIdentity: () => identity,
+    __WR_LANG: "en", notices: [], panelCloses: 0, __wrMediaAccountIdentity: () => identity, __wrStandinAccountIdentity: () => identity,
     WPP: { isReady: true, chat: {
       getActiveChat: () => ({ id: chat }),
       get: () => null,
@@ -45,6 +46,22 @@ function fixture(openAt = () => Promise.resolve(true)) {
 }
 
 const item = (chat, token) => ({ message: { chat_id: chat, msg_id: `false_${chat}_${token}`, msg_token: token } });
+
+test("attention message navigation keeps the panel open, including chat fallback", async () => {
+  const f = fixture(() => Promise.resolve(false));
+  f.root.panelCloses = 0;
+  f.api.openAttentionMessage(item("2@c.us", "AAA").message);
+  for (let i = 0; i < 12; i++) await flush();
+  assert.equal(f.root.panelCloses, 0);
+  assert.deepEqual(f.calls.at(-1), ["bottom", "2@c.us"]);
+  f.api.openAttentionChat("4@c.us");
+  await flush();
+  assert.deepEqual(f.calls.at(-1), ["bottom", "4@c.us"]);
+  assert.equal(f.root.panelCloses, 0);
+
+  f.api.jumpTo(item("3@c.us", "BBB"));
+  assert.equal(f.root.panelCloses, 1, "other navigation retains its existing behavior");
+});
 
 test("an older failed jump cannot retry after a newer jump", async () => {
   const first = deferred();

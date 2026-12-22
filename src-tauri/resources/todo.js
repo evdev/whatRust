@@ -2421,8 +2421,8 @@
       hideCapture();
       scheduleCleanup = root.__wrAttention.mount(scheduleSlot, {
         close: closePanel,
-        openMessage: function (message) { jumpTo({ message: message }); },
-        openChat: function (chat) { closePanel(); openBottom(chat); },
+        openMessage: openAttentionMessage,
+        openChat: openAttentionChat,
         openDestination: function (id, kind) {
           refresh().then(function () {
             if (kind === "task") openPanel(id);
@@ -5058,7 +5058,15 @@
     }).catch(function () { if (jumpAllowed(jump)) tryOpenAt(item, ids, index + 1, jump); });
   }
 
-  function jumpTo(item) {
+  function openAttentionMessage(message) {
+    jumpTo({ message: message }, true);
+  }
+
+  function openAttentionChat(chat) {
+    openBottom(chat);
+  }
+
+  function jumpTo(item, keepPanelOpen) {
     if (root.__whatrustLocked) return;
     if (item && item.id && item.message && !ownsMessage(item.id)) {
       showToast(L("Esta mensagem não está disponível nesta conta do WhatsApp.", "This message is unavailable for the current WhatsApp account."));
@@ -5066,7 +5074,7 @@
     }
     var jump = newJump(item && item.message && item.message.chat_id);
     if (!jumpAllowed(jump)) return;
-    closePanel();
+    if (!keepPanelOpen) closePanel();
     var row = findRow(item);
     if (row) {
       highlight(row);
