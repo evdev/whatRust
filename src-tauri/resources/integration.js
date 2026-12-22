@@ -192,8 +192,8 @@
   }
   function start(){
     if(!document.body)return;
-    observer=new MutationObserver(function(records){if(records.some(function(r){return !host || !host.contains(r.target);}))schedule();});
-    observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:["data-id","data-muted"]});
+    observer=new (window.__wrPageObserver||MutationObserver)(function(records){if(records.some(function(r){return !host || !host.contains(r.target);}))schedule();});
+    observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:["data-id","data-muted"],wrIgnore:["composer","chats"]});
     if(window.ResizeObserver)resizeObserver=new ResizeObserver(schedule);
     themeObserver=new MutationObserver(schedule);
     themeObserver.observe(document.documentElement,{attributes:true,attributeFilter:["class","style","data-theme"]});

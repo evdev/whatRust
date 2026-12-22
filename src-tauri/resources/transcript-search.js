@@ -286,7 +286,7 @@
   }, true);
 
   let mountTimer;
-  new MutationObserver(records => {
+  new (root.__wrPageObserver || MutationObserver)(records => {
     const side = doc.getElementById("side");
     // The launcher only depends on the sidebar. Message and info-drawer
     // mutations do not change its search field or insertion point.
@@ -299,6 +299,6 @@
       mountTimer = 0;
       mountLauncher();
     }, 100);
-  }).observe(doc, { childList: true, subtree: true });
+  }).observe(doc, { childList: true, subtree: true, wrIgnore: ["composer", "messages"], wrVisible: true });
   mountLauncher();
 })();

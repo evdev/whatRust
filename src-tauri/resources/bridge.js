@@ -465,10 +465,20 @@
       if (typeof window.__whatrustPageBusy === "function" && window.__whatrustPageBusy()) return;
       var side = document.getElementById("side");
       if (!side) return;
-      var nodes = side.querySelectorAll("span, a, div");
+      // The banner is never inside a chat row, and the rows are nearly all of
+      // the sidebar. Leave them out before reading any text.
+      var nodes = [];
+      (function collect(parent) {
+        for (var child = parent.firstElementChild; child; child = child.nextElementSibling) {
+          if (child.matches("[data-id], [role='row'], [role='listitem'], #main, [data-wr-voice], [data-wr-banner]")) continue;
+          if (/^(?:span|a|div)$/i.test(child.tagName)) nodes.push(child);
+          collect(child);
+        }
+      })(side);
       for (var i = 0; i < nodes.length; i++) {
         var el = nodes[i];
-        if (!el.closest || el.closest("[data-id], [role='row'], [role='listitem'], #main, [data-wr-voice], [data-wr-banner]")) continue;
+        // Hiding an outer element marks it, which covers the rest of its text.
+        if (el.closest("[data-wr-banner]")) continue;
         var text = (el.textContent || "").replace(/\s+/g, " ").trim();
         if (
           text.length > 40 ||
@@ -496,14 +506,14 @@
       }, 200);
     }
     if (document.documentElement && typeof MutationObserver === "function") {
-      new MutationObserver(function (records) {
+      new (window.__wrPageObserver || MutationObserver)(function (records) {
         // WhatsApp uses #pane-side for the group participants list as well.
         var side = document.getElementById("side");
         if (side && records.some(function (record) {
           var target = record.target;
           return side.contains(target) || target.contains(side);
         })) scheduleBannerHide();
-      }).observe(document.documentElement, { childList: true, subtree: true });
+      }).observe(document.documentElement, { childList: true, subtree: true, wrIgnore: ["composer", "messages"], wrVisible: true });
     }
     scheduleBannerHide();
   } catch (e) {}

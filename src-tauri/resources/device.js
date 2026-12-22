@@ -698,13 +698,13 @@
   function arm() {
     if (armed || !root.document || !root.document.documentElement) return;
     armed = true;
-    new MutationObserver(function (records) {
+    new (root.__wrPageObserver || MutationObserver)(function (records) {
       var main = root.document.getElementById("main");
       if (!main || records.some(function (record) {
         var target = record.target;
         return target === main || main.contains(target) || (target.contains && target.contains(main));
       })) schedule();
-    }).observe(root.document.documentElement, { childList: true, characterData: true, attributes: true, attributeFilter: ["data-id", "data-pre-plain-text"], subtree: true });
+    }).observe(root.document.documentElement, { childList: true, characterData: true, attributes: true, attributeFilter: ["data-id", "data-pre-plain-text"], subtree: true, wrIgnore: ["composer", "chats"], wrVisible: true });
     root.document.addEventListener("scroll", function (event) {
       var main = root.document.getElementById("main"), target = event.target;
       if (main && target && (target === main || (main.contains(target) && target.querySelector && target.querySelector('[data-id],[data-testid="msg-container"]')))) schedule();

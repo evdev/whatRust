@@ -13,6 +13,12 @@
   var COMPLETED_TEXT_LIMIT = 4096;
   var cacheEpoch = 0;
   var stateRevision = 0;
+  // Chats whose history was read to the end: { generation, scope, through, at }.
+  // Until the next full pass only messages near `through` are read again.
+  var swept = Object.create(null);
+  var FULL_SCAN_MS = 10 * 60 * 1000;
+  var SCAN_OVERLAP_MS = 10 * 60 * 1000;
+  var VOICE_WAIT_MS = 60 * 60 * 1000;
   var scanning = null;
   var refreshRequested = false;
   var watching = null;
@@ -36,7 +42,7 @@
     if (wpp !== scopeWpp || identity !== scopeIdentity) {
       scopeWpp = wpp; scopeIdentity = identity;
       cacheEpoch++; stateRevision++;
-      states = Object.create(null); pending = Object.create(null); completed.clear();
+      states = Object.create(null); pending = Object.create(null); swept = Object.create(null); completed.clear();
       scanning = null; refreshRequested = false;
       clearPrompt();
       if (mountedInfo) mountedInfo.control.remove();
@@ -80,6 +86,7 @@
     cacheEpoch++;
     stateRevision++;
     completed.clear();
+    swept = Object.create(null);
     pending = Object.create(null);
     scanning = null;
     refreshRequested = false;
@@ -126,6 +133,8 @@
     if (type && type !== "chat" && type !== "text") return "";
     return String(message && (message.body || message.text) || attrs.body || "");
   }
+  // Resolves to "voice" when the note has no transcript yet, "retry" when the
+  // message must be offered again, and nothing when it needs no more work.
   async function processMessage(message, expectedChat, live) {
     if (root.__whatrustLocked || !syncScope()) return;
     var id = messageId(message);
@@ -140,7 +149,7 @@
       // Preserve an edit seen while the previous version is translating.
       // Repeated scans of the same text need no additional work.
       if (initialText !== null) pending[key].latest = { message: message, live: live };
-      return;
+      return "retry";
     }
     var work = pending[key] = { text: initialText, latest: null };
     var epoch = cacheEpoch;
@@ -152,7 +161,8 @@
     try {
       var text = initialText;
       if (text === null) text = await invoke("voice_transcript_text", { id: id });
-      if (!currentWork() || !text || !String(text).trim()) return;
+      if (!currentWork()) return "retry";
+      if (!text || !String(text).trim()) return initialText === null ? "voice" : undefined;
       text = String(text);
       var cached = completed.get(key);
       if (cached && cached.generation === state.generation && cached.text === text
@@ -164,7 +174,7 @@
       var latest = work.latest || { message: message, live: live };
       if (initialText !== null && messageText(latest.message) !== initialText) {
         work.latest = latest;
-        return;
+        return "retry";
       }
       work.latest = null;
       if (result && result.done && currentWork() && text.length <= COMPLETED_TEXT_LIMIT) {
@@ -175,6 +185,7 @@
         if (completed.size < COMPLETED_LIMIT) completed.set(key, { generation: state.generation, text: text, scope: scopeKey });
       }
       if (result && result.translation && currentWork() && typeof root.__whatrustTranslationChanged === "function") root.__whatrustTranslationChanged(chat, id, result.translation);
+      return result && result.done ? undefined : "retry";
     } finally {
       if (pending[key] === work) delete pending[key];
       var latestWork = work.latest || { message: message, live: live };
@@ -185,7 +196,7 @@
   }
   root.__wrAutoTranslateLockChanged = function () {
     if (root.__whatrustLocked) {
-      cacheEpoch++; completed.clear(); scanning = null; refreshRequested = false; clearPrompt();
+      cacheEpoch++; completed.clear(); swept = Object.create(null); scanning = null; refreshRequested = false; clearPrompt();
       if (mountedInfo) mountedInfo.control.remove();
       mountedInfo = null;
     }
@@ -197,6 +208,17 @@
     var before = state.cursor || "";
     var seen = Object.create(null);
     var epoch = cacheEpoch;
+    var floor = Math.floor(state.since_ms / 1000) * 1000;
+    var last = swept[chat];
+    var full = !last || last.generation !== state.generation || last.scope !== scopeKey || Date.now() - last.at >= FULL_SCAN_MS || Date.now() < last.at;
+    if (!full && !before) floor = Math.max(floor, last.through - SCAN_OVERLAP_MS);
+    // A pass that resumes from a cursor has not read the newest messages.
+    var fromNewest = !before, settled = true, newest = 0, waiting = Infinity;
+    function finished() {
+      if (!fromNewest) return;
+      if (!settled) { delete swept[chat]; return; }
+      swept[chat] = { generation: state.generation, scope: scopeKey, through: Math.min(newest || floor, waiting), at: full ? Date.now() : last.at };
+    }
     function current() { return !root.__whatrustLocked && syncScope() && epoch === cacheEpoch && states[chat] === state; }
     for (var page = 0; page < 20; page++) {
       if (!current()) return;
@@ -206,6 +228,7 @@
       if (!Array.isArray(messages) || !messages.length) {
         if (state.cursor) await invoke("auto_translate_cursor", { chatId: chat, generation: state.generation, beforeId: null });
         state.cursor = null;
+        if (current()) finished();
         return;
       }
       var oldest = null;
@@ -215,11 +238,17 @@
         if (id && at && (!oldest || at < oldest.at)) oldest = { id: id, at: at };
         if (!id || seen[id]) continue;
         seen[id] = true;
-        await processMessage(item, chat);
+        if (at < floor) continue;
+        newest = Math.max(newest, at);
+        var outcome = await processMessage(item, chat);
+        if (outcome === "retry") settled = false;
+        // A recent voice note may still be transcribing. Keep it in range.
+        else if (outcome === "voice" && Date.now() - at < VOICE_WAIT_MS) waiting = Math.min(waiting, at);
       }
-      if (!oldest || oldest.at < Math.floor(state.since_ms / 1000) * 1000 || oldest.id === before || messages.length < 100) {
+      if (!oldest || oldest.at < floor || oldest.id === before || messages.length < 100) {
         if (state.cursor) await invoke("auto_translate_cursor", { chatId: chat, generation: state.generation, beforeId: null });
         state.cursor = null;
+        if (current()) finished();
         return;
       }
       before = oldest.id;
@@ -448,10 +477,10 @@
   }
   if (typeof MutationObserver === "function" && doc.documentElement) {
     var timer = 0;
-    new MutationObserver(function () {
+    new (root.__wrPageObserver || MutationObserver)(function () {
       if (timer || infoIsSettled()) return;
       timer = root.setTimeout(function () { timer = 0; mountInfo(); }, 300);
-    }).observe(doc.documentElement, { childList: true, subtree: true });
+    }).observe(doc.documentElement, { childList: true, subtree: true, wrIgnore: ["composer", "chats", "messages"], wrVisible: true });
   }
   if (root.__WHATRUST_TEST) root.__whatrustAutoTranslateTest = { refresh: refresh, mountInfo: mountInfo, processMessage: processMessage, setEnabled: setEnabled, arm: arm };
   root.setTimeout(arm, 1000);

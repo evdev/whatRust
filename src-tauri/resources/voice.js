@@ -1529,7 +1529,7 @@
     var rows = main.querySelectorAll("[data-id]");
     if (prefs.enabled) {
       for (var i = 0; i < rows.length; i++) {
-        if (!looksLikeVoiceRow(rows[i]) || !intersectsViewport(rows[i])) continue;
+        if (!intersectsViewport(rows[i]) || !looksLikeVoiceRow(rows[i])) continue;
         var id = messageIdOf(rows[i]);
         if (!isMessageId(id)) continue;
         id = resolveVoiceId(id);
@@ -1553,7 +1553,7 @@
     if (prefs.video) {
       for (var v = 0; v < rows.length; v++) {
         var videoId = rows[v].getAttribute("data-id");
-        if (!isMessageId(videoId) || !mayContainVideo(rows[v]) || !intersectsViewport(rows[v])) continue;
+        if (!isMessageId(videoId) || !intersectsViewport(rows[v]) || !mayContainVideo(rows[v])) continue;
         videoId = resolveVoiceId(videoId);
         setAnchor(videoId, rows[v]);
         noteChat(videoId);
@@ -1563,7 +1563,7 @@
       // a data-id attribute, as with voice messages above.
       var videoRows = main.querySelectorAll('[data-testid="msg-container"]');
       for (var vr = 0; vr < videoRows.length; vr++) {
-        if (!mayContainVideo(videoRows[vr]) || !intersectsViewport(videoRows[vr])) continue;
+        if (!intersectsViewport(videoRows[vr]) || !mayContainVideo(videoRows[vr])) continue;
         var fallbackId = messageIdOf(videoRows[vr]);
         if (!isMessageId(fallbackId)) continue;
         fallbackId = resolveVoiceId(fallbackId);
@@ -1619,13 +1619,13 @@
   function arm() {
     if (armed) return true;
     if (!root.document || !root.document.documentElement) return false;
-    new MutationObserver(function (records) {
+    new (root.__wrPageObserver || MutationObserver)(function (records) {
       var main = root.document.getElementById("main");
       if (!main || records.some(function (record) {
         var target = record.target;
         return target === main || main.contains(target) || (target.contains && target.contains(main));
       })) schedule();
-    }).observe(root.document.documentElement, { childList: true, subtree: true });
+    }).observe(root.document.documentElement, { childList: true, subtree: true, wrIgnore: ["composer", "chats"] });
     if (root.document.addEventListener) {
       root.document.addEventListener("pointerdown", noteMenuGesture, true);
       root.document.addEventListener("contextmenu", noteMenuGesture, true);

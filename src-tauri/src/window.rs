@@ -281,6 +281,8 @@ macro_rules! account_webview {
                 sound_on($app, &$label)
             ))
             .initialization_script(CLASSIC_WORKER_JS)
+            // One page observer for the scripts below. See the file header.
+            .initialization_script(include_str!("../resources/page-watch.js"))
             .initialization_script(include_str!("../resources/integration.js"))
             .initialization_script(BRIDGE_JS)
             // Opt-in: block only automatic page chimes, not native OS notifications.
