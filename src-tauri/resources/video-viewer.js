@@ -1,4 +1,5 @@
-// Give the WhatsApp video player all the space in its media stage.
+// Give the WhatsApp video player all the space in its media stage, and give its
+// speed button the same speeds as the Needs Attention popup.
 (() => {
   "use strict";
   if (location.origin !== "https://web.whatsapp.com") return;
@@ -7,7 +8,11 @@
   const playerSelector = `${viewerSelector} [data-testid="media-video"]`;
   const fitAttribute = "data-wr-video-fit";
   const boxAttribute = "data-wr-video-box";
+  const buttonSelector = 'button, [role="button"]';
+  // WhatsApp's own steps go up from 1x; the slower speeds come after 2x.
+  const speeds = [1, 1.25, 1.5, 1.75, 2, 0.5, 0.75];
   let active;
+  const chosenSpeeds = new WeakMap();
   const resize = new ResizeObserver(fitVideo);
 
   function clearSize(fit) {
@@ -73,6 +78,8 @@
     if (!(event.target instanceof HTMLVideoElement)) return;
     const player = event.target.closest(playerSelector);
     if (!player) return;
+    // A newly loaded video starts from WhatsApp's speed again.
+    if (event.type === "emptied") chosenSpeeds.delete(event.target);
     usePlayer(player);
     if (active?.player !== player) return;
     if (event.type === "emptied") {
@@ -82,6 +89,58 @@
       if (event.target.videoWidth && event.target.videoHeight) active.waitingForMetadata = false;
       fitVideo();
     }
+  }
+
+  // WhatsApp's speed button is recognized by its text alone, such as "1.0×".
+  function speedText(button) {
+    if (!/^\s*\d+(\.\d+)?\s*×\s*$/.test(button.textContent)) return null;
+    let node = button;
+    while (node && node.nodeType !== Node.TEXT_NODE) {
+      node = Array.from(node.childNodes).find((child) => child.textContent.includes("×"));
+    }
+    return node || null;
+  }
+
+  function showSpeed(text, rate) {
+    const label = (Number.isInteger(rate * 10) ? rate.toFixed(1) : rate.toFixed(2)) + "×";
+    if (text.nodeValue !== label) text.nodeValue = label;
+    // "0.75×" and the like would otherwise run into the volume button.
+    if (text.parentElement) text.parentElement.style.fontSize = label.length > 4 ? "0.8em" : "";
+  }
+
+  // The controls are redrawn with WhatsApp's own idea of the speed, so put the
+  // video's real rate back on the button.
+  function syncSpeedButton(player) {
+    const video = player.querySelector("video");
+    if (!video?.playbackRate) return;
+    for (const button of player.querySelectorAll(buttonSelector)) {
+      const text = speedText(button);
+      if (text) showSpeed(text, video.playbackRate);
+    }
+  }
+
+  function onSpeedClick(event) {
+    const button = event.target?.closest?.(buttonSelector);
+    const player = button?.closest(playerSelector);
+    const video = player?.querySelector("video");
+    const text = video && speedText(button);
+    if (!text) return;
+    // WhatsApp only knows 1x, 1.5x and 2x, so it must not also act on the click.
+    event.preventDefault();
+    event.stopPropagation();
+    const current = video.playbackRate || chosenSpeeds.get(video) || 1;
+    video.playbackRate = speeds[(speeds.indexOf(current) + 1) % speeds.length];
+    chosenSpeeds.set(video, video.playbackRate);
+    showSpeed(text, video.playbackRate);
+  }
+
+  function speedChanged(event) {
+    const player = event.target?.closest?.(playerSelector);
+    if (!player) return;
+    // WhatsApp goes back to its own 1x after buffering; keep the user's choice.
+    const chosen = chosenSpeeds.get(event.target);
+    if (chosen && event.target.playbackRate === 1) event.target.playbackRate = chosen;
+    syncSpeedButton(player);
   }
 
   function onKeydown(event) {
@@ -139,11 +198,14 @@
           usePlayer(node.matches(playerSelector) ? node : node.querySelector(playerSelector));
         }
       }
+      if (active && records.some(({ addedNodes }) => addedNodes.length)) syncSpeedButton(active.player);
     }).observe(document, { childList: true, subtree: true });
     document.addEventListener("loadedmetadata", videoDimensionsChanged, true);
     document.addEventListener("resize", videoDimensionsChanged, true);
     document.addEventListener("emptied", videoDimensionsChanged, true);
     document.addEventListener("keydown", onKeydown, true);
+    document.addEventListener("click", onSpeedClick, true);
+    document.addEventListener("ratechange", speedChanged, true);
   }
 
   if (document.head) install();
