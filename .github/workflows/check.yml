@@ -114,6 +114,7 @@ jobs:
             src-tauri/resources/auto-translate.test.mjs \
             src-tauri/resources/auto-translate.browser.test.mjs \
             src-tauri/resources/page-performance.test.mjs \
+            src-tauri/resources/page-watch.test.mjs \
             src-tauri/resources/page-performance.browser.test.mjs \
             src-tauri/resources/sidebar-layout.browser.test.mjs \
             src-tauri/resources/todo-idle.browser.test.mjs \

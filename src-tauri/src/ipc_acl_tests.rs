@@ -80,6 +80,7 @@ const PAGE_COMMANDS: &[&str] = &[
     "schedule_stage_begin",
     "schedule_stage_chunk",
     "schedule_stage_discard",
+    "load_pdf_preview",
     "schedule_report",
     "schedule_delivery_chunk",
     "schedule_delivery_prepare",

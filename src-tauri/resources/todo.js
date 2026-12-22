@@ -5420,7 +5420,7 @@
         var target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
         return !target || !target.closest || !target.closest(info);
       })) schedule();
-    }).observe(document.documentElement, { childList: true, characterData: true, subtree: true, wrIgnore: ["composer"], wrVisible: true });
+    }).observe(document.documentElement, { childList: true, characterData: true, subtree: true, wrIgnore: ["composer", "chats"], wrVisible: true });
     document.addEventListener("scroll", function (event) {
       if (activeTranslationPopover && !activeTranslationPopover.contains(event.target)) closeTranslationPopover();
       var menu = pending && locateMenu();
