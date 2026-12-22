@@ -609,14 +609,14 @@
   // FluidVoice answers 400 while its decoder is busy or still loading. The same
   // bytes succeed a moment later, so keep the row loading and try again.
   // `attempt` is how many refusals this note has seen. Zero means show the error.
-  // `refused` marks a refusal by FluidVoice itself, which also lasts for as long
-  // as someone is dictating. Keep trying those for about five minutes in all.
+  // `bad_audio_refused` comes from FluidVoice itself, which also refuses for as
+  // long as someone is dictating. Try those for about five minutes in all.
   var BUSY_RETRY_MS = [15000, 30000, 30000, 60000, 60000, 60000];
-  function audioRetryDelay(notice, attempt, refused) {
+  function audioRetryDelay(notice, attempt) {
     var text = String(notice && notice.message ? notice.message : notice || "");
     if (text.indexOf("bad_audio") === -1) return 0;
     if (attempt < 1) return 0;
-    if (attempt > 8) return refused && BUSY_RETRY_MS[attempt - 9] || 0;
+    if (attempt > 8) return text.indexOf("bad_audio_refused") !== -1 && BUSY_RETRY_MS[attempt - 9] || 0;
     return Math.min(8000, attempt * 1000);
   }
 
@@ -1224,8 +1224,7 @@
   function settleFailure(id, error, media) {
     var notice = String(error && error.message ? error.message : error);
     var attempt = (retryCount[id] || 0) + 1;
-    // Rust rejects with plain text; a failed download here is an Error.
-    var wait = audioRetryDelay(notice, attempt, typeof error === "string" && !prefs.geniex);
+    var wait = audioRetryDelay(notice, attempt);
     if (wait) {
       retryCount[id] = attempt;
       var token = {};
@@ -1250,7 +1249,8 @@
     var failed = { id: id, status: "error", notice: notice };
     if (media) failed.media = media;
     known[id] = failed;
-    crumb(media === "video" ? "video: fail" : "voice: fail");
+    // Only our own short codes are logged; other errors may quote the page.
+    crumb((media === "video" ? "video: fail " : "voice: fail ") + (/^[a-z_]{1,40}$/.test(notice) ? notice : "other"));
     paint(id);
   }
 

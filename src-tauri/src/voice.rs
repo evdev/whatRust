@@ -2373,7 +2373,9 @@ fn fluid_transcribe(port: u16, audio: &[u8], filename: &str) -> Result<String, &
                         crate::dlog::log("voice: fluidvoice busy, retrying");
                         std::thread::sleep(delay);
                     }
-                    None => return Err("bad_audio"),
+                    // Its own code, so the page can wait out a dictation without
+                    // also waiting on media that can never be read.
+                    None => return Err("bad_audio_refused"),
                 }
             }
             result => return result,

@@ -125,9 +125,9 @@ assert(api.audioRetryDelay({ message: "bad_audio" }, 8) === 8000, "later refusal
 assert(api.audioRetryDelay("bad_audio", 9) === 0, "a note that keeps failing is shown");
 {
   let waited = 0, attempt = 1;
-  for (let delay; (delay = api.audioRetryDelay("bad_audio", attempt, true)); attempt++) waited += delay;
+  for (let delay; (delay = api.audioRetryDelay("bad_audio_refused", attempt)); attempt++) waited += delay;
   assert(waited > 4 * 60000 && waited < 6 * 60000, "a note refused during a dictation is retried until it can finish");
-  assert(api.audioRetryDelay("fluidvoice", 9, true) === 0, "only a refusal is waited out");
+  assert(api.audioRetryDelay("bad_audio", 9) === 0, "a video that cannot be read is not downloaded for five minutes");
 }
 assert(api.audioRetryDelay("fluidvoice", 1) === 0, "a missing FluidVoice is not retried as busy");
 assert(api.audioRetryDelay("too_large", 1) === 0, "an oversized note is not retried");
