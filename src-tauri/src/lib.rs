@@ -261,7 +261,10 @@ pub fn run() {
             return;
         }
         if webview.reload().is_ok() {
-            crate::dlog::log("webview: terminated and reloaded");
+            crate::dlog::log(&format!(
+                "webview: terminated and reloaded {}",
+                webview.label()
+            ));
         }
     });
 

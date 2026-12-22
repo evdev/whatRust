@@ -609,10 +609,14 @@
   // FluidVoice answers 400 while its decoder is busy or still loading. The same
   // bytes succeed a moment later, so keep the row loading and try again.
   // `attempt` is how many refusals this note has seen. Zero means show the error.
-  function audioRetryDelay(notice, attempt) {
+  // `refused` marks a refusal by FluidVoice itself, which also lasts for as long
+  // as someone is dictating. Keep trying those for about five minutes in all.
+  var BUSY_RETRY_MS = [15000, 30000, 30000, 60000, 60000, 60000];
+  function audioRetryDelay(notice, attempt, refused) {
     var text = String(notice && notice.message ? notice.message : notice || "");
     if (text.indexOf("bad_audio") === -1) return 0;
-    if (attempt < 1 || attempt > 8) return 0;
+    if (attempt < 1) return 0;
+    if (attempt > 8) return refused && BUSY_RETRY_MS[attempt - 9] || 0;
     return Math.min(8000, attempt * 1000);
   }
 
@@ -1220,7 +1224,8 @@
   function settleFailure(id, error, media) {
     var notice = String(error && error.message ? error.message : error);
     var attempt = (retryCount[id] || 0) + 1;
-    var wait = audioRetryDelay(notice, attempt);
+    // Rust rejects with plain text; a failed download here is an Error.
+    var wait = audioRetryDelay(notice, attempt, typeof error === "string" && !prefs.geniex);
     if (wait) {
       retryCount[id] = attempt;
       var token = {};

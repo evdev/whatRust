@@ -53,6 +53,7 @@
       lastTick: state.lastTick,
       wakeAt: state.wakeAt,
       stallGap: state.stallGap,
+      stallCause: state.stallCause,
       hiddenAt: state.hiddenAt,
       trafficAt: state.trafficAt,
       trafficSince: state.trafficSince,
@@ -72,6 +73,7 @@
       lastTick: null,
       wakeAt: null,
       stallGap: 0,
+      stallCause: "",
       hiddenAt: null,
       trafficAt: null,
       trafficSince: null,
@@ -186,7 +188,15 @@
   function noteTick(state, now, stallMs) {
     var next = clone(state);
     var gap = state.lastTick == null ? 0 : now - state.lastTick;
-    if (state.lastTick != null && gap >= stallMs) next = armStall(next, now, gap);
+    if (state.lastTick != null && gap >= stallMs) {
+      next = armStall(next, now, gap);
+      next.stallCause = "paused";
+      // Nobody was watching during the pause, so a doubt from before it has
+      // not lasted that long. Count it from the next reading.
+      next.offlineSince = null;
+      next.pendingSince = null;
+      next.browserOfflineSince = null;
+    }
     next.lastTick = now;
     return next;
   }
@@ -197,9 +207,14 @@
       if (state.hiddenAt == null) next.hiddenAt = now;
       return next;
     }
-    if (state.hiddenAt != null && now - state.hiddenAt >= hiddenStallMs &&
+    // Hidden is not asleep. While the page kept running, WhatsApp's own
+    // keepalive ran too, so a socket that still reads live needs no proof.
+    var keptRunning = state.lastTick != null && now - state.lastTick < LIMITS.stallMs &&
+      !!(state.reading && state.reading.live && !state.reading.networkDown);
+    if (state.hiddenAt != null && now - state.hiddenAt >= hiddenStallMs && !keptRunning &&
         (state.trafficAt == null || elapsed(state.trafficAt, now) >= LIMITS.stallMs)) {
       next = armStall(next, now, now - state.hiddenAt);
+      next.stallCause = "hidden";
     }
     next.hiddenAt = null;
     return next;
@@ -525,7 +540,7 @@
           " browser=" + (state.browserOfflineSince == null ? "online" : "offline") +
           " banner=" + (state.domOffline ? "yes" : "no") +
           " visibility=" + (doc.visibilityState === "hidden" ? "hidden" : "visible") +
-          " stall_s=" + Math.floor(state.stallGap / 1000) +
+          " stall_s=" + Math.floor(state.stallGap / 1000) + " stall=" + (state.stallCause || "none") +
           " traffic_age_s=" + trafficAge + " workers=" + diagnostics.workers + " ports=" + diagnostics.ports });
       }
       shown = next;
@@ -545,12 +560,12 @@
     // each emitter so replacements get listeners without duplicating old ones.
     var boundWpps = new WeakMap();
     var boundSockets = new WeakMap();
-    function bindEvent(map, emitter, name) {
+    function bindEvent(map, emitter, name, listener) {
       var events = map.get(emitter);
       if (!events) { events = new Set(); map.set(emitter, events); }
       if (events.has(name)) return;
       try {
-        emitter.on(name, check);
+        emitter.on(name, listener || check);
         events.add(name);
       } catch (e) { /* Retry this registration on the next check. */ }
     }
@@ -560,6 +575,14 @@
       if (typeof wpp.on === "function") {
         ["conn.online", "conn.stream_mode_changed", "conn.stream_info_changed"].forEach(function (name) {
           bindEvent(boundWpps, wpp, name);
+        });
+        // The ports can miss traffic. A message from someone else, or a receipt
+        // for one of ours, can only have come from the server.
+        bindEvent(boundWpps, wpp, "chat.new_message", function (msg) {
+          if (target.WPP === wpp && msg && !(msg.id && msg.id.fromMe)) onTraffic();
+        });
+        bindEvent(boundWpps, wpp, "chat.msg_ack_change", function () {
+          if (target.WPP === wpp) onTraffic();
         });
       }
       var sock = null;
@@ -615,7 +638,7 @@
       state = noteDismiss(state, Date.now(), LIMITS);
       publish();
     });
-    watchSocketMessages(target, function () {
+    function onTraffic() {
       var now = Date.now();
       state = noteTraffic(noteTick(state, now, LIMITS.stallMs), now);
       scheduleGrace();
@@ -630,7 +653,8 @@
       // Refresh a visible warning once per burst.
       if (typeof target.setTimeout === "function") target.setTimeout(fire, 200);
       else setTimeout(fire, 200);
-    }, diagnostics);
+    }
+    watchSocketMessages(target, onTraffic, diagnostics);
     target.__wrSyncRefresh = check;
     var previousRelang = target.__wrRelang;
     target.__wrRelang = function () {

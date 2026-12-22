@@ -215,8 +215,11 @@ pub async fn gap_recovery_report(
         });
     // Counts only. Chat names are the user's contacts, and the diagnostic log
     // does not keep those.
+    // `scope` is when the gap began, in milliseconds.
+    let began = std::time::UNIX_EPOCH + std::time::Duration::from_millis(scope);
+    let lasted = began.elapsed().unwrap_or_default().as_secs();
     crate::dlog::log(&format!(
-        "sync: recovered {total} message(s) in {} chat(s) after {scope}",
+        "sync: recovered {total} message(s) in {} chat(s) after {lasted}s",
         report.chats.len().saturating_add(report.extra_chats),
     ));
     let submission = crate::notify::recovered(
