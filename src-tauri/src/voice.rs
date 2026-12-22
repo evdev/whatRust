@@ -1158,12 +1158,12 @@ pub async fn geniex_download(window: Webview, app: AppHandle) -> Result<(), Stri
         if crate::cohere_asr::configured(&app) {
             return Err("cohere_configured".into());
         }
-        return tauri::async_runtime::spawn_blocking(|| {
+        tauri::async_runtime::spawn_blocking(|| {
             let _guard = transcription_setup_guard()?;
             crate::geniex::download_model().map_err(str::to_string)
         })
         .await
-        .map_err(|_| "geniex_download".to_string())?;
+        .map_err(|_| "geniex_download".to_string())?
     }
     #[cfg(not(all(windows, target_arch = "aarch64")))]
     {

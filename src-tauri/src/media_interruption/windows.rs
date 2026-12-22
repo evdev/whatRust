@@ -322,7 +322,7 @@ impl Helper {
             // A session whose pause had not landed yet is still owned by this
             // interruption, so it is played back even though it reads Playing.
             let still_owned = self.pending_pauses.contains(&target.pid);
-            if state(session) != Some(expected_before) && !(pause == false && still_owned) {
+            if state(session) != Some(expected_before) && (pause || !still_owned) {
                 results.push(CommandResult {
                     pid: target.pid,
                     outcome: "skipped".into(),
