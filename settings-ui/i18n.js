@@ -466,6 +466,7 @@
     "The voice note is too long.": "O áudio é longo demais.",
     "The voice note could not be prepared.": "Não foi possível preparar o áudio.",
     "Play the voice note": "Reproduzir o áudio",
+    "Reply": "Responder",
     "Play video": "Reproduzir vídeo",
     "Pop out": "Abrir em janela",
     "Speed": "Velocidade",

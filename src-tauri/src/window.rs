@@ -111,6 +111,21 @@ pub(crate) fn push_device_icons(app: &AppHandle, enabled: bool) {
     }
 }
 
+/// PDF.js for the scheduled-attachment preview. It is close to 2 MB of source,
+/// so a page gets it on the first PDF instead of at every load. The event
+/// tells schedule-pdf-preview.js that it has run.
+const PDF_PREVIEW_JS: &str = concat!(
+    include_str!("../resources/schedule-pdf-vendor.js"),
+    "\n;window.dispatchEvent(new Event(\"whatrust-pdf-ready\"));"
+);
+
+#[tauri::command]
+pub fn load_pdf_preview(window: tauri::Webview, app: AppHandle) -> Result<(), String> {
+    crate::integration::remote(&window)?;
+    crate::lock::require_unlocked(&app)?;
+    window.eval(PDF_PREVIEW_JS).map_err(|err| err.to_string())
+}
+
 pub(crate) fn push_message_actions(app: &AppHandle, enabled: bool) {
     let script = format!("window.__wrMessageActionsPrefs?.({enabled})");
     for (label, view) in app.webviews() {
@@ -281,6 +296,8 @@ macro_rules! account_webview {
                 sound_on($app, &$label)
             ))
             .initialization_script(CLASSIC_WORKER_JS)
+            // One page observer for the scripts below. See the file header.
+            .initialization_script(include_str!("../resources/page-watch.js"))
             .initialization_script(include_str!("../resources/integration.js"))
             .initialization_script(BRIDGE_JS)
             // Opt-in: block only automatic page chimes, not native OS notifications.
@@ -350,7 +367,6 @@ macro_rules! account_webview {
             .initialization_script(include_str!("../resources/transcript-search.js"))
             .initialization_script(include_str!("../resources/autoreply.js"))
             .initialization_script(include_str!("../resources/schedule-recorder.js"))
-            .initialization_script(include_str!("../resources/schedule-pdf-vendor.js"))
             .initialization_script(include_str!("../resources/schedule-pdf-preview.js"))
             .initialization_script(include_str!("../resources/schedule-ui.js"))
             .initialization_script(include_str!("../resources/summary.js"))
@@ -2833,10 +2849,12 @@ pub fn start_offscreen_watchdog(app: &AppHandle) {
         std::thread::sleep(std::time::Duration::from_secs(3));
         let ui = handle.clone();
         let _ = handle.run_on_main_thread(move || {
-            for (_, w) in ui.windows() {
-                ensure_on_screen(&ui, &w);
-            }
+            // A window that holds webviews is in both lists. Check it once.
             let mut seen = std::collections::HashSet::new();
+            for (label, w) in ui.windows() {
+                ensure_on_screen(&ui, &w);
+                seen.insert(label);
+            }
             for (_, view) in ui.webviews() {
                 let parent = view.window();
                 if seen.insert(parent.label().to_string()) {

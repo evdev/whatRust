@@ -120,3 +120,17 @@ test("locking cancels an in-flight bookmark jump", async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, ["false_1@c.us_OLD"]);
 });
+
+test("the page watcher starts even when the script runs before <html> exists", () => {
+  let observed;
+  const document = { documentElement: null, getElementById: () => null };
+  const context = {
+    location: { origin: "https://web.whatsapp.com", pathname: "/" }, document,
+    addEventListener() {}, setTimeout: () => 1, clearTimeout() {},
+    MutationObserver: class { observe(node) { if (!node) throw new TypeError("not a Node"); observed = node; } },
+  };
+  context.window = context;
+  runInNewContext(source, context);
+  assert.equal(observed, document);
+  assert.ok(context.testBookmarks, "setup continues past the watcher");
+});

@@ -8,6 +8,7 @@ use chrono_tz::Tz;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use tauri::{AppHandle, Manager, Webview};
@@ -25,6 +26,8 @@ const NANOS_PER_CENT: u64 = 10_000_000;
 #[derive(Default)]
 pub struct AttentionState {
     gate: Mutex<Runtime>,
+    /// Kept open between calls. Only locked while `gate` is held.
+    db: Mutex<Option<(PathBuf, Connection)>>,
 }
 
 #[derive(Default)]
@@ -411,12 +414,22 @@ fn fail(_: impl std::fmt::Display) -> String {
     "attention_store".into()
 }
 
-fn db(app: &AppHandle) -> Result<Connection, String> {
+fn db(app: &AppHandle, kept: &mut Option<(PathBuf, Connection)>) -> Result<(), String> {
     let dir = app.path().app_data_dir().map_err(fail)?;
+    let path = dir.join("needs-attention.sqlite");
+    // Someone may delete the file by hand while the app runs.
+    if kept
+        .as_ref()
+        .is_some_and(|(open, _)| *open == path && path.exists())
+    {
+        return Ok(());
+    }
+    *kept = None;
     std::fs::create_dir_all(&dir).map_err(fail)?;
-    let c = Connection::open(dir.join("needs-attention.sqlite")).map_err(fail)?;
+    let c = Connection::open(&path).map_err(fail)?;
     initialize(&c)?;
-    Ok(c)
+    *kept = Some((path, c));
+    Ok(())
 }
 
 fn initialize(c: &Connection) -> Result<(), String> {
@@ -441,11 +454,23 @@ fn transaction<T>(
 ) -> Result<T, String> {
     let state = app.state::<AttentionState>();
     let mut runtime = crate::lock::guard(&state.gate);
-    let mut db = db(app)?;
-    let tx = db.transaction().map_err(fail)?;
-    let value = edit(&tx, &mut runtime)?;
-    tx.commit().map_err(fail)?;
-    Ok(value)
+    let mut kept = crate::lock::guard(&state.db);
+    db(app, &mut kept)?;
+    let Some((_, connection)) = kept.as_mut() else {
+        return Err("attention_store".into());
+    };
+    let done = (|| {
+        let tx = connection.transaction().map_err(fail)?;
+        let value = edit(&tx, &mut runtime)?;
+        tx.commit().map_err(fail)?;
+        Ok(value)
+    })();
+    // Start over with a new connection after any failure, as every call once
+    // did, so a damaged one cannot keep the inbox unavailable.
+    if done.is_err() {
+        *kept = None;
+    }
+    done
 }
 
 fn require_registered_account(
@@ -1193,7 +1218,8 @@ pub fn attention_suspend(window: Webview, app: AppHandle) -> Result<(), String> 
     })
 }
 
-#[tauri::command(rename_all = "snake_case")]
+// Off the main thread: this reads and may rewrite the whole inbox.
+#[tauri::command(async, rename_all = "snake_case")]
 pub fn attention_list(
     window: Webview,
     app: AppHandle,
@@ -1520,6 +1546,8 @@ fn merge_bounded(c: &mut Chat, incoming: Message, at: u64) -> bool {
     true
 }
 
+// On the main thread, so a batch cannot be applied after a later
+// `attention_suspend` or a lock and mark the account online again.
 #[tauri::command(rename_all = "snake_case")]
 pub(crate) fn attention_ingest(
     window: Webview,

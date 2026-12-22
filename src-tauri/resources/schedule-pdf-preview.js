@@ -1,10 +1,20 @@
-/* Local first-page previews. The separately bundled renderer is instantiated on demand. */
+/* Local first-page previews. The separately bundled renderer is loaded on demand. */
 (function () {
   'use strict';
   if (window.__wrSchedulePdfPreview) return;
   const MAX_FILE = 20 * 1024 * 1024;
   const MAX_OUTPUT = 256 * 1024;
   let busy = false;
+  // Rust adds the renderer to the page the first time a PDF needs it.
+  async function renderer() {
+    if (!window.__wrSchedulePdfJs) {
+      await new Promise((resolve, reject) => {
+        window.addEventListener('whatrust-pdf-ready', resolve, { once: true });
+        window.__TAURI__.core.invoke('load_pdf_preview').catch(reject);
+      });
+    }
+    return window.__wrSchedulePdfJs();
+  }
   window.__wrSchedulePdfPreview = async function (file) {
     if (!file || typeof file.arrayBuffer !== 'function' || !Number.isFinite(file.size) ||
         file.size < 5 || file.size > MAX_FILE) throw new Error('PDF preview size limit');
@@ -17,7 +27,8 @@
       if (data.byteLength > MAX_FILE || String.fromCharCode(...data.subarray(0, 5)) !== '%PDF-') {
         throw new Error('Invalid PDF');
       }
-      const pdfjs = window.__wrSchedulePdfJs();
+      const pdfjs = await renderer();
+      if (expired) throw new Error('PDF preview timed out');
       loading = pdfjs.getDocument({
         data, isEvalSupported: false, enableScripting: false, enableXfa: false,
         useWasm: false, useWorkerFetch: false, disableFontFace: true,

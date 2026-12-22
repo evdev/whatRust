@@ -576,3 +576,49 @@ await flush();
 await root.__whatrustAutoTranslateTest.processMessage(scopeMessage, chat);
 assert.equal(scopeJobs, 2, "a changed target language translates the message again");
 console.log("automatic translation controls and listener passed");
+
+// Once a chat's history has been read to its start, the regular pass reads only
+// recent messages. A full pass follows later, or when something is unfinished.
+{
+  const start = Date.now();
+  let now = start;
+  context.Date = { now: () => now };
+  let translated = [], sweepState;
+  root.__TAURI__.core.invoke = (command, args) => {
+    if (command === "auto_translate_chats") return Promise.resolve({ [chat]: { ...sweepState } });
+    if (command === "auto_translate_message") { translated.push(args.id); return Promise.resolve({ done: true, translation: null }); }
+    return Promise.resolve(null);
+  };
+  {
+    sweepState = { enabled: true, offered: true, since_ms: start - 5 * 60 * 60 * 1000, generation: 90 };
+    const at = (id, minutes, extra) => ({ id: { _serialized: `false_${chat}_SWEEP${id}` }, body: `sweep ${id}`, type: "chat", t: Math.floor((start - minutes * 60000) / 1000), ...extra });
+    history = Array.from({ length: 100 }, (_, i) => at(i, 1 + i / 2));
+    const older = Array.from({ length: 40 }, (_, i) => at(100 + i, 60 + i));
+    let pages = 0;
+    root.WPP.chat.getMessages = (_id, args) => { pages++; return Promise.resolve(args.id ? older : history); };
+    const refresh = async () => { pages = 0; await root.__whatrustAutoTranslateTest.refresh(); return pages; };
+    assert.equal(await refresh(), 2, "the first pass reads back to the activation time");
+    assert.equal(await refresh(), 1, "the next pass reads only the newest page");
+    history = [at("NEW", 0)].concat(history.slice(0, 99));
+    translated = [];
+    await refresh();
+    assert.deepEqual(translated, [`false_${chat}_SWEEPNEW`], "a new message is still picked up");
+    now = start + 11 * 60 * 1000;
+    assert.equal(await refresh(), 2, "a full pass runs again after ten minutes");
+    assert.equal(await refresh(), 1);
+    sweepState.generation = 91;
+    assert.equal(await refresh(), 2, "enabling the chat again reads all of it");
+    history = [at("VOICE", 58, { type: "ptt", body: "" })].concat(history);
+    await refresh();
+    now += 11 * 60 * 1000;
+    await refresh();
+    assert.equal(await refresh(), 1, "an old note without a transcript does not force full passes");
+    history = [at("AHEAD", -24 * 60)].concat(history);
+    await refresh();
+    history = [history[0], { ...at("AFTER", 0), t: Math.floor(now / 1000) }].concat(history.slice(1));
+    translated = [];
+    await refresh();
+    assert.ok(translated.includes(`false_${chat}_SWEEPAFTER`), "a message dated in the future does not hide newer ones");
+  }
+  console.log("automatic translation reads only recent messages between full passes");
+}

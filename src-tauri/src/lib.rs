@@ -15,6 +15,8 @@ mod badge;
 mod biometric;
 mod bookmarks;
 mod calendar_event;
+#[cfg(target_os = "macos")]
+mod capture_prompt;
 mod chat_summary;
 mod clipboard;
 #[cfg(windows)]
@@ -76,8 +78,6 @@ mod updater;
 #[cfg_attr(windows, allow(dead_code))]
 mod voice;
 mod voice_ogg;
-#[cfg(target_os = "macos")]
-mod capture_prompt;
 #[cfg(target_os = "macos")]
 mod webcrypto;
 mod window;
@@ -261,7 +261,10 @@ pub fn run() {
             return;
         }
         if webview.reload().is_ok() {
-            crate::dlog::log("webview: terminated and reloaded");
+            crate::dlog::log(&format!(
+                "webview: terminated and reloaded {}",
+                webview.label()
+            ));
         }
     });
 
@@ -308,6 +311,7 @@ pub fn run() {
             sync_status::report_sync_status,
             sync_status::gap_recovery_report,
             window::close_video_popout,
+            window::load_pdf_preview,
             media_interruption::media_interruption_event,
             commands::zoom_step,
             clipboard::paste_clipboard,
@@ -475,12 +479,14 @@ pub fn run() {
             mention::mention_media,
         ])
         .setup(move |app| {
-            // Menu-bar-only on macOS: load settings early (the rest of setup needs them
-            // below) so the Dock icon can be dropped before the app starts presenting.
-            let mut s = settings::load(app.handle());
+            // Menu-bar-only on macOS: read settings early so the Dock icon can be
+            // dropped before the app starts presenting.
             #[cfg(target_os = "macos")]
-            if s.menubar_only || s.hide_dock_icon {
-                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+            {
+                let early = settings::load(app.handle());
+                if early.menubar_only || early.hide_dock_icon {
+                    app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                }
             }
 
             let handle = app.handle();
@@ -509,6 +515,7 @@ pub fn run() {
             applock::complete_pending_reset(handle).map_err(std::io::Error::other)?;
             // A failed configuration read must not start a default account or
             // bypass a saved proxy. Keep the settings UI available for recovery.
+            let mut s;
             let settings_unavailable = match settings::load_checked(handle) {
                 Ok(current) => {
                     s = current;

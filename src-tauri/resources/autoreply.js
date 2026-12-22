@@ -902,6 +902,9 @@
 
   function paint(immediate) {
     if (!identityReady() && !storageCorrupt) { hideStandin(); return; }
+    // This only draws the pill and panel. The next tick after the page is
+    // shown catches up; replies do not depend on it.
+    if (document.hidden && !immediate) return;
     if (!open) {
       var stale = panelShadow && panelShadow.querySelector(".panel");
       if (stale) stale.remove();
@@ -1285,6 +1288,9 @@
     var main = document.getElementById("main");
     if (!main || !main.querySelectorAll) return;
     var known = standinTokens();
+    // Old marks stay while the feature is off, so only an empty list and no
+    // marks mean there is nothing to add or remove.
+    if (!Object.keys(known).length && !main.querySelectorAll("[data-wr-standin-mark]").length) return;
     var rows = main.querySelectorAll("[data-id]");
     var seen = [];
     for (var i = 0; i < rows.length; i++) {
@@ -2011,7 +2017,7 @@
     }
     document.addEventListener("pointerdown", noteMenuGesture, true);
     document.addEventListener("contextmenu", noteMenuGesture, true);
-    var observer = new MutationObserver(function (records) {
+    var observer = new (root.__wrPageObserver || MutationObserver)(function (records) {
       var main = document.getElementById("main");
       var side = document.getElementById("pane-side") || document.getElementById("side");
       if (main && !records.some(function (record) {
@@ -2035,7 +2041,7 @@
         } else if (open) syncPanel();
       }, 200);
     });
-    observer.observe(document.body, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, subtree: true, wrIgnore: ["composer"], wrVisible: true });
     window.addEventListener("resize", function () { if (open) syncPanel(); });
   }
 

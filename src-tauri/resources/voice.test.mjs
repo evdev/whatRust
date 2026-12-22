@@ -123,6 +123,12 @@ assert(api.looksLikeVoiceRow(row), "a play icon marks the row");
 assert(api.audioRetryDelay("bad_audio", 1) === 1000, "a refused note is tried again");
 assert(api.audioRetryDelay({ message: "bad_audio" }, 8) === 8000, "later refusals wait longer, up to eight seconds");
 assert(api.audioRetryDelay("bad_audio", 9) === 0, "a note that keeps failing is shown");
+{
+  let waited = 0, attempt = 1;
+  for (let delay; (delay = api.audioRetryDelay("bad_audio_refused", attempt)); attempt++) waited += delay;
+  assert(waited > 4 * 60000 && waited < 6 * 60000, "a note refused during a dictation is retried until it can finish");
+  assert(api.audioRetryDelay("bad_audio", 9) === 0, "a video that cannot be read is not downloaded for five minutes");
+}
 assert(api.audioRetryDelay("fluidvoice", 1) === 0, "a missing FluidVoice is not retried as busy");
 assert(api.audioRetryDelay("too_large", 1) === 0, "an oversized note is not retried");
 const chat = { getMessageById: function () {}, downloadMedia: function () {} };

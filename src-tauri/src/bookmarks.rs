@@ -676,7 +676,7 @@ mod tests {
     #[test]
     fn failed_bookmark_cleanup_reports_the_path_and_keeps_data() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("bookmarks/default");
+        let path = dir.path().join("bookmarks").join("default");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"saved data").unwrap();
         let error = delete_account_data(dir.path(), "default").unwrap_err();

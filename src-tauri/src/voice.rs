@@ -277,7 +277,7 @@ pub fn voice_transcript_text(
 }
 
 /// Read an existing note without starting a transcription or provider request.
-#[tauri::command]
+#[tauri::command(async)]
 pub fn voice_saved_view(
     window: Webview,
     app: AppHandle,
@@ -582,7 +582,7 @@ pub fn auto_translate_state(
     transcript_store::auto_translate_chat(&transcripts_dir(&app)?, &account, &chat_id)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn auto_translate_chats(
     window: Webview,
     app: AppHandle,
@@ -1158,12 +1158,12 @@ pub async fn geniex_download(window: Webview, app: AppHandle) -> Result<(), Stri
         if crate::cohere_asr::configured(&app) {
             return Err("cohere_configured".into());
         }
-        return tauri::async_runtime::spawn_blocking(|| {
+        tauri::async_runtime::spawn_blocking(|| {
             let _guard = transcription_setup_guard()?;
             crate::geniex::download_model().map_err(str::to_string)
         })
         .await
-        .map_err(|_| "geniex_download".to_string())?;
+        .map_err(|_| "geniex_download".to_string())?
     }
     #[cfg(not(all(windows, target_arch = "aarch64")))]
     {
@@ -2373,7 +2373,9 @@ fn fluid_transcribe(port: u16, audio: &[u8], filename: &str) -> Result<String, &
                         crate::dlog::log("voice: fluidvoice busy, retrying");
                         std::thread::sleep(delay);
                     }
-                    None => return Err("bad_audio"),
+                    // Its own code, so the page can wait out a dictation without
+                    // also waiting on media that can never be read.
+                    None => return Err("bad_audio_refused"),
                 }
             }
             result => return result,

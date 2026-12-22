@@ -187,26 +187,20 @@
     var app = doc.getElementById("app") || doc.body;
     if (!app) return null;
     var seen = [];
-    function add(el) {
-      if (!el || seen.indexOf(el) !== -1) return;
-      seen.push(el);
-    }
-    walk(app, function (node) {
-      // WhatsApp has also rendered the navigation rail as nested divs and
-      // asides. Use its geometry below instead of relying on its tag name.
-      if (!hasId(node, "main") && !hasId(node, "side") && !hasId(node, "pane-side")) add(node);
-    });
-    var kids = app.children || [];
-    for (var i = 0; i < kids.length; i++) {
-      add(kids[i]);
-      var grand = kids[i].children || [];
-      for (var j = 0; j < grand.length && j < 8; j++) add(grand[j]);
-    }
+    // WhatsApp has also rendered the navigation rail as nested divs and
+    // asides. Use its geometry below instead of relying on its tag name. The
+    // rail is never inside the conversation or the chat list, and those hold
+    // most of the page, so do not walk into them.
+    (function collect(node) {
+      if (node.id === "main" || node.id === "side" || node.id === "pane-side") return;
+      seen.push(node);
+      var kids = node.children || [];
+      for (var i = 0; i < kids.length; i++) collect(kids[i]);
+    })(app);
     var best = null;
     var bestScore = -1;
     for (var n = 0; n < seen.length; n++) {
       var el = seen[n];
-      if (el.id === "main" || hasId(el, "main") || hasId(el, "pane-side") || hasId(el, "side")) continue;
       var rect = rectOf(el);
       if (!rect || rect.width < 40 || rect.width > 96 || rect.height < 200 || rect.width * 3 > rect.height) continue;
       var buttons = collectButtons(el);
@@ -3680,13 +3674,10 @@
   function openChatId() {
     var chat = activeChatModel();
     var modelId = chat ? widText(chat.id) : "";
-    var header = null;
+    var known = normalizeChatId(modelId);
+    if (known) return known;
     var main = document.getElementById("main");
-    if (main) {
-      walk(main, function (node) {
-        if (!header && tagIs(node, "header")) header = node;
-      });
-    }
+    var header = main && main.querySelector ? main.querySelector("header") : null;
     var side = document.getElementById("pane-side") || document.getElementById("side");
     var selected = side && side.querySelector ? side.querySelector('[aria-selected="true"]') : null;
     return chooseOpenChat(modelId, header, selected);
@@ -3710,6 +3701,21 @@
       if (!fallback) fallback = msg;
     }
     return fallback;
+  }
+
+  // `loadedMessage` for many rows at once: the first loaded message per token.
+  function loadedMessagesByToken() {
+    var found = new Map();
+    var chat = activeChatModel();
+    var list = modelList(chat && chat.msgs);
+    for (var i = 0; i < list.length; i++) {
+      var id = list[i] && list[i].id;
+      [id && typeof id.id === "string" ? id.id : "", serializedOf(id)].forEach(function (text) {
+        var token = tokenBase(text);
+        if (token && !found.has(token)) found.set(token, list[i]);
+      });
+    }
+    return found;
   }
 
   function applyWppMessage(extract, msg) {
@@ -3934,6 +3940,8 @@
   var inlineSummaryFailures = 0;
   var translationChat = "";
   var translationCache = Object.create(null);
+  var translationRetryAt = 0;
+  var translationFailures = 0;
   var translationPending = Object.create(null);
   var replacementPreference = false;
   var replacementPrefsReady = false;
@@ -4219,9 +4227,12 @@
     if (translationChat !== chat) {
       translationChat = chat;
       translationCache = Object.create(null);
+      translationFailures = 0;
+      translationRetryAt = 0;
     }
     var cache = translationCache;
     var rows = main.querySelectorAll("[data-id]");
+    var loaded = null;
     var ids = [];
     for (var i = 0; i < rows.length; i++) {
       var id = attr(rows[i], "data-id");
@@ -4244,7 +4255,8 @@
       if (typeof root.__whatrustPruneVoiceRow === "function") root.__whatrustPruneVoiceRow(rows[i]);
       var storedVisitKey = replacementVisit + "\n" + token;
       if (replacementEnabled && rows[i]._wrStoredVoiceVisit !== storedVisitKey) {
-        var voiceModel = loadedMessage(token);
+        if (!loaded) loaded = loadedMessagesByToken();
+        var voiceModel = loaded.get(tokenBase(token));
         var voiceKind = voiceModel && (voiceModel.type || (voiceModel.attributes && voiceModel.attributes.type));
         if (!voiceKind && rows[i].querySelector && rows[i].querySelector('[data-wr-voice], [data-icon="audio-play"], [data-testid="audio-player"]')) voiceKind = "audio";
         if ((voiceKind === "ptt" || voiceKind === "audio") && typeof root.__whatrustShowStoredVoice === "function") {
@@ -4255,11 +4267,13 @@
       }
       if (translationPending[chat + "\n" + token]) continue;
       if (typeof cache[token] === "string") paintTranslation(rows[i], chat, token, cache[token], false);
-      else if (!(token in cache) && ids.length < 200) { cache[token] = null; ids.push(translationRowId(rows[i], chat)); }
+      else if (!(token in cache) && ids.length < 200 && Date.now() >= translationRetryAt) { cache[token] = null; ids.push(translationRowId(rows[i], chat)); }
     }
     if (!ids.length) return;
     invoke("message_translations", { chatId: chat, ids: ids }).then(function (found) {
       if (cache !== translationCache || chat !== translationChat) return;
+      translationFailures = 0;
+      translationRetryAt = 0;
       Object.keys(found || {}).forEach(function (token) {
         if (cache[token] === null && !translationPending[chat + "\n" + token]) cache[token] = found[token];
       });
@@ -4267,6 +4281,11 @@
     }).catch(function () {
       if (cache !== translationCache || chat !== translationChat) return;
       ids.forEach(function (id) { var token = messageToken(id); if (cache[token] === null) delete cache[token]; });
+      // Without a pause a failing lookup is repeated on every repaint.
+      translationFailures += 1;
+      var delay = Math.min(30000, 5000 * translationFailures);
+      translationRetryAt = Date.now() + delay;
+      if (translationFailures <= 3) setTimeout(schedule, delay);
     });
   }
 
@@ -5393,7 +5412,7 @@
 
   function arm() {
     if (!document.documentElement) return;
-    new MutationObserver(function (records) {
+    new (root.__wrPageObserver || MutationObserver)(function (records) {
       // Group/contact info has its own scrolling and virtualized contents;
       // updates there cannot move the rail or change conversation markers.
       var info = '[data-testid="chat-info-drawer"],[aria-label="Group info" i],[aria-label="Contact info" i],[aria-label="Dados do grupo" i],[aria-label="Dados do contato" i],[aria-label="Informações do grupo" i],[aria-label="Informações do contato" i]';
@@ -5401,7 +5420,7 @@
         var target = record.target.nodeType === 1 ? record.target : record.target.parentElement;
         return !target || !target.closest || !target.closest(info);
       })) schedule();
-    }).observe(document.documentElement, { childList: true, characterData: true, subtree: true });
+    }).observe(document.documentElement, { childList: true, characterData: true, subtree: true, wrIgnore: ["composer", "chats"], wrVisible: true });
     document.addEventListener("scroll", function (event) {
       if (activeTranslationPopover && !activeTranslationPopover.contains(event.target)) closeTranslationPopover();
       var menu = pending && locateMenu();

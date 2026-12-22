@@ -609,10 +609,14 @@
   // FluidVoice answers 400 while its decoder is busy or still loading. The same
   // bytes succeed a moment later, so keep the row loading and try again.
   // `attempt` is how many refusals this note has seen. Zero means show the error.
+  // `bad_audio_refused` comes from FluidVoice itself, which also refuses for as
+  // long as someone is dictating. Try those for about five minutes in all.
+  var BUSY_RETRY_MS = [15000, 30000, 30000, 60000, 60000, 60000];
   function audioRetryDelay(notice, attempt) {
     var text = String(notice && notice.message ? notice.message : notice || "");
     if (text.indexOf("bad_audio") === -1) return 0;
-    if (attempt < 1 || attempt > 8) return 0;
+    if (attempt < 1) return 0;
+    if (attempt > 8) return text.indexOf("bad_audio_refused") !== -1 && BUSY_RETRY_MS[attempt - 9] || 0;
     return Math.min(8000, attempt * 1000);
   }
 
@@ -1245,7 +1249,8 @@
     var failed = { id: id, status: "error", notice: notice };
     if (media) failed.media = media;
     known[id] = failed;
-    crumb(media === "video" ? "video: fail" : "voice: fail");
+    // Only our own short codes are logged; other errors may quote the page.
+    crumb((media === "video" ? "video: fail " : "voice: fail ") + (/^[a-z_]{1,40}$/.test(notice) ? notice : "other"));
     paint(id);
   }
 
@@ -1529,7 +1534,7 @@
     var rows = main.querySelectorAll("[data-id]");
     if (prefs.enabled) {
       for (var i = 0; i < rows.length; i++) {
-        if (!looksLikeVoiceRow(rows[i]) || !intersectsViewport(rows[i])) continue;
+        if (!intersectsViewport(rows[i]) || !looksLikeVoiceRow(rows[i])) continue;
         var id = messageIdOf(rows[i]);
         if (!isMessageId(id)) continue;
         id = resolveVoiceId(id);
@@ -1553,7 +1558,7 @@
     if (prefs.video) {
       for (var v = 0; v < rows.length; v++) {
         var videoId = rows[v].getAttribute("data-id");
-        if (!isMessageId(videoId) || !mayContainVideo(rows[v]) || !intersectsViewport(rows[v])) continue;
+        if (!isMessageId(videoId) || !intersectsViewport(rows[v]) || !mayContainVideo(rows[v])) continue;
         videoId = resolveVoiceId(videoId);
         setAnchor(videoId, rows[v]);
         noteChat(videoId);
@@ -1563,7 +1568,7 @@
       // a data-id attribute, as with voice messages above.
       var videoRows = main.querySelectorAll('[data-testid="msg-container"]');
       for (var vr = 0; vr < videoRows.length; vr++) {
-        if (!mayContainVideo(videoRows[vr]) || !intersectsViewport(videoRows[vr])) continue;
+        if (!intersectsViewport(videoRows[vr]) || !mayContainVideo(videoRows[vr])) continue;
         var fallbackId = messageIdOf(videoRows[vr]);
         if (!isMessageId(fallbackId)) continue;
         fallbackId = resolveVoiceId(fallbackId);
@@ -1619,13 +1624,13 @@
   function arm() {
     if (armed) return true;
     if (!root.document || !root.document.documentElement) return false;
-    new MutationObserver(function (records) {
+    new (root.__wrPageObserver || MutationObserver)(function (records) {
       var main = root.document.getElementById("main");
       if (!main || records.some(function (record) {
         var target = record.target;
         return target === main || main.contains(target) || (target.contains && target.contains(main));
       })) schedule();
-    }).observe(root.document.documentElement, { childList: true, subtree: true });
+    }).observe(root.document.documentElement, { childList: true, subtree: true, wrIgnore: ["composer", "chats"] });
     if (root.document.addEventListener) {
       root.document.addEventListener("pointerdown", noteMenuGesture, true);
       root.document.addEventListener("contextmenu", noteMenuGesture, true);

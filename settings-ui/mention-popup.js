@@ -144,19 +144,15 @@ async function load() {
       row.appendChild(image);
     }
     const text = document.createElement("span");
-    text.textContent = item.body || (item.voice ? "Voice message" : item.video ? "Video" : item.preview ? "" : "New message");
+    text.textContent = item.body || (item.voice || item.preview ? "" : item.video ? "Video" : "New message");
     row.appendChild(text);
+    if (item.voice || item.video) row.appendChild(earlierPlayer(item));
+    if (item.voice) row.appendChild(earlierTranscript(item));
     const select = document.createElement("button");
     select.type = "button";
     select.className = "select-message";
-    select.textContent = item.voice || item.video ? "Play or reply" : "Select to reply";
-    select.addEventListener("click", async () => {
-      voiceGeneration += 1;
-      heardStarting = false;
-      voiceContinuing = false;
-      try { await invoke("mention_select", { msgId: item.msg_id }); await load(); }
-      catch (error) { showError(String(error)); }
-    });
+    select.textContent = item.voice || item.video ? "Reply" : "Select to reply";
+    select.addEventListener("click", () => selectMessage(item.msg_id));
     row.appendChild(select);
     (item.later ? laterHistory : history).appendChild(row);
   }
@@ -192,6 +188,86 @@ async function load() {
   }
   schedulePopupResize();
   return true;
+}
+
+async function selectMessage(msgId) {
+  voiceGeneration += 1;
+  heardStarting = false;
+  voiceContinuing = false;
+  try {
+    await invoke("mention_select", { msgId });
+    await load();
+    return currentMessage === msgId;
+  } catch (error) {
+    showError(String(error));
+    return false;
+  }
+}
+
+// A recording that is not the selected message keeps its own play button. One
+// press selects it and starts it in the full player, which takes its place.
+function earlierPlayer(item) {
+  const player = document.createElement("div");
+  player.className = "earlier-player";
+  const play = document.createElement("button");
+  play.type = "button";
+  play.className = "round-play";
+  play.setAttribute("aria-label", item.voice ? "Play the voice note" : "Play video");
+  play.appendChild(document.querySelector("#heard-play .icon-play").cloneNode(true));
+  play.addEventListener("click", async () => {
+    play.disabled = true;
+    if (await selectMessage(item.msg_id)) {
+      if (item.voice) await playHeard(false);
+      else await loadIncomingVideo(true);
+    }
+    play.disabled = false;
+  });
+  player.appendChild(play);
+  const length = document.createElement("span");
+  length.className = "earlier-length";
+  length.textContent = item.seconds ? clockText(item.seconds) : "";
+  player.appendChild(length);
+  return player;
+}
+
+// Rows are rebuilt whenever a message arrives, so finished text is kept.
+const earlierTranscripts = new Map();
+function earlierTranscript(item) {
+  const node = document.createElement("p");
+  node.className = "earlier-transcript";
+  node.textContent = earlierTranscripts.get(item.msg_id) || "";
+  node.hidden = !node.textContent;
+  // The row joins the page after this returns.
+  if (node.hidden) setTimeout(() => watchEarlierTranscript(item.msg_id, node, 0), 0);
+  return node;
+}
+
+async function watchEarlierTranscript(msgId, node, tries) {
+  if (!node.isConnected) return;
+  let view = null;
+  try { view = await invoke("mention_transcript", { msgId }); } catch {}
+  if (!node.isConnected || view?.status === "disabled") return;
+  if (view?.status !== "ready") {
+    setTimeout(() => watchEarlierTranscript(msgId, node, tries + 1), view && tries < 20 ? 2000 : 15000);
+    return;
+  }
+  const text = transcriptText(view);
+  earlierTranscripts.set(msgId, text);
+  const content = document.querySelector(".message-content");
+  const atNote = pendingVoiceReveal !== null && Math.abs(content.scrollTop - pendingVoiceReveal) < 1;
+  const before = content.scrollHeight;
+  node.textContent = text;
+  node.hidden = false;
+  // Text added above must not push what is being read out of view.
+  if (atNote) pendingVoiceReveal = revealSelectedVoice();
+  else if (content.scrollTop > 0 && node.closest("#history")) content.scrollTop += content.scrollHeight - before;
+  schedulePopupResize();
+}
+
+function transcriptText(view) {
+  const text = String(view.text || "").trim();
+  const translation = String(view.translation || "").trim();
+  return text ? (translation ? text + "\n" + translation : text) : "No speech recognized.";
 }
 
 window.__whatrustRefreshMention = () => load().catch((error) => showError(String(error)));
@@ -277,12 +353,7 @@ async function watchTranscript(watchId) {
     return;
   }
   if (view.status === "ready") {
-    const text = String(view.text || "").trim();
-    const translation = String(view.translation || "").trim();
-    setTranscript(
-      text ? (translation ? text + "\n" + translation : text) : "No speech recognized.",
-      false,
-    );
+    setTranscript(transcriptText(view), false);
     return;
   }
   // Keep looking while the popup is open: long notes can take more than 40

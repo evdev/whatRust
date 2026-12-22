@@ -575,8 +575,8 @@
   // WhatsApp repeats a message id on nested wrappers and on hidden copies.
   // The mark has to sit on the visible inner row; the outer copy is covered
   // after the conversation is opened again.
-  function messageRows(item) {
-    const matches = rows().filter(function (row) { return matchesMessage(item, row.getAttribute("data-id")); });
+  function messageRows(item, among) {
+    const matches = (among || rows()).filter(function (row) { return matchesMessage(item, row.getAttribute("data-id")); });
     const leaves = matches.filter(function (row) {
       return !matches.some(function (other) { return other !== row && row.contains(other); });
     });
@@ -732,7 +732,14 @@
     if (valid && root.__whatrustPageBusy && root.__whatrustPageBusy()) { schedulePaint(); return; }
     const byToken = new Map((valid ? entries : []).map(function (item) { return [item.msg_token, item]; }));
     const places = new Map();
-    if (valid) entries.forEach(function (item) { places.set(item.msg_token, messageRows(item)); });
+    if (valid && entries.length) {
+      const byRowToken = new Map();
+      rows().forEach(function (row) {
+        const id = token(row.getAttribute("data-id"));
+        if (byRowToken.has(id)) byRowToken.get(id).push(row); else byRowToken.set(id, [row]);
+      });
+      entries.forEach(function (item) { places.set(item.msg_token, messageRows(item, byRowToken.get(item.msg_token) || [])); });
+    }
     main.querySelectorAll("[data-wr-bookmark-card]").forEach(function (card) {
       const parent = card.parentElement;
       const item = byToken.get(card.getAttribute("data-wr-bookmark-card"));
@@ -954,6 +961,9 @@
     if (typeof previousRelang === "function") previousRelang();
     schedulePaint();
   };
-  if (typeof MutationObserver === "function") new MutationObserver(schedulePaint).observe(doc.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-id"] });
+  const Observer = root.__wrPageObserver || (typeof MutationObserver === "function" && MutationObserver);
+  // This can run before <html> exists, and observing a missing node throws,
+  // which would also skip the timer below.
+  if (typeof Observer === "function") new Observer(schedulePaint).observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ["data-id"], wrIgnore: ["composer", "chats"], wrVisible: true });
   setInterval(watch, 1000); watch();
 })(window);

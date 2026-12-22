@@ -117,3 +117,28 @@ test('real Edge renders locally with workers, network, fonts, and document scrip
       } catch (_) {}
     }
   });
+
+test('the renderer is requested once, on the first PDF', async () => {
+  const calls = [], listeners = {};
+  const window = {
+    addEventListener(name, fn) { listeners[name] = fn; },
+    __TAURI__: { core: { async invoke(command) {
+      calls.push(command);
+      window.__wrSchedulePdfJs = () => ({ getDocument: () => ({ promise: Promise.reject(new Error('opened')), async destroy() {} }) });
+      listeners['whatrust-pdf-ready']();
+    } } },
+  };
+  vm.runInNewContext(source, { window, setTimeout, clearTimeout, Uint8Array });
+  const file = { size: 5, async arrayBuffer() { return new TextEncoder().encode('%PDF-').buffer; } };
+  await assert.rejects(window.__wrSchedulePdfPreview(file), /opened/);
+  await assert.rejects(window.__wrSchedulePdfPreview(file), /opened/);
+  assert.deepEqual(calls, ['load_pdf_preview']);
+});
+
+test('a refused renderer releases the queue', async () => {
+  const window = { addEventListener() {}, __TAURI__: { core: { invoke: async () => { throw new Error('locked'); } } } };
+  vm.runInNewContext(source, { window, setTimeout, clearTimeout, Uint8Array });
+  const file = { size: 5, async arrayBuffer() { return new TextEncoder().encode('%PDF-').buffer; } };
+  await assert.rejects(window.__wrSchedulePdfPreview(file), /locked/);
+  await assert.rejects(window.__wrSchedulePdfPreview(file), /locked/);
+});

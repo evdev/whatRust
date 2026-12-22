@@ -35,7 +35,7 @@
   }
   function drawerMayHaveClosed(drawer, records) {
     return !drawer || !drawer.isConnected || records.some(function (record) {
-      return (record.type === "attributes" && record.target.contains(drawer)) ||
+      return record.wrCatchUp || (record.type === "attributes" && record.target.contains(drawer)) ||
         (record.target === drawer && !drawer.matches(INFO_DRAWER));
     });
   }
@@ -1020,10 +1020,10 @@
   };
   function ready() {
     if (!doc.body) return;
-    new MutationObserver(function (records) {
+    new (root.__wrPageObserver || MutationObserver)(function (records) {
       // With the button already hidden, work only when the drawer can close.
       if (drawerMayHaveClosed(infoDrawer, records)) scheduleMount();
-    }).observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "contenteditable", "data-icon", "hidden", "data-testid"] });
+    }).observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "contenteditable", "data-icon", "hidden", "data-testid"], wrIgnore: ["chats", "messages"], wrVisible: true });
     root.addEventListener("resize", scheduleMount);
     doc.addEventListener("scroll", function (event) {
       var target = event.target;

@@ -82,6 +82,7 @@
     "allow-schedule-stage-begin",
     "allow-schedule-stage-chunk",
     "allow-schedule-stage-discard",
+    "allow-load-pdf-preview",
     "allow-schedule-report",
     "allow-schedule-delivery-chunk",
     "allow-schedule-delivery-prepare",

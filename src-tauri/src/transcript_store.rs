@@ -222,7 +222,125 @@ fn legacy_path(dir: &Path) -> PathBuf {
     dir.join(LEGACY_DB)
 }
 
-fn open_path(path: &Path) -> Result<Connection, String> {
+/// Idle connections, one per database, so a lookup does not open the file and
+/// check its schema again. A caller owns its connection until it drops it;
+/// callers that overlap open their own.
+#[derive(Default)]
+struct Pool {
+    idle: Vec<(PathBuf, FileId, Connection)>,
+    /// Raised by `close_idle`. A connection handed out earlier is then closed
+    /// instead of returned, so it cannot outlive its deleted file.
+    epoch: u64,
+}
+
+const MAX_IDLE: usize = 4;
+static POOL: Mutex<Pool> = Mutex::new(Pool {
+    idle: Vec::new(),
+    epoch: 0,
+});
+
+fn pool() -> std::sync::MutexGuard<'static, Pool> {
+    POOL.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+type FileId = (u64, u64);
+
+/// Tells a recreated file from the one a connection has open. Windows does not
+/// let an open database be replaced, so existing is enough there.
+fn file_id(path: &Path) -> Option<FileId> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        Some((0, 0))
+    }
+}
+
+/// Close every idle connection before files are deleted.
+fn close_idle() {
+    let mut pool = pool();
+    pool.epoch = pool.epoch.wrapping_add(1);
+    pool.idle.clear();
+}
+
+struct Pooled {
+    conn: Option<Connection>,
+    path: PathBuf,
+    file: Option<FileId>,
+    epoch: u64,
+}
+
+impl Pooled {
+    /// Close this connection when it is dropped. For callers that attach
+    /// another database to it.
+    fn retire(&mut self) {
+        self.file = None;
+    }
+}
+
+impl std::ops::Deref for Pooled {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        self.conn.as_ref().expect("connection is held until drop")
+    }
+}
+
+impl std::ops::DerefMut for Pooled {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn.as_mut().expect("connection is held until drop")
+    }
+}
+
+impl Drop for Pooled {
+    fn drop(&mut self) {
+        let (Some(conn), Some(file)) = (self.conn.take(), self.file) else {
+            return;
+        };
+        let mut pool = pool();
+        if pool.epoch != self.epoch
+            || !conn.is_autocommit()
+            || pool.idle.iter().any(|(path, _, _)| *path == self.path)
+        {
+            return;
+        }
+        if pool.idle.len() >= MAX_IDLE {
+            pool.idle.remove(0);
+        }
+        pool.idle.push((std::mem::take(&mut self.path), file, conn));
+    }
+}
+
+fn open_path(path: &Path) -> Result<Pooled, String> {
+    let (idle, epoch) = {
+        let mut pool = pool();
+        let at = pool.idle.iter().position(|(kept, _, _)| kept == path);
+        (at.map(|at| pool.idle.remove(at)), pool.epoch)
+    };
+    if let Some((path, file, conn)) = idle {
+        if file_id(&path) == Some(file) {
+            return Ok(Pooled {
+                conn: Some(conn),
+                path,
+                file: Some(file),
+                epoch,
+            });
+        }
+    }
+    let conn = open_new(path)?;
+    Ok(Pooled {
+        conn: Some(conn),
+        path: path.to_path_buf(),
+        file: file_id(path),
+        epoch,
+    })
+}
+
+fn open_new(path: &Path) -> Result<Connection, String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|err| err.to_string())?;
     }
@@ -274,7 +392,7 @@ fn migrate_note_keys(conn: &mut Connection) -> Result<(), String> {
     tx.commit().map_err(|err| err.to_string())
 }
 
-fn open_account(dir: &Path, account: &str) -> Result<Connection, String> {
+fn open_account(dir: &Path, account: &str) -> Result<Pooled, String> {
     open_path(&db_path(dir, account)?)
 }
 
@@ -445,7 +563,8 @@ pub fn load(dir: &Path, account: &str, id: &str) -> Result<Option<Note>, String>
     if !path.exists() {
         return Ok(None);
     }
-    load_conn(&open_path(&path)?, id)
+    let conn = open_path(&path)?;
+    load_conn(&conn, id)
 }
 
 fn adopt(conn: &Connection, legacy: &Path, id: &str) -> Result<Option<Note>, String> {
@@ -517,8 +636,13 @@ pub fn read(dir: &Path, account: &str, id: &str) -> Result<Option<Note>, String>
     if account.contains('~') {
         return Ok(None);
     }
-    let conn = open_account(dir, account)?;
-    adopt(&conn, &legacy_path(dir), id)
+    let legacy = legacy_path(dir);
+    if !legacy.exists() {
+        return Ok(None);
+    }
+    let mut conn = open_account(dir, account)?;
+    conn.retire();
+    adopt(&conn, &legacy, id)
 }
 
 pub fn claim(
@@ -1087,7 +1211,8 @@ fn take_legacy_chats(dir: &Path, account: &str, chats: &[String]) -> Result<(), 
         return Ok(());
     }
     drop(open_path(&legacy)?);
-    let conn = open_account(dir, account)?;
+    let mut conn = open_account(dir, account)?;
+    conn.retire();
     conn.execute(
         "ATTACH DATABASE ?1 AS legacy",
         [legacy.to_string_lossy().as_ref()],
@@ -1273,6 +1398,8 @@ fn remove_account_with(
         return Err("bad_account".into());
     }
     let _guard = OWNER_GATE.lock().unwrap_or_else(|err| err.into_inner());
+    // Windows refuses to delete a database that is open.
+    close_idle();
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -1406,6 +1533,42 @@ pub fn import_legacy(dir: &Path, json_path: &Path, marker: &Path) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connections_are_reused_but_never_outlive_a_deleted_database() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_path_buf();
+        let path = db_path(&dir, "default").unwrap();
+        let idle = |path: &Path| pool().idle.iter().any(|(kept, _, _)| kept == path);
+        let first = open_account(&dir, "default").unwrap();
+        first
+            .execute("CREATE TEMP TABLE same_connection (x)", [])
+            .unwrap();
+        // An overlapping caller gets its own connection.
+        let second = open_account(&dir, "default").unwrap();
+        assert!(second.prepare("SELECT x FROM same_connection").is_err());
+        drop(first);
+        drop(second);
+        // Another test may delete an account and close every idle connection.
+        if idle(&path) {
+            drop(open_account(&dir, "default").unwrap());
+        }
+        let held = open_account(&dir, "default").unwrap();
+        remove_account(&dir, "default").ok();
+        drop(held);
+        assert!(
+            !idle(&path),
+            "a connection from before the removal is closed"
+        );
+        remove_account(&dir, "default").unwrap();
+        assert!(!path.exists());
+        let fresh = open_account(&dir, "default").unwrap();
+        assert!(path.exists());
+        let notes: i64 = fresh
+            .query_row("SELECT count(*) FROM note", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(notes, 0);
+    }
 
     #[test]
     fn profile_storage_keeps_legacy_data_with_its_first_login() {

@@ -244,7 +244,7 @@ pub fn load_checked(app: &AppHandle) -> Result<AccountsFile, String> {
 
 fn load_at(path: &std::path::Path) -> std::io::Result<AccountsFile> {
     use crate::jsonfile::Loaded;
-    match crate::jsonfile::read::<AccountsFile>(path) {
+    match crate::jsonfile::read_cached::<AccountsFile>(path) {
         Loaded::Ok(f) | Loaded::Recovered(f) => Ok(ensure_account(f)),
         Loaded::Missing => Ok(AccountsFile::default()),
         Loaded::Corrupt => {

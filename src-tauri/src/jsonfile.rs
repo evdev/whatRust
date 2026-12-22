@@ -6,9 +6,13 @@
 //! target. `read` falls back to that `.bak` when the main file does not parse.
 
 use serde::{de::DeserializeOwned, Serialize};
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime};
 
 /// Outcome of reading a JSON file.
 #[derive(Debug, PartialEq)]
@@ -56,6 +60,78 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Loaded<T> {
     }
 }
 
+/// Identifies one version of a file. `write_atomic` renames a new file into
+/// place, so every save also changes the inode on Unix.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp {
+    modified: SystemTime,
+    len: u64,
+    file: (u64, u64),
+}
+
+impl Stamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        #[cfg(not(unix))]
+        let file = (0, 0);
+        Some(Self {
+            modified: meta.modified().ok()?,
+            len: meta.len(),
+            file,
+        })
+    }
+
+    /// A file changed this recently could change again without a new
+    /// timestamp on a coarse clock, so it is read again instead of kept.
+    fn settled(&self) -> bool {
+        SystemTime::now()
+            .duration_since(self.modified)
+            .is_ok_and(|age| age > Duration::from_secs(2))
+    }
+}
+
+type Cached = (Stamp, Box<dyn Any + Send>);
+type Cache = HashMap<(PathBuf, TypeId), Cached>;
+static CACHE: LazyLock<Mutex<Cache>> = LazyLock::new(Mutex::default);
+
+fn cache() -> MutexGuard<'static, Cache> {
+    CACHE.lock().unwrap_or_else(|err| err.into_inner())
+}
+
+/// [`read`] for small files that are asked for all the time. An unchanged file
+/// is not parsed again. Only a good read is kept, so a missing, recovered or
+/// corrupt file takes the same path as before on every call.
+pub fn read_cached<T: DeserializeOwned + Clone + Send + 'static>(path: &Path) -> Loaded<T> {
+    let key = (path.to_path_buf(), TypeId::of::<T>());
+    // Taken before the read: if a save lands in between, the older stamp makes
+    // the next call read again.
+    let stamp = Stamp::of(path);
+    if let Some(stamp) = stamp {
+        if let Some((kept, value)) = cache().get(&key) {
+            if *kept == stamp {
+                if let Some(value) = value.downcast_ref::<T>() {
+                    return Loaded::Ok(value.clone());
+                }
+            }
+        }
+    }
+    let loaded = read::<T>(path);
+    match (&loaded, stamp) {
+        (Loaded::Ok(value), Some(stamp)) if stamp.settled() => {
+            cache().insert(key, (stamp, Box::new(value.clone())));
+        }
+        _ => {
+            cache().remove(&key);
+        }
+    }
+    loaded
+}
+
 /// Files written next to `path` that a factory reset must remove as well.
 pub fn sidecar_paths(path: &Path) -> Vec<PathBuf> {
     vec![
@@ -94,6 +170,7 @@ fn write_atomic_checked(
         }
         std::fs::rename(&tmp, path)
     })();
+    cache().retain(|(kept, _), _| kept != path);
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
@@ -120,7 +197,7 @@ mod tests {
     use super::*;
     use serde::Deserialize;
 
-    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
     struct V {
         n: u32,
     }
@@ -131,6 +208,47 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("f.json")
+    }
+
+    fn age(path: &Path, seconds: u64) {
+        let then = SystemTime::now() - Duration::from_secs(seconds);
+        let file = std::fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(then).unwrap();
+    }
+
+    fn kept(path: &Path) -> bool {
+        cache().contains_key(&(path.to_path_buf(), TypeId::of::<V>()))
+    }
+
+    #[test]
+    fn cached_reads_follow_saves_and_outside_edits() {
+        let p = scratch("cache");
+        assert_eq!(read_cached::<V>(&p), Loaded::Missing);
+        save(&p, &V { n: 1 }).unwrap();
+        assert_eq!(read_cached::<V>(&p), Loaded::Ok(V { n: 1 }));
+        assert!(!kept(&p), "a file that just changed is not kept");
+        age(&p, 60);
+        assert_eq!(read_cached::<V>(&p), Loaded::Ok(V { n: 1 }));
+        assert!(kept(&p));
+        save(&p, &V { n: 2 }).unwrap();
+        assert_eq!(read_cached::<V>(&p), Loaded::Ok(V { n: 2 }));
+        age(&p, 60);
+        assert_eq!(read_cached::<V>(&p), Loaded::Ok(V { n: 2 }));
+        std::fs::write(&p, br#"{"n":3}"#).unwrap();
+        assert_eq!(read_cached::<V>(&p), Loaded::Ok(V { n: 3 }));
+    }
+
+    #[test]
+    fn cached_reads_never_hide_a_missing_or_corrupt_file() {
+        let p = scratch("cache-bad");
+        save(&p, &V { n: 1 }).unwrap();
+        age(&p, 60);
+        assert_eq!(read_cached::<V>(&p), Loaded::Ok(V { n: 1 }));
+        std::fs::write(&p, b"not json").unwrap();
+        assert_eq!(read_cached::<V>(&p), Loaded::Corrupt);
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(read_cached::<V>(&p), Loaded::Missing);
+        assert!(!kept(&p));
     }
 
     #[test]

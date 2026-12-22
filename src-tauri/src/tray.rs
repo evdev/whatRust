@@ -16,6 +16,7 @@ pub fn badge_state(count: u32) -> BadgeState {
 use crate::accounts::{self, UnreadMap};
 use crate::i18n::{tr, trf};
 use crate::sync_status::SyncStatus;
+use std::sync::Mutex;
 use tauri::{
     image::Image,
     menu::{MenuBuilder, MenuItemBuilder},
@@ -159,6 +160,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
             }
         })
         .build(app)?;
+    crate::lock::guard(&SHOWN_MENU).entries = None;
     sync_left_click(app);
     Ok(())
 }
@@ -190,68 +192,97 @@ fn rebuild_menu_on_tray_thread(app: &AppHandle) {
     let mut accts = f.accounts.clone();
     accts.sort_by_key(|a| a.order);
 
-    let needs_reconnect = crate::sync_status::status(app) != SyncStatus::Online;
-    let mut builder = MenuBuilder::new(app);
-    if needs_reconnect {
-        let Ok(reconnect) = MenuItemBuilder::with_id("reconnect", tr("Reconectar")).build(app)
-        else {
-            return;
-        };
-        builder = builder.item(&reconnect).separator();
-    }
-    for a in &accts {
+    let accounts = accts.into_iter().map(|a| {
         let unread = crate::unread::visible(counts.get(&a.id).copied().unwrap_or(0));
         let label = if unread > 0 {
             format!("{} ({})", a.name, unread)
         } else {
-            a.name.clone()
+            a.name
         };
-        let item = match MenuItemBuilder::with_id(format!("acct:{}", a.id), label).build(app) {
-            Ok(i) => i,
-            Err(_) => return,
+        (format!("acct:{}", a.id), label)
+    });
+    let entries = menu_entries(
+        crate::sync_status::status(app) != SyncStatus::Online,
+        accounts,
+        crate::update_service::available_version().as_deref(),
+        lock_active,
+    );
+    // Every unread change asks for a rebuild, and most of them change nothing
+    // here. Replacing the menu also closes it if it is open.
+    // The lock is not held while the menu is built: that may wait for the main
+    // thread, which can be waiting here.
+    let turn = {
+        let mut shown = crate::lock::guard(&SHOWN_MENU);
+        if shown.entries.as_ref() == Some(&entries) {
+            return;
+        }
+        shown.entries = None;
+        shown.turn = shown.turn.wrapping_add(1);
+        shown.turn
+    };
+    let mut builder = MenuBuilder::new(app);
+    for entry in &entries {
+        builder = match entry {
+            Some((id, label)) => {
+                let Ok(item) = MenuItemBuilder::with_id(id, label).build(app) else {
+                    return;
+                };
+                builder.item(&item)
+            }
+            None => builder.separator(),
         };
-        builder = builder.item(&item);
     }
+    let Ok(menu) = builder.build() else {
+        return;
+    };
+    let set = tray.set_menu(Some(menu)).is_ok();
+    // If two rebuilds overlapped, either may have been applied last. Record
+    // nothing for the older one, so the next request rebuilds.
+    let mut shown = crate::lock::guard(&SHOWN_MENU);
+    shown.entries = (set && shown.turn == turn).then_some(entries);
+}
 
-    let Ok(accounts_item) = MenuItemBuilder::with_id("accounts", tr("Contas…")).build(app) else {
-        return;
-    };
-    let Ok(settings) = MenuItemBuilder::with_id("settings", tr("Configurações")).build(app)
-    else {
-        return;
-    };
-    let Ok(quit) = MenuItemBuilder::with_id("quit", tr("Sair")).build(app) else {
-        return;
-    };
+/// An item's id and label, or `None` for a separator.
+type MenuEntry = Option<(String, String)>;
 
-    let mut tail = builder.separator().item(&accounts_item).item(&settings);
+/// What the tray menu shows now. Cleared when the icon is created.
+static SHOWN_MENU: Mutex<ShownMenu> = Mutex::new(ShownMenu {
+    entries: None,
+    turn: 0,
+});
+
+struct ShownMenu {
+    entries: Option<Vec<MenuEntry>>,
+    turn: u64,
+}
+
+fn menu_entries(
+    needs_reconnect: bool,
+    accounts: impl Iterator<Item = (String, String)>,
+    update: Option<&str>,
+    lock_active: bool,
+) -> Vec<MenuEntry> {
+    let item = |id: &str, label: String| Some((id.to_string(), label));
+    let mut entries = Vec::new();
+    if needs_reconnect {
+        entries.push(item("reconnect", tr("Reconectar").into_owned()));
+        entries.push(None);
+    }
+    entries.extend(accounts.map(Some));
+    entries.push(None);
+    entries.push(item("accounts", tr("Contas…").into_owned()));
+    entries.push(item("settings", tr("Configurações").into_owned()));
     if !needs_reconnect {
-        let Ok(reload) = MenuItemBuilder::with_id("reload", tr("Recarregar")).build(app) else {
-            return;
-        };
-        tail = tail.item(&reload);
+        entries.push(item("reload", tr("Recarregar").into_owned()));
     }
-    if let Some(version) = crate::update_service::available_version() {
-        let Ok(update_item) =
-            MenuItemBuilder::with_id("update", trf("Atualizar para {0}", &[&version])).build(app)
-        else {
-            return;
-        };
-        tail = tail.item(&update_item);
+    if let Some(version) = update {
+        entries.push(item("update", trf("Atualizar para {0}", &[&version])));
     }
     if lock_active {
-        let Ok(lock_item) = MenuItemBuilder::with_id("lock", tr("Bloquear agora")).build(app)
-        else {
-            return;
-        };
-        tail = tail.item(&lock_item);
+        entries.push(item("lock", tr("Bloquear agora").into_owned()));
     }
-    let menu = match tail.item(&quit).build() {
-        Ok(m) => m,
-        Err(_) => return,
-    };
-
-    let _ = tray.set_menu(Some(menu));
+    entries.push(item("quit", tr("Sair").into_owned()));
+    entries
 }
 
 /// What a left click on the tray icon should do.
@@ -382,6 +413,26 @@ mod tests {
     };
     use crate::i18n::{current, tr_in, trf_in};
     use crate::sync_status::SyncStatus::{Offline, Online, Stale};
+
+    #[test]
+    fn the_menu_lists_every_entry_in_order() {
+        let ids = |reconnect, update, lock| {
+            let accounts = [("acct:a".to_string(), "A (2)".to_string())];
+            super::menu_entries(reconnect, accounts.into_iter(), update, lock)
+                .into_iter()
+                .map(|entry| entry.map_or("-".to_string(), |(id, _)| id))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(
+            ids(false, None, false),
+            "acct:a - accounts settings reload quit"
+        );
+        assert_eq!(
+            ids(true, Some("9.9.9"), true),
+            "reconnect - acct:a - accounts settings update lock quit"
+        );
+    }
 
     #[test]
     fn zero_is_clear() {

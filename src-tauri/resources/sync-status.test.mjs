@@ -394,7 +394,7 @@ test("the rail reconnects and sends tray updates in order even if IPC is slow", 
   assert.equal(tab.style.background, "#f0bd68");
   const evidence = calls.find((call) => call.cmd === "dlog" && call.args.msg.startsWith("sync: evidence"));
   assert.match(evidence.args.msg, /status=stale socket=live browser=online banner=no visibility=visible/);
-  assert.match(evidence.args.msg, /stall_s=180 traffic_age_s=none workers=0 ports=0/);
+  assert.match(evidence.args.msg, /stall_s=180 stall=paused traffic_age_s=none workers=0 ports=0/);
   tab.listeners.click.forEach((fn) => fn({ stopPropagation() {} }));
   assert.ok(calls.includes("recover"));
 
@@ -456,6 +456,20 @@ test("the rail reconnects and sends tray updates in order even if IPC is slow", 
   assert.equal(first.events["conn.online"].length, 1, "revisiting an emitter does not duplicate listeners");
   assert.equal(first.whatsapp.Socket.events["change:state"].length, 1);
 
+  // The ports can miss traffic that WhatsApp itself reports.
+  const emit = (name, value) => first.events[name].forEach((fn) => fn(value));
+  const trafficAt = () => target.__wrSyncInspect().state.trafficAt;
+  clock += api.LIMITS.stallMs;
+  target.__wrSyncRefresh();
+  clock += api.LIMITS.graceMs;
+  target.__wrSyncRefresh();
+  assert.equal(target.__wrSyncInspect().shown, "stale");
+  emit("chat.new_message", { id: { fromMe: true } });
+  assert.equal(trafficAt(), null, "our own message proves nothing");
+  emit("chat.new_message", { id: { fromMe: false } });
+  assert.equal(trafficAt(), clock);
+  assert.equal(target.__wrSyncInspect().shown, "hidden", "a received message clears the warning");
+
   const flaky = withEmitters();
   const addConnection = flaky.on, addSocket = flaky.whatsapp.Socket.on;
   let connectionFails = true, socketFails = true;
@@ -475,4 +489,32 @@ test("the rail reconnects and sends tray updates in order even if IPC is slow", 
   assert.equal(flaky.events["conn.online"].length, 1, "failed connection listeners are retried");
   assert.equal(flaky.whatsapp.Socket.events["change:state"].length, 1, "failed socket listeners are retried");
   assert.equal(flaky.events["conn.stream_info_changed"].length, 1, "successful listeners are not duplicated");
+});
+
+test("a hidden page that kept running with a live socket is not suspected", () => {
+  const api = load();
+  const limits = api.LIMITS;
+  const hide = (reading) => {
+    let state = api.noteLoggedIn(api.initialState(), true);
+    state = api.noteVisibility(state, true, 0, limits.hiddenStallMs);
+    for (let now = 0; now <= limits.hiddenStallMs; now += 60_000) {
+      state = api.noteReading(api.noteTick(state, now, limits.stallMs), reading, now);
+    }
+    return api.noteVisibility(state, false, limits.hiddenStallMs + 1000, limits.hiddenStallMs);
+  };
+  assert.equal(hide({ live: true, pending: false }).wakeAt, null);
+  assert.notEqual(hide({ live: true, pending: false, networkDown: true }).wakeAt, null);
+  assert.notEqual(hide({ live: false, pending: true }).wakeAt, null);
+});
+
+test("time spent paused does not count as time offline", () => {
+  const api = load();
+  const limits = api.LIMITS;
+  const down = { live: false, pending: false, networkDown: true };
+  let state = api.noteLoggedIn(api.initialState(), true);
+  state = api.noteReading(api.noteTick(state, 0, limits.stallMs), down, 0);
+  const wake = 8 * 60 * 60 * 1000;
+  state = api.noteReading(api.noteTick(state, wake, limits.stallMs), down, wake);
+  assert.equal(api.assess(state, wake, limits), "hidden", "the network gets a moment to return");
+  assert.equal(api.assess(state, wake + limits.holdMs, limits), "stale");
 });
