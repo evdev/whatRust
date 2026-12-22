@@ -219,11 +219,13 @@ pub(crate) fn transfer_video_view(previous_view: &str, id: &str, next_view: &str
 
 pub(crate) fn shutdown() {
     // A normal quit reaches this twice; only the first call has work to wait for.
-    if SHUTTING_DOWN.swap(true, Ordering::Relaxed) {
-        return;
-    }
+    let first = !SHUTTING_DOWN.swap(true, Ordering::Relaxed);
     #[cfg(any(target_os = "macos", windows))]
-    worker::shutdown();
+    if first {
+        worker::shutdown();
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = first;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
