@@ -219,12 +219,14 @@ pub(crate) struct Message {
     speaker: Option<String>,
     group_context: Option<GroupContext>,
     kind: String,
+    media_caption: Option<String>,
     deleted: bool,
     unavailable: bool,
     due_at: Option<u64>,
     expires_at: Option<u64>,
     edited_at: Option<u64>,
     incoming_revision: u64,
+    order_revision: u64,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -825,6 +827,7 @@ fn prune(chat: &mut Chat, at: u64) -> bool {
         if !msg.deleted && msg.expires_at.is_some_and(|expiry| expiry <= at) {
             msg.deleted = true;
             msg.message.snippet.clear();
+            msg.media_caption = None;
             chat.revision += 1;
             msg.incoming_revision = chat.revision;
             chat.pending_since = at;
@@ -1357,6 +1360,19 @@ fn merge_message(c: &mut Chat, mut incoming: Message, at: u64) {
             }
         }
     }
+    // A temporary transcript-store read failure must not erase a previously
+    // attached video transcript when the same caption is replayed.
+    if !incoming.deleted && incoming.kind == "video" && incoming.media_caption.is_none() {
+        if let Some(previous) = c.messages.iter().find(|m| {
+            m.message.msg_id == incoming.message.msg_id
+                && !m.deleted
+                && m.media_caption.as_deref() == Some(incoming.message.snippet.as_str())
+        }) {
+            incoming.message.snippet = previous.message.snippet.clone();
+            incoming.media_caption = previous.media_caption.clone();
+            incoming.unavailable = previous.unavailable;
+        }
+    }
     let fingerprint = model::fingerprint(&incoming);
     if c.seen
         .get(&incoming.message.msg_id)
@@ -1377,6 +1393,10 @@ fn merge_message(c: &mut Chat, mut incoming: Message, at: u64) {
     c.seen
         .insert(incoming.message.msg_id.clone(), (at, fingerprint));
     if let Some(existing) = existing {
+        incoming.order_revision = existing.order_revision.max(1);
+        if existing.order_revision == 0 {
+            incoming.order_revision = existing.incoming_revision;
+        }
         if existing.deleted {
             return;
         }
@@ -1445,7 +1465,8 @@ fn merge_message(c: &mut Chat, mut incoming: Message, at: u64) {
             return;
         }
         if !incoming.deleted
-            && incoming.edited_at.is_some()
+            && (incoming.edited_at.is_some()
+                || (incoming.kind == "video" && incoming.media_caption.is_some()))
             && (incoming.message.snippet != existing.message.snippet || recipient_changed)
         {
             for item in &mut c.items {
@@ -1468,6 +1489,7 @@ fn merge_message(c: &mut Chat, mut incoming: Message, at: u64) {
     } else {
         c.revision += 1;
         incoming.incoming_revision = c.revision;
+        incoming.order_revision = c.revision;
         c.messages.push(incoming);
     }
     if c.pending_since == 0 {
@@ -1571,7 +1593,10 @@ pub(crate) fn attention_ingest(
                 m.deleted = true;
             }
             m.message = source;
-            if m.unavailable && !m.deleted && m.message.snippet.is_empty() {
+            // Caption state is native-owned; do not trust it from incoming events.
+            m.media_caption = None;
+            if !m.deleted && (m.kind == "video" || (m.unavailable && m.message.snippet.is_empty()))
+            {
                 if let Some(identity) = a.identity {
                     attach_transcript(&app, &id, identity, &mut m);
                 }
@@ -1631,6 +1656,23 @@ pub(crate) fn attention_ingest(
     })
 }
 
+fn apply_transcript(msg: &mut Message, text: &str) {
+    let transcript = clean(text, 2400);
+    if msg.kind == "video" {
+        let caption = msg
+            .media_caption
+            .get_or_insert_with(|| msg.message.snippet.clone());
+        msg.message.snippet = if caption.trim().is_empty() {
+            transcript
+        } else {
+            clean(&format!("{caption} — {transcript}"), 2400)
+        };
+    } else {
+        msg.message.snippet = transcript;
+    }
+    msg.unavailable = false;
+}
+
 fn attach_transcript(app: &AppHandle, account_id: &str, identity: [u8; 32], msg: &mut Message) {
     let Ok(dir) = app.path().app_data_dir() else {
         return;
@@ -1645,8 +1687,7 @@ fn attach_transcript(app: &AppHandle, account_id: &str, identity: [u8; 32], msg:
             && !note.text.is_empty()
             && (note.chat.is_empty() || Some(note.chat.as_str()) == msg.message.chat_id.as_deref())
         {
-            msg.message.snippet = clean(&note.text, 2400);
-            msg.unavailable = false;
+            apply_transcript(msg, &note.text);
         }
     }
 }
@@ -1667,16 +1708,25 @@ pub fn transcript_ready(
         let Some(mut m) = c
             .messages
             .iter()
-            .find(|m| m.message.msg_id == source_id && m.unavailable && !m.deleted)
+            .find(|m| {
+                m.message.msg_id == source_id
+                    && (m.unavailable || m.kind == "video")
+                    && !m.deleted
+                    && m.expires_at.is_none_or(|expiry| expiry > now())
+            })
             .cloned()
         else {
             return Ok(false);
         };
         attach_transcript(app, account_id, identity, &mut m);
-        if m.unavailable {
+        if m.unavailable || (m.kind == "video" && m.media_caption.is_none()) {
             return Ok(false);
         }
+        let before = c.revision;
         merge_message(&mut c, m, now());
+        if c.revision == before {
+            return Ok(false);
+        }
         save_chat(tx, account_id, chat_id, &c)?;
         Ok(true)
     });
@@ -4736,7 +4786,7 @@ mod tests {
         let batch = model::prepare(&chat, 4);
         let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
         assert_eq!(input["participants"]["you"], "Alex");
-        assert_eq!(input["new_messages"][0]["mentions"][0], "you");
+        assert_eq!(input["conversation"][0]["mentions"][0], "you");
         assert!(input["participants"]
             .as_object()
             .unwrap()
@@ -4916,10 +4966,10 @@ mod tests {
         let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
         assert_ne!(
             input["tracked_obligations"][0]["speaker"],
-            input["new_messages"][0]["speaker"]
+            input["conversation"][1]["speaker"]
         );
         assert_eq!(
-            input["new_messages"][0]["quoted_obligations"],
+            input["conversation"][1]["quoted_obligations"],
             serde_json::json!(["o1"])
         );
         let question = batch
@@ -4980,7 +5030,7 @@ mod tests {
         let batch = model::prepare(&chat, 4);
         let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
         assert_eq!(
-            input["new_messages"][0]["quoted_context"],
+            input["conversation"][1]["quoted_context"],
             "@you, please confirm."
         );
         assert_eq!(
@@ -5017,7 +5067,7 @@ mod tests {
         let input: serde_json::Value =
             serde_json::from_str(&model::prepare(&chat, 4).input).unwrap();
         assert_eq!(
-            input["new_messages"][0]["passages"][0]["text"],
+            input["conversation"][0]["passages"][0]["text"],
             "@unknown, please confirm."
         );
     }
@@ -5548,7 +5598,7 @@ mod tests {
         let batch = model::prepare(&chat, 1);
         let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
         assert_eq!(batch.through, 1);
-        assert_eq!(input["later_outgoing_context"][0]["text"], "Confirmed.");
+        assert_eq!(input["conversation"][1]["text"], "Confirmed.");
         model::apply(
             &mut chat,
             &batch,
@@ -5559,6 +5609,212 @@ mod tests {
         .unwrap();
         assert!(chat.items.is_empty());
         assert_eq!(chat.decisions[0].outcome, Some(CheckOutcome::NoFollowup));
+    }
+
+    #[test]
+    fn delayed_transcript_can_resolve_a_caption_item_with_an_already_checked_reply() {
+        let mut chat = Chat::default();
+        let mut video = message(1, "Can you confirm?");
+        video.kind = "video".into();
+        merge_message(&mut chat, video.clone(), 1_000);
+        let batch = model::prepare(&chat, 4);
+        model::apply(
+            &mut chat,
+            &batch,
+            &answers(&[("work_p1", "reply", 0.99)]),
+            Provider::Openai,
+            1_500,
+        )
+        .unwrap();
+        assert_eq!(chat.items.len(), 1);
+        chat.checked = chat.revision;
+        let mut reply = message(2, "Yes, confirmed.");
+        reply.from_me = true;
+        merge_message(&mut chat, reply, 2_000);
+        chat.checked = chat.revision;
+        apply_transcript(&mut video, "Additional spoken context.");
+        merge_message(&mut chat, video, 3_000);
+        let batch = model::prepare(&chat, 4);
+        assert!(chat.items[0]
+            .message
+            .snippet
+            .contains("Additional spoken context."));
+        let question = batch
+            .questions
+            .iter()
+            .find(|q| q.name == "close_o1")
+            .unwrap();
+        assert!(question
+            .choices
+            .iter()
+            .any(|(choice, _)| choice == "history_1"));
+        model::apply_with_auto(
+            &mut chat,
+            &batch,
+            &answers(&[
+                ("work_p1", "answered", 0.99),
+                ("close_o1", "history_1", 0.99),
+            ]),
+            Provider::Openai,
+            4_000,
+            true,
+        )
+        .unwrap();
+        assert!(chat.items[0].auto_resolved);
+        assert_eq!(
+            chat.items[0].resolution_message.as_ref().unwrap().snippet,
+            "Yes, confirmed."
+        );
+    }
+
+    #[test]
+    fn video_replay_does_not_erase_a_saved_transcript_or_restore_revoked_text() {
+        let mut chat = Chat::default();
+        let mut video = message(1, "The caption");
+        video.kind = "video".into();
+        apply_transcript(&mut video, "The spoken words.");
+        merge_message(&mut chat, video.clone(), 1_000);
+        let revision = chat.revision;
+        let mut replay = message(1, "The caption");
+        replay.kind = "video".into();
+        merge_message(&mut chat, replay.clone(), 2_000);
+        assert_eq!(chat.revision, revision);
+        assert!(chat.messages[0]
+            .message
+            .snippet
+            .contains("The spoken words."));
+        replay.deleted = true;
+        replay.message.snippet.clear();
+        merge_message(&mut chat, replay.clone(), 3_000);
+        assert!(chat.messages[0].message.snippet.is_empty());
+        assert!(chat.messages[0].media_caption.is_none());
+        replay.deleted = false;
+        replay.message.snippet = "The caption".into();
+        merge_message(&mut chat, replay, 4_000);
+        assert!(chat.messages[0].message.snippet.is_empty());
+    }
+
+    #[test]
+    fn delayed_transcript_preserves_order_with_equal_timestamps() {
+        let mut chat = Chat::default();
+        let mut voice = message(1, "");
+        voice.kind = "voice".into();
+        voice.unavailable = true;
+        merge_message(&mut chat, voice.clone(), 1_000);
+        let mut reply = message(2, "Yes.");
+        reply.at_ms = voice.at_ms;
+        reply.from_me = true;
+        merge_message(&mut chat, reply, 2_000);
+        chat.checked = chat.revision;
+        apply_transcript(&mut voice, "Is it ready?");
+        merge_message(&mut chat, voice, 3_000);
+        let batch = model::prepare(&chat, 4);
+        let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
+        assert_eq!(
+            input["conversation"][0]["passages"][0]["text"],
+            "Is it ready?"
+        );
+        assert_eq!(input["conversation"][1]["text"], "Yes.");
+        assert!(batch
+            .questions
+            .iter()
+            .find(|q| q.name == "resolve_p1")
+            .unwrap()
+            .choices
+            .iter()
+            .any(|(choice, _)| choice == "history_1"));
+    }
+
+    #[test]
+    fn video_transcript_keeps_caption_and_chronological_text_replies() {
+        for caption in ["", "Please check this"] {
+            let mut chat = Chat::default();
+            merge_message(&mut chat, message(1, "Earlier text"), 1_000);
+            let mut video = message(2, caption);
+            video.kind = "video".into();
+            video.unavailable = caption.is_empty();
+            merge_message(&mut chat, video.clone(), 2_000);
+            let mut reply = message(3, "Yes, confirmed.");
+            reply.from_me = true;
+            merge_message(&mut chat, reply, 3_000);
+            chat.checked = chat.revision;
+            apply_transcript(&mut video, "Can you confirm?");
+            let transcript = video.message.snippet.clone();
+            apply_transcript(&mut video, "Can you confirm?");
+            assert_eq!(
+                video.message.snippet, transcript,
+                "repeated callbacks do not duplicate the caption"
+            );
+            merge_message(&mut chat, video, 4_000);
+            let batch = model::prepare(&chat, 4);
+            let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
+            let conversation = input["conversation"].as_array().unwrap();
+            assert_eq!(conversation.len(), 3);
+            assert_eq!(conversation[0]["text"], "Earlier text");
+            assert_eq!(conversation[1]["kind"], "video");
+            assert!(conversation[1]["passages"]
+                .to_string()
+                .contains("Can you confirm?"));
+            if !caption.is_empty() {
+                assert!(conversation[1]["passages"].to_string().contains(caption));
+            }
+            assert_eq!(conversation[2]["text"], "Yes, confirmed.");
+            model::apply(
+                &mut chat,
+                &batch,
+                &answers(&[("work_p1", "answered", 0.99)]),
+                Provider::Openai,
+                5_000,
+            )
+            .unwrap();
+            assert!(chat.items.is_empty());
+        }
+    }
+
+    #[test]
+    fn delayed_voice_transcript_is_interleaved_with_checked_text_reply() {
+        for from_me in [false, true] {
+            let mut chat = Chat::default();
+            merge_message(&mut chat, message(1, "Earlier text"), 1_000);
+            let mut voice = message(2, "");
+            voice.kind = "voice".into();
+            voice.from_me = from_me;
+            voice.unavailable = true;
+            merge_message(&mut chat, voice.clone(), 2_000);
+            let mut reply = message(3, "Yes, confirmed.");
+            reply.from_me = !from_me;
+            merge_message(&mut chat, reply, 3_000);
+            chat.checked = chat.revision;
+            voice.message.snippet = "Can you confirm?".into();
+            voice.unavailable = false;
+            merge_message(&mut chat, voice, 4_000);
+
+            let batch = model::prepare(&chat, 4);
+            let input: serde_json::Value = serde_json::from_str(&batch.input).unwrap();
+            let conversation = input["conversation"].as_array().unwrap();
+            assert_eq!(conversation.len(), 3);
+            assert_eq!(conversation[0]["text"], "Earlier text");
+            assert_eq!(conversation[1]["kind"], "voice");
+            assert_eq!(conversation[1]["passages"][0]["text"], "Can you confirm?");
+            assert_eq!(conversation[2]["text"], "Yes, confirmed.");
+            assert!(batch
+                .questions
+                .iter()
+                .find(|q| q.name == "work_p1")
+                .unwrap()
+                .choices
+                .iter()
+                .any(|(choice, _)| choice == "answered"));
+            model::apply(
+                &mut chat,
+                &batch,
+                &answers(&[("work_p1", "answered", 0.99)]),
+                Provider::Openai,
+                5_000,
+            )
+            .unwrap();
+            assert!(chat.items.is_empty());
+        }
     }
 
     #[test]

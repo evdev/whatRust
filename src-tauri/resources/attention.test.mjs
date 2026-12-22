@@ -36,6 +36,9 @@ const raw = {
   mentionedJidList: ["111@s.whatsapp.net"], quotedParticipant: "777@lid",
 };
 Object.defineProperty(raw, "quotedMsg", { get() { throw new Error("missing quote"); } });
+const mappedVideo = api.mapMessage({ ...raw, type: "ptv", caption: "Watch this" });
+assert.equal(mappedVideo.kind, "video");
+assert.equal(mappedVideo.message.snippet, "Watch this");
 const mapped = api.mapMessage(raw);
 assert.equal(mapped.group_context.mentions[0].is_self, true);
 assert.equal(mapped.group_context.quoted_author.is_self, true);

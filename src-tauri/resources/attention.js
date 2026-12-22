@@ -1094,7 +1094,7 @@
     const sent = stamp(raw.t || data.t || data.timestamp);
     if (!token || !chat || !sent || !allowed(chat)) return null;
     const format = raw.type || data.type;
-    const kinds = { chat: "text", ptt: "voice", audio: "voice", image: "image", video: "video", document: "document" };
+    const kinds = { chat: "text", ptt: "voice", audio: "voice", image: "image", video: "video", ptv: "video", document: "document" };
     if (!Object.hasOwn(kinds, format) && format !== "revoked") return null;
     const deleted = format === "revoked";
     const snippet = deleted ? "" : String(raw.caption || data.caption || (format === "chat" ? (raw.body || data.body || "") : "")).slice(0, 1000);
