@@ -97,5 +97,24 @@
     } catch (e) { /* Leave WhatsApp's own loading state alone. */ }
     window.setTimeout(checkStalledStartup, 5_000);
   }
+
+  // Nothing else logs a page that never reaches its chat list. Say which
+  // screen it stopped on, without any of its text.
+  function noteMissingChats() {
+    try {
+      if (document.querySelector("#pane-side")) return;
+      var progress = document.querySelector('progress, [role="progressbar"]');
+      var value = progress && (progress.getAttribute("value") ?? progress.getAttribute("aria-valuenow"));
+      var tauri = window.__TAURI__;
+      if (tauri && tauri.core) tauri.core.invoke("dlog", { msg: "startup: no chat list after 45s" +
+        " worker=" + (bootstrapReady ? "started" : "waiting") +
+        " progress=" + (!progress ? "none" : value == null ? "unknown" : Number(value)) +
+        " login=" + (document.querySelector("[data-ref] canvas") ? "yes" : "no") +
+        " dialog=" + (document.querySelector('[role="dialog"]') ? "yes" : "no") +
+        " locked=" + (window.__whatrustLocked ? "yes" : "no") +
+        " visibility=" + (document.hidden ? "hidden" : "visible") }).catch(function () {});
+    } catch (e) { /* Diagnostics only. */ }
+  }
+  window.setTimeout(noteMissingChats, 45_000);
   window.setTimeout(checkStalledStartup, 60_000);
 })();

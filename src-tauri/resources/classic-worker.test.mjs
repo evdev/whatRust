@@ -33,7 +33,7 @@ test('retries a visible zero-progress splash once when no bootstrap worker start
   const doc = { hidden: false, querySelector: selector => selector === '#pane-side' ? null : progress };
   const win = {
     location: { origin: 'https://web.whatsapp.com' },
-    setTimeout(fn, delay) { assert.ok(delay === 60000 || delay === 5000); check = fn; },
+    setTimeout(fn, delay) { if (delay === 45000) return; assert.ok(delay === 60000 || delay === 5000); check = fn; },
     sessionStorage: { getItem: () => stored, setItem: () => { stored = true; } },
     __whatrustRecoverConnection: () => retries++,
   };
@@ -103,4 +103,21 @@ test('a classic bootstrap worker is not rewritten', () => {
   const url = 'https://web.whatsapp.com/static_resources/webworker_v1/init_script/?__spin_r=1';
   const worker = new win.Worker(url, { type: 'classic', name: 'WAWebBackendWorker' });
   assert.equal(worker.opts.type, 'classic');
+});
+
+test('logs which screen a page stopped on when its chat list never appears', () => {
+  const lines = [];
+  let note, chats = false;
+  const progress = { getAttribute: name => name === 'value' ? '40' : null };
+  const doc = { hidden: false, querySelector: selector =>
+    selector === '#pane-side' ? (chats ? {} : null) : selector.startsWith('progress') ? progress : null };
+  const win = { location: { origin: 'https://web.whatsapp.com' },
+    setTimeout(fn, delay) { if (delay === 45000) note = fn; },
+    __TAURI__: { core: { invoke: (name, args) => { lines.push([name, args.msg]); return Promise.resolve(); } } } };
+  boot(win, { document: doc });
+  chats = true; note();
+  assert.equal(lines.length, 0);
+  chats = false; note();
+  assert.deepEqual(lines, [['dlog',
+    'startup: no chat list after 45s worker=waiting progress=40 login=no dialog=no locked=no visibility=visible']]);
 });
