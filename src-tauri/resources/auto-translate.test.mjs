@@ -613,6 +613,12 @@ console.log("automatic translation controls and listener passed");
     now += 11 * 60 * 1000;
     await refresh();
     assert.equal(await refresh(), 1, "an old note without a transcript does not force full passes");
+    history = [at("AHEAD", -24 * 60)].concat(history);
+    await refresh();
+    history = [history[0], { ...at("AFTER", 0), t: Math.floor(now / 1000) }].concat(history.slice(1));
+    translated = [];
+    await refresh();
+    assert.ok(translated.includes(`false_${chat}_SWEEPAFTER`), "a message dated in the future does not hide newer ones");
   }
   console.log("automatic translation reads only recent messages between full passes");
 }

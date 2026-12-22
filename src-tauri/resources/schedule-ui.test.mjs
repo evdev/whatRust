@@ -257,6 +257,7 @@ const memberChanges = [{ type: "childList", target: memberList }, { type: "attri
 assert.equal(api.drawerMayHaveClosed(infoDrawer, memberChanges), false, "virtualized member and avatar changes do not remount the composer control");
 const wrapper = { contains: node => node === infoDrawer };
 assert.equal(api.drawerMayHaveClosed(infoDrawer, [{ type: "attributes", target: wrapper }]), true, "hiding an ancestor can close the drawer");
+assert.equal(api.drawerMayHaveClosed(infoDrawer, [{ type: "childList", target: wrapper, wrCatchUp: true }]), true, "the drawer can close while the page is hidden");
 infoDrawer.isConnected = false;
 assert.equal(api.drawerMayHaveClosed(infoDrawer, memberChanges), true, "removing the drawer restores composer updates");
 const positionAnchor = {};

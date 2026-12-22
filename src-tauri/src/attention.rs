@@ -1546,7 +1546,9 @@ fn merge_bounded(c: &mut Chat, incoming: Message, at: u64) -> bool {
     true
 }
 
-#[tauri::command(async, rename_all = "snake_case")]
+// On the main thread, so a batch cannot be applied after a later
+// `attention_suspend` or a lock and mark the account online again.
+#[tauri::command(rename_all = "snake_case")]
 pub(crate) fn attention_ingest(
     window: Webview,
     app: AppHandle,

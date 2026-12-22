@@ -11,7 +11,8 @@
  *     delivered.
  *   wrVisible: true
  *     For work that only draws. Nothing is delivered while the page is hidden;
- *     one catch-up record for the whole document follows when it is shown.
+ *     one catch-up record for the whole document follows when it is shown. It
+ *     has `wrCatchUp` set, since it stands for changes of any kind.
  *     Never use it for anything that feeds notifications or replies.
  *
  * Scripts fall back to MutationObserver when this file is absent, and it
@@ -26,7 +27,8 @@
   var doc = root.document;
   var REGIONS = {
     composer: "#main footer, #main [data-testid='conversation-compose-box']",
-    chats: "#pane-side",
+    // Group info lists its members in another #pane-side, outside #side.
+    chats: "#side #pane-side",
     messages: "#main [data-id]",
   };
   var subscribers = [];
@@ -155,7 +157,7 @@
     subscribers.forEach(function (item) {
       if (!item.missed) return;
       item.missed = false;
-      item.queue.push({ type: "childList", target: doc.documentElement, addedNodes: [], removedNodes: [], attributeName: null });
+      item.queue.push({ type: "childList", wrCatchUp: true, target: doc.documentElement, addedNodes: [], removedNodes: [], attributeName: null });
     });
     flush();
   });

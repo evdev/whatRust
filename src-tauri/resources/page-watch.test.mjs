@@ -70,6 +70,17 @@ test("ignored regions skip their contents but not their replacement or a recycle
   assert.equal(sub.batches.length, 3);
 });
 
+test("the member list in group info is not the chat list", () => {
+  const f = fixture();
+  const sub = f.add({ childList: true, wrIgnore: ["chats"] });
+  // WhatsApp uses the id twice; only the chat list is inside #side.
+  const within = (...selectors) => ({ nodeType: 1, closest: selector => selectors.includes(selector) ? {} : null });
+  f.emit([change(within("#pane-side", "#side #pane-side"))]);
+  assert.equal(sub.batches.length, 0);
+  f.emit([change(within("#pane-side"))]);
+  assert.equal(sub.batches.length, 1);
+});
+
 test("drawing waits while hidden and catches up once; other work continues", () => {
   const f = fixture();
   const draw = f.add({ childList: true, wrVisible: true }), sync = f.add({ childList: true });

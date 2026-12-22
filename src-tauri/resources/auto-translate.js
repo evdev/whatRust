@@ -217,7 +217,7 @@
     function finished() {
       if (!fromNewest) return;
       if (!settled) { delete swept[chat]; return; }
-      swept[chat] = { generation: state.generation, scope: scopeKey, through: Math.min(newest || floor, waiting), at: full ? Date.now() : last.at };
+      swept[chat] = { generation: state.generation, scope: scopeKey, through: Math.min(newest || floor, waiting, Date.now()), at: full ? Date.now() : last.at };
     }
     function current() { return !root.__whatrustLocked && syncScope() && epoch === cacheEpoch && states[chat] === state; }
     for (var page = 0; page < 20; page++) {

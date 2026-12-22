@@ -35,7 +35,7 @@
   }
   function drawerMayHaveClosed(drawer, records) {
     return !drawer || !drawer.isConnected || records.some(function (record) {
-      return (record.type === "attributes" && record.target.contains(drawer)) ||
+      return record.wrCatchUp || (record.type === "attributes" && record.target.contains(drawer)) ||
         (record.target === drawer && !drawer.matches(INFO_DRAWER));
     });
   }
