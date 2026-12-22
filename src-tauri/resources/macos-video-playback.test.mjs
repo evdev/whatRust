@@ -250,22 +250,6 @@ test("diagnostics distinguish a viewer that never opened", () => {
   assert.ok(h.logs.some((line) => /waiting viewer=false videos=0 matched=false source=false ready=-1/.test(line)));
 });
 
-test("a restored position waits for Play, then allows the deferred request", () => {
-  const h = setup();
-  h.clickPreview();
-  const video = h.openViewer().video = new h.Video();
-  video.currentTime = 42;
-  video.__wrResumePositionRestored = true;
-  video.__wrResumeAwaitingPlay = true;
-  h.ready(video);
-  h.advance(1000);
-  assert.equal(video.plays, 0);
-  delete video.__wrResumeAwaitingPlay;
-  h.clickViewerPlay();
-  h.advance(50);
-  assert.equal(video.plays, 1);
-});
-
 test("the first player button queues Play but never restarts a Pause", () => {
   for (const paused of [true, false]) {
     const h = setup();

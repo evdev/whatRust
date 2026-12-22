@@ -94,13 +94,12 @@
   function clearActive() {
     if (!active) return;
     save(active);
-    delete active.video.__wrResumeAwaitingPlay;
     delete active.video.__wrResumePositionRestored;
     active = undefined;
   }
 
+  // Tell WhatsApp's seek bar, when it is on screen, where the video now is.
   function syncSeekBar(video) {
-    if (!video?.__wrResumeAwaitingPlay) return;
     const slider = video.closest?.(playerSelector)?.querySelector('input[data-testid="progress"]');
     if (!slider || Number(slider.value) === video.currentTime) return;
     const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
@@ -131,16 +130,49 @@
   function restorePosition(entry) {
     const { video, saved } = entry;
     if (!saved || !Number.isFinite(video.duration)) return;
+    entry.saved = null;
+    // Too far along already (the length arrived late): leave it where it is.
+    if (!video.paused && video.currentTime > 2) return;
+    // A finished video starts at the beginning, as WhatsApp does anyway.
+    if (saved.completed || video.duration - saved.time <= 3) return;
+    entry.resumeAt = saved.time;
+    // WhatsApp sends a video back to the start after its metadata arrives, so
+    // move it once it is playing. One that stays paused is moved a bit later.
+    if (!video.paused && video.readyState >= 3) resume(entry);
+    else resumeWhenPaused(entry);
+  }
+
+  function resumeWhenPaused(entry) {
+    setTimeout(() => {
+      if (active !== entry || !entry.resumeAt) return;
+      if (entry.video.readyState < 3) resumeWhenPaused(entry);
+      else resume(entry);
+    }, 1500);
+  }
+
+  function seek(entry, position) {
     try {
-      video.__wrResumeAwaitingPlay = true;
-      video.pause();
-      const position = saved.completed || video.duration - saved.time <= 3 ? 0 : saved.time;
-      video.currentTime = position;
-      video.__wrResumePositionRestored = true;
-      entry.time = position;
-      entry.saved = null;
-      syncSeekBar(video);
-    } catch (_) { delete video.__wrResumeAwaitingPlay; }
+      entry.video.currentTime = position;
+      entry.video.__wrResumePositionRestored = true;
+      syncSeekBar(entry.video);
+    } catch (_) {}
+  }
+
+  function resume(entry) {
+    const position = entry.resumeAt;
+    if (active !== entry || !position || !entry.video.isConnected) return;
+    entry.resumeAt = 0;
+    entry.time = position;
+    seek(entry, position);
+    // WhatsApp may still be setting the video up: hold the position once more.
+    entry.check = position;
+    setTimeout(() => {
+      if (active !== entry || !entry.check) return;
+      if (entry.video.currentTime < entry.check - 1) {
+        seek(entry, entry.check);
+      }
+      entry.check = 0;
+    }, 500);
   }
 
   function mediaEvent(event) {
@@ -155,13 +187,10 @@
     }
     if (["loadedmetadata", "loadeddata", "canplay", "durationchange"].includes(event.type)) attach(video);
     if (active?.video !== video || !video.isConnected) return;
-    if (event.type === "loadeddata" || event.type === "canplay") syncSeekBar(video);
-    if (event.type === "play" && video.__wrResumeAwaitingPlay) {
-      video.pause();
-      return;
-    }
+    if (event.type === "playing") resume(active);
     if (event.type === "timeupdate" || event.type === "pause" || event.type === "ended") {
-      if (video.__wrResumeAwaitingPlay) return;
+      // Until the video is moved, its time must not replace the saved one.
+      if (active.resumeAt) return;
       const previousTime = active.time;
       if (Number.isFinite(video.currentTime)) active.time = video.currentTime;
       active.duration = video.duration;
@@ -176,35 +205,24 @@
   }
 
   document.addEventListener("click", event => {
-    if (!event.isTrusted) return;
-    const viewer = event.target?.closest?.(viewerSelector);
-    if (viewer) {
-      const player = active?.video.closest?.(playerSelector);
-      const button = event.target.closest?.("button");
-      if (active && (event.target.closest?.('[data-testid="media-play"], [data-icon="media-play"]') ||
-          (button && button === player?.querySelector("button")) || event.target === active.video)) {
-        delete active.video.__wrResumeAwaitingPlay;
-        active.saved = null;
-      }
-      return;
-    }
+    if (!event.isTrusted || event.target?.closest?.(viewerSelector)) return;
     const row = event.target?.closest?.('[data-id]');
     openingId = messageId(row?.getAttribute("data-id"));
   }, true);
-  window.addEventListener("keydown", event => {
-    if (event.isTrusted && (event.key === " " || event.code === "Space") && active &&
-        !event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey &&
-        !event.target?.closest?.('input, textarea, select, button, a[href], [role="button"], [role="slider"], [contenteditable]:not([contenteditable="false"])')) {
-      delete active.video.__wrResumeAwaitingPlay;
-      active.saved = null;
-    }
-  }, true);
-  for (const type of ["loadedmetadata", "loadeddata", "canplay", "durationchange", "emptied", "timeupdate", "pause", "ended", "play"]) {
+  // Someone choosing a place in the video overrides the saved one.
+  for (const type of ["mousedown", "keydown"]) {
+    document.addEventListener(type, event => {
+      if (!event.isTrusted || !active || !event.target?.closest?.('[data-testid^="progress"]')) return;
+      active.resumeAt = 0;
+      active.check = 0;
+    }, true);
+  }
+  for (const type of ["loadedmetadata", "loadeddata", "canplay", "durationchange", "emptied", "timeupdate", "pause", "ended", "playing"]) {
     document.addEventListener(type, mediaEvent, true);
   }
   new MutationObserver(() => {
     if (active && (!active.video.isConnected || !active.video.closest?.(playerSelector))) clearActive();
-    else if (active) syncSeekBar(active.video);
+    else if (active?.check) syncSeekBar(active.video);
   }).observe(document, { childList: true, subtree: true });
   window.addEventListener("pagehide", clearActive);
   cleanup();

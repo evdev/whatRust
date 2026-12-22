@@ -28,7 +28,7 @@
   function readyToPlay(video) {
     return video?.isConnected && /^(blob:|https:)/i.test(video.currentSrc) &&
       video.readyState >= HTMLMediaElement.HAVE_METADATA && video.paused &&
-      !video.__wrResumeAwaitingPlay && !video.ended && !video.error &&
+      !video.ended && !video.error &&
       (video.currentTime === 0 || video.__wrResumePositionRestored);
   }
 

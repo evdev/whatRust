@@ -13,12 +13,14 @@ function setup({ stored, now = 100 * day } = {}) {
   const events = new Map(), windowEvents = new Map(), storage = new Map();
   if (stored) storage.set(storageKey, JSON.stringify(stored));
   let account = "111@c.us", observer, interval;
+  const timers = [];
   class Video {
     isConnected = true;
     currentTime = 0;
     duration = 120;
     currentSrc = "blob:a";
     paused = true;
+    readyState = 4;
     closest() { return this.isConnected ? this.player : null; }
     pause() { this.paused = true; }
     dispatchEvent() {}
@@ -33,10 +35,8 @@ function setup({ stored, now = 100 * day } = {}) {
     set(value) { this.currentValue = String(value); },
   });
   const video = new Video();
-  const playButton = {};
   const slider = new Slider();
-  video.player = { querySelector: selector => selector === "button" ? playButton :
-    selector === 'input[data-testid="progress"]' ? slider : null };
+  video.player = { querySelector: selector => selector === 'input[data-testid="progress"]' ? slider : null };
   video.__reactFiber$test = { memoizedProps: { msg: { id: { _serialized: idA } } } };
   const document = { addEventListener: (name, callback) => events.set(name, callback) };
   const window = {
@@ -51,10 +51,11 @@ function setup({ stored, now = 100 * day } = {}) {
     localStorage: { getItem: key => storage.get(key) || null, setItem: (key, value) => storage.set(key, value) },
     MutationObserver: class { constructor(callback) { observer = callback; } observe() {} },
     setInterval: callback => { interval = callback; },
+    setTimeout: callback => { timers.push(callback); },
   });
   return {
     video, slider,
-    emit(type) { events.get(type)({ type, target: video }); },
+    emit(type) { events.get(type)?.({ type, target: video }); },
     open(id, source) {
       video.__reactFiber$test.memoizedProps.msg.id._serialized = id;
       video.currentSrc = source;
@@ -62,16 +63,10 @@ function setup({ stored, now = 100 * day } = {}) {
       video.isConnected = true;
       this.emit("loadedmetadata");
     },
-    play() {
-      events.get("click")({ isTrusted: true, target: { closest: selector => selector.includes("media-viewer") ? {} : selector.includes("media-play") ? {} : null } });
-      video.paused = false;
-      this.emit("play");
-    },
-    playWithButton() {
-      events.get("click")({ isTrusted: true, target: { closest: selector =>
-        selector.includes("media-viewer") ? {} : selector === "button" ? playButton : null } });
-      video.paused = false;
-      this.emit("play");
+    play() { video.paused = false; this.emit("play"); this.emit("playing"); },
+    tick() { timers.shift()?.(); },
+    useSeekBar() {
+      events.get("mousedown")({ isTrusted: true, target: { closest: selector => selector.includes("progress") ? {} : null } });
     },
     position(time) { video.currentTime = time; this.emit("timeupdate"); },
     leave() { video.isConnected = false; observer(); },
@@ -90,22 +85,61 @@ test("positions follow messages through source changes and a restart", () => {
   a.position(42);
   a.emit("emptied");
   a.open(idB, "blob:b");
+  a.play();
   assert.equal(a.video.currentTime, 0);
   a.emit("emptied");
+  a.video.paused = true;
   a.open(idA, "blob:a2");
+  a.play();
   assert.equal(a.video.currentTime, 42);
-  assert.equal(a.video.paused, true);
+  assert.equal(a.video.paused, false, "resuming never holds the video");
   assert.equal(a.slider.value, "42");
-  assert.equal(a.slider.updates, 1);
-  a.video.paused = false;
-  a.emit("play");
-  assert.equal(a.video.paused, true);
-  a.playWithButton();
-  assert.equal(a.video.paused, false);
   a.leave();
   const b = setup({ stored: a.data() });
   b.open(idA, "blob:new");
+  b.play();
   assert.equal(b.video.currentTime, 42);
+});
+
+const saved = { [key("111@c.us", idA)]: { time: 42, updated: 100 * day } };
+
+test("WhatsApp returning to the start neither wins nor overwrites the saved place", () => {
+  const h = setup({ stored: saved });
+  h.open(idA, "blob:a");
+  // Before the video is playing WhatsApp reports zero and pauses it.
+  h.video.currentTime = 0;
+  h.emit("timeupdate");
+  h.emit("pause");
+  assert.equal(h.data()[key("111@c.us", idA)].time, 42);
+  h.play();
+  assert.equal(h.video.currentTime, 42);
+  // And it may go back to the start once more just after.
+  h.video.currentTime = 0;
+  while (h.video.currentTime !== 42) h.tick();
+  h.video.currentTime = 0;
+  h.tick();
+  assert.equal(h.video.currentTime, 0, "only once");
+});
+
+test("a video that stays paused is still moved to the saved place", () => {
+  const h = setup({ stored: saved });
+  h.video.readyState = 1;
+  h.open(idA, "blob:a");
+  h.tick();
+  assert.equal(h.video.currentTime, 0, "not while it is loading");
+  h.video.readyState = 4;
+  h.tick();
+  assert.equal(h.video.currentTime, 42);
+  assert.equal(h.video.paused, true);
+});
+
+test("using the seek bar wins over the saved place", () => {
+  const h = setup({ stored: saved });
+  h.open(idA, "blob:a");
+  h.useSeekBar();
+  h.video.currentTime = 7;
+  h.play();
+  assert.equal(h.video.currentTime, 7);
 });
 
 test("the final three seconds reopen at the start and earlier positions resume", () => {
@@ -114,14 +148,16 @@ test("the final three seconds reopen at the start and earlier positions resume",
   h.play();
   h.position(116.9);
   h.leave();
+  h.video.paused = true;
   h.open(idA, "blob:b");
-  assert.equal(h.video.currentTime, 116.9);
   h.play();
+  assert.equal(h.video.currentTime, 116.9);
   h.position(117);
   h.leave();
+  h.video.paused = true;
   h.open(idA, "blob:c");
+  h.play();
   assert.equal(h.video.currentTime, 0);
-  assert.equal(h.video.paused, true);
 });
 
 test("positions expire after 30 days without being renewed by opening, and accounts stay separate", () => {
@@ -154,24 +190,22 @@ test("expired records are removed on startup and a seek to the start clears prog
 });
 
 test("saved positions restore once a delayed duration becomes available", () => {
-  const stored = { [key("111@c.us", idA)]: { time: 42, updated: 100 * day } };
-  const h = setup({ stored });
+  const h = setup({ stored: saved });
   h.video.duration = NaN;
   h.open(idA, "blob:late");
   assert.equal(h.video.currentTime, 0);
   h.video.duration = 120;
   h.emit("durationchange");
-  assert.equal(h.video.currentTime, 42);
-  assert.equal(h.video.paused, true);
   h.play();
+  assert.equal(h.video.currentTime, 42);
   h.position(60);
   h.emit("canplay");
-  assert.equal(h.video.currentTime, 60, "later metadata does not seek a second time");
+  h.emit("playing");
+  assert.equal(h.video.currentTime, 60, "later events do not seek again");
 });
 
-test("manual playback before duration is known is not interrupted by a late restore", () => {
-  const stored = { [key("111@c.us", idA)]: { time: 42, updated: 100 * day } };
-  const h = setup({ stored });
+test("a video already well under way is not moved by a late duration", () => {
+  const h = setup({ stored: saved });
   h.video.duration = NaN;
   h.open(idA, "blob:late");
   h.play();
@@ -179,7 +213,6 @@ test("manual playback before duration is known is not interrupted by a late rest
   h.video.duration = 120;
   h.emit("durationchange");
   assert.equal(h.video.currentTime, 4);
-  assert.equal(h.video.paused, false);
 });
 
 test("a reused player switches messages on loaded data even without emptied", () => {
@@ -191,7 +224,9 @@ test("a reused player switches messages on loaded data even without emptied", ()
   h.video.__reactFiber$test.memoizedProps.msg.id._serialized = idB;
   h.video.currentSrc = "blob:b";
   h.video.currentTime = 0;
+  h.video.paused = true;
   h.emit("loadeddata");
+  h.play();
   assert.equal(h.video.currentTime, 23);
   assert.equal(h.data()[key("111@c.us", idA)].time, 40);
 });
