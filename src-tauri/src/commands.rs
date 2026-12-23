@@ -1468,6 +1468,7 @@ pub async fn remove_account(
         || {
             let summary_cleanup = crate::chat_summary::delete_account(&app, &removed.id);
             let bookmark_cleanup = crate::bookmarks::delete_account(&app, &removed.id);
+            let news_cleanup = crate::news::delete_account(&app, &removed.id);
             let standin_cleanup = crate::autoreply::delete_account(&app, &removed.id);
             let schedule_cleanup = crate::scheduled_messages::remove_account(&app, &removed.id);
             let media_cleanup = crate::media_cleanup::remove_account(&app, &removed.id);
@@ -1480,6 +1481,7 @@ pub async fn remove_account(
             let errors: Vec<_> = [
                 summary_cleanup,
                 bookmark_cleanup,
+                news_cleanup,
                 standin_cleanup,
                 schedule_cleanup,
                 media_cleanup,

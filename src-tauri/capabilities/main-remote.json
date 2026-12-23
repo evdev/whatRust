@@ -58,6 +58,7 @@
     "allow-chat-summaries",
     "allow-chat-summary-delete",
     "allow-bookmarks",
+    "allow-news",
     "allow-todo-list",
     "allow-todo-bind-identity",
     "allow-attention-list",

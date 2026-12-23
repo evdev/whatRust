@@ -1029,6 +1029,7 @@
     companion.appendChild(buttonRow(L("Criar resumo", "Create summary"), "", "open"));
     companion.appendChild(buttonRow(L("Mensagens agendadas", "Scheduled messages"), "", "scheduled"));
     if (typeof root.__wrBookmarkMenu === "function") companion.appendChild(buttonRow(L("Marcadores", "Bookmarks"), "", "bookmarks"));
+    if (root.__wrNews && pending.chat && root.__wrNews.eligible(pending.chat.id)) companion.appendChild(buttonRow(L("Ler como notícias", "Read as news"), "", "news"));
   }
 
   function findMenu(point) {
@@ -1953,6 +1954,15 @@
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
       document.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true }));
       if (matches && typeof root.__whatrustScheduleOpen === "function") root.__whatrustScheduleOpen(true, { id: chat.id, name: chat.name });
+      return;
+    }
+    if (action === "news") {
+      var newsChat = pending.chat;
+      var sameNews = sameChat(newsChat);
+      hideCompanion();
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+      document.dispatchEvent(new KeyboardEvent("keyup", { key: "Escape", code: "Escape", bubbles: true }));
+      if (sameNews && root.__wrNews) root.__wrNews.start(newsChat.id);
       return;
     }
     if (action === "open") {

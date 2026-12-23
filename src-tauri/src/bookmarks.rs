@@ -44,7 +44,7 @@ pub struct BookmarkRequest {
     chat_aliases: Vec<String>,
 }
 
-fn profile(window: &Webview, app: &AppHandle) -> Result<String, String> {
+pub(crate) fn profile(window: &Webview, app: &AppHandle) -> Result<String, String> {
     integration::remote(window)?;
     lock::require_unlocked(app)?;
     let id = accounts::id_from_label(window.label())
@@ -64,7 +64,7 @@ fn require_profile(
     Ok(())
 }
 
-async fn identity(window: &Webview) -> Result<(String, Option<String>), String> {
+pub(crate) async fn identity(window: &Webview) -> Result<(String, Option<String>), String> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     window
         .eval_with_callback("(() => { const a=window.__wrMediaAccountIdentity?.() || ''; const lid=window.__wrLegacyAccountIdentity?.() || ''; return a && a === window.__wrMediaAccountIdentity?.() ? a+'|'+lid : ''; })()", move |value| {

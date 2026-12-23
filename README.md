@@ -110,6 +110,17 @@ Open the chat header menu and choose **Create summary**. Enter a number of **Hou
 
 The summary is a local card you can copy, refresh, or delete. Cancelling a refresh keeps the previous summary. whatRust asks before sending chat text to the provider the first time. You can revoke access in **Settings → Transcription → Chat summaries**.
 
+### Read a news channel or group like a feed
+
+Open a channel or group that only sends news, open its header menu, and choose **Read as news**. From then on, clicking that chat shows a list of stories instead of the conversation. Each story has its own read mark, kept on this computer, so opening the chat on your phone does not clear your list.
+
+- Filter by **Unread**, **All**, **Read**, or **Saved**, search the stories, and switch between titles only, magazine, and cards. **Mark all read** has an **Undo**.
+- Open a story to read it on its own page. **J** and **K** move between stories, **M** toggles the read mark, **S** saves, and **Esc** goes back.
+- **Copy message**, **Share by email**, and **Forward on WhatsApp** work from each story. An email draft carries text and links. Attach photos yourself.
+- Saving a story also stars the message in WhatsApp, and starring it on your phone saves it here.
+- Reading here does not open the chat or send read receipts. When you finish every story, whatRust clears WhatsApp's own count, which does send them. Turn that off in the reader's **⋮** menu, where you can also stop reading the chat as news.
+- **Chat view** switches to the ordinary conversation.
+
 ### Keep track of who owes a reply
 
 Right-click a message and choose **Add to To-Do**, **Waiting on them**, or **I owe a reply**. To-dos can have due dates, reminders, priorities, and repeats. Reply watches live in the separate **Replies** view. They can clear when the expected person sends a later message in that chat, and you can also clear them yourself.
@@ -138,7 +149,7 @@ Use the saved provider API key, a signed-in Claude Code, Grok, Codex, or Antigra
 
 ### Accounts, language, and everyday use
 
-- **Accounts.** Add, rename, reorder, remove, or pick the account that opens first in **Settings → Accounts**. Accounts have separate logins. whatRust loads the startup account first and opens other accounts when you switch to them or when a scheduled message needs them. With more than one account, use **Ctrl+1** through **Ctrl+9** (**Cmd** on Mac) to switch by position. In single-window mode, the title shows other accounts with unread chats, and Windows 11 uses an account-coloured border. Multiple accounts on macOS require macOS 14 or later. Removing an account also removes its saved summaries, transcripts, to-dos, and stand-in files.
+- **Accounts.** Add, rename, reorder, remove, or pick the account that opens first in **Settings → Accounts**. Accounts have separate logins. whatRust loads the startup account first and opens other accounts when you switch to them or when a scheduled message needs them. With more than one account, use **Ctrl+1** through **Ctrl+9** (**Cmd** on Mac) to switch by position. In single-window mode, the title shows other accounts with unread chats, and Windows 11 uses an account-coloured border. Multiple accounts on macOS require macOS 14 or later. Removing an account also removes its saved summaries, transcripts, news stories, to-dos, and stand-in files.
 - **Sleep unused accounts.** In single-window mode, choose an idle period under **Settings → Appearance → Sleep unused accounts** to free memory used by background accounts. A sleeping account resumes when opened and receives no notifications while asleep.
 - **English by default.** Settings and the whatRust interface open in English by default. Brazilian Portuguese is available under **Settings → Appearance → Language**, and an existing choice is kept. The language for transcript translation is separate.
 - **Source device.** The icon next to a message's timestamp can suggest Apple, Android, or a computer when the message ID gives a clue. You can turn it off under **Settings → Appearance**.
@@ -147,7 +158,7 @@ Use the saved provider API key, a signed-in Claude Code, Grok, Codex, or Antigra
 
 ## What stays on your computer
 
-Transcription audio is processed locally. The resulting transcripts, saved summaries, to-dos, reply watches, and stand-in instructions are stored on this computer. A saved chat summary is a card inside whatRust and won't appear on your phone or in the conversation.
+Transcription audio is processed locally. The resulting transcripts, saved summaries, news stories and their read marks, to-dos, reply watches, and stand-in instructions are stored on this computer. A saved chat summary is a card inside whatRust and won't appear on your phone or in the conversation.
 
 Message actions read text locally. When you open an address or start a call, email, or calendar event, whatRust passes the corresponding details to the selected app or service. Calendar exports contain the reviewed title and times, without the chat transcript or invitees.
 

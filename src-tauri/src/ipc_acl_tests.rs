@@ -56,6 +56,7 @@ const PAGE_COMMANDS: &[&str] = &[
     "chat_summaries",
     "chat_summary_delete",
     "bookmarks",
+    "news",
     "attention_list",
     "attention_bind_identity",
     "attention_suspend",
