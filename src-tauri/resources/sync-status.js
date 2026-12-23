@@ -302,15 +302,30 @@
     return (gap || 0) >= lim.immediateMs ? lim.proveMs : lim.graceMs;
   }
 
+  function stallConfirmed(state, lim) {
+    if (!state.reading || !state.reading.live) return false;
+    return !!state.sawLiveEvent ||
+      (state.trafficAt != null && state.trafficAt >= state.wakeAt + lim.trafficSettleMs);
+  }
+
+  // Once the session has shown it survived a pause, the pause is over. Left
+  // armed, a socket that dips for a moment hours later would warn at once
+  // instead of having to stay down for holdMs.
+  function settleStall(state, limits) {
+    if (state.wakeAt == null || !stallConfirmed(state, limits || LIMITS)) return state;
+    var next = clone(state);
+    next.wakeAt = null;
+    next.stallGap = 0;
+    next.stallCause = "";
+    next.sawLiveEvent = false;
+    return next;
+  }
+
   function assess(state, now, limits) {
     var lim = limits || LIMITS;
     var stalled = state.wakeAt != null;
     var reading = state.reading;
-    var live = !!(reading && reading.live);
-    var confirmed = !stalled || !!(
-      (state.sawLiveEvent && live) ||
-      (state.trafficAt != null && state.trafficAt >= state.wakeAt + lim.trafficSettleMs && live)
-    );
+    var confirmed = !stalled || stallConfirmed(state, lim);
     var proved = state.trafficAt != null && state.trafficSince != null &&
       state.trafficAt - state.trafficSince >= lim.trafficSettleMs;
     var recoveryHolds = proved && elapsed(state.trafficAt, now) <= lim.recoveryMs;
@@ -523,6 +538,7 @@
     // the tray, so Reconnect is still there after the button is dismissed.
     function publish() {
       var now = Date.now();
+      state = settleStall(state, LIMITS);
       state = settleDismiss(state, now, LIMITS);
       var raw = assess(withDismiss(state, ""), now, LIMITS);
       var next = assess(state, now, LIMITS);
@@ -641,6 +657,7 @@
     function onTraffic() {
       var now = Date.now();
       state = noteTraffic(noteTick(state, now, LIMITS.stallMs), now);
+      state = settleStall(state, LIMITS);
       scheduleGrace();
       // An offline warning has to be rechecked too. Traffic is the only
       // evidence that will clear it while the socket reading is still wrong.
@@ -701,6 +718,7 @@
     noteTick: noteTick,
     noteVisibility: noteVisibility,
     noteTraffic: noteTraffic,
+    settleStall: settleStall,
     noteReading: noteReading,
     noteBrowser: noteBrowser,
     noteDom: noteDom,

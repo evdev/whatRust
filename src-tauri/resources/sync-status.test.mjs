@@ -518,3 +518,48 @@ test("time spent paused does not count as time offline", () => {
   assert.equal(api.assess(state, wake, limits), "hidden", "the network gets a moment to return");
   assert.equal(api.assess(state, wake + limits.holdMs, limits), "stale");
 });
+
+test("a proved session forgets the pause, but an unproved one does not", () => {
+  const api = load();
+  const limits = api.LIMITS;
+  const live = { live: true, pending: false };
+  let state = api.noteLoggedIn(api.initialState(), true);
+  state = api.noteReading(api.noteTick(state, 0, limits.stallMs), live, 0);
+  const wake = 218_000;
+  state = api.noteReading(api.noteTick(state, wake, limits.stallMs), live, wake);
+  assert.equal(api.settleStall(state, limits).wakeAt, wake, "no traffic yet");
+  state = api.noteTraffic(state, wake + limits.trafficSettleMs);
+  state = api.settleStall(state, limits);
+  assert.equal(state.wakeAt, null);
+  const later = wake + 60 * 60 * 1000;
+  state = api.noteReading(state, { live: false, pending: false }, later);
+  assert.equal(api.assess(state, later, limits), "hidden", "a momentary dip is not a stall");
+  assert.equal(api.assess(state, later + limits.holdMs, limits), "offline", "a socket that stays down still warns");
+});
+
+test("a momentary socket dip hours after a pause raises no warning in the page", () => {
+  let clock = 1_000_000, check, handlers = {};
+  const lines = [], wpp = liveSocket();
+  wpp.on = (name, fn) => { handlers[name] = fn; };
+  const node = () => ({ style: {}, setAttribute() {}, addEventListener() {}, appendChild() {} });
+  const target = {
+    Object, String, Promise, WeakMap, WeakSet, Set, Math, Reflect, Proxy, Date: { now: () => clock },
+    location: { origin: "https://web.whatsapp.com" }, WPP: wpp, addEventListener() {}, setTimeout: () => 1, setInterval: () => 1,
+    document: { visibilityState: "hidden", documentElement: node(), createElement: node, addEventListener() {},
+      getElementById: (id) => (id === "pane-side" ? {} : null), querySelector: () => null, querySelectorAll: () => [] },
+    __TAURI__: { core: { invoke: async (name, args) => { if (args?.msg) lines.push(args.msg); } } },
+  };
+  target.window = target;
+  vm.runInNewContext(source, target, { filename: "sync-status.js" });
+  check = target.__wrSyncRefresh;
+  check();
+  clock += 218_000; check();
+  clock += 3_000; handlers["chat.new_message"]({ id: { fromMe: false } });
+  for (let i = 0; i < 60; i++) { clock += 60_000; check(); }
+  wpp.whatsapp.Socket.state = 2; check();
+  clock += 500; wpp.whatsapp.Socket.state = 1; check();
+  assert.deepEqual(lines, []);
+  clock += 60_000; wpp.whatsapp.Socket.state = 2; check();
+  clock += 13_000; check();
+  assert.match(lines[0], /shown \(offline\)/, "a lasting drop still warns");
+});
