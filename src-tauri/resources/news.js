@@ -813,16 +813,84 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     if (!side || side.width > root.innerWidth - 240) return { left: 0, top: 0, right: root.innerWidth, bottom: root.innerHeight };
     return { left: right ? 0 : side.right, right: right ? side.left : root.innerWidth, top: Math.max(0, side.top), bottom: root.innerHeight };
   }
+  /* WhatsApp's menus open under the reader, whatever its z-index: it has to
+   * stand above the whole page, and they are part of that page. So the reader
+   * is cut out where one is open, which also lets the menu take the clicks. */
+  const MODAL = "[role='dialog'], [aria-modal='true'], [data-animate-modal-popup]";
+  function openMenus(box) {
+    const side = doc.getElementById("side"), found = new Set();
+    const over = node => {
+      if (node.closest("[id^='__whatrust'], #pane-side") || node.closest(MODAL) || node.querySelector("[data-id], " + MODAL) || side && node.contains(side)) return null;
+      const at = node.getBoundingClientRect();
+      return at.width >= 40 && at.height >= 20 && at.width <= 640 && at.height <= root.innerHeight && at.right > box.left + 8 && at.left < box.right - 8 && at.bottom > box.top && at.top < box.bottom ? at : null;
+    };
+    doc.querySelectorAll("[role='menu'], [role='listbox'], ul").forEach(node => {
+      if (node.closest("#main, #side") || root.getComputedStyle(node).visibility === "hidden" || !over(node)) return;
+      // Its background and corners can belong to a box just around it.
+      let panel = node;
+      for (let up = node.parentElement; up && over(up); up = up.parentElement) {
+        const a = panel.getBoundingClientRect(), b = up.getBoundingClientRect();
+        if (b.width > a.width + 48 || b.height > a.height + 48) break;
+        panel = up;
+      }
+      if (panel !== node || node.matches("[role]") || /^(?:absolute|fixed)$/.test(root.getComputedStyle(node).position)) found.add(panel);
+    });
+    // Anything else small that crosses the reader's edge floats too, since the
+    // page's own columns end there.
+    const right = box.left < 10 && box.right < root.innerWidth - 10, edge = right ? box.right : box.left;
+    if (edge > 10) for (let y = box.top + 10; y < box.bottom; y += 20) {
+      const stack = doc.elementsFromPoint(right ? edge - 9 : edge + 9, y), top = stack.find(node => !node.closest("[id^='__whatrust']"));
+      let floating = null;
+      for (let up = top; up && up !== doc.body; up = up.parentElement) {
+        const rect = up.closest("#side") ? null : over(up);
+        if (rect && rect.left < edge - 8 && rect.right > edge + 8) floating = up;
+      }
+      if (floating) found.add(floating);
+    }
+    return [...found].filter(node => ![...found].some(other => other !== node && other.contains(node)));
+  }
+  function cutHoles(box) {
+    const menus = openMenus(box), holes = menus.map(node => {
+      const at = node.getBoundingClientRect(), radius = Math.min(parseFloat(root.getComputedStyle(node).borderTopLeftRadius) || 0, at.width / 2, at.height / 2);
+      const l = at.left - box.left, t = at.top - box.top, r = at.right - box.left, b = at.bottom - box.top, c = "A" + radius + " " + radius + " 0 0 1 ";
+      return "M" + (l + radius) + " " + t + "H" + (r - radius) + c + r + " " + (t + radius) + "V" + (b - radius) + c + (r - radius) + " " + b + "H" + (l + radius) + c + l + " " + (b - radius) + "V" + (t + radius) + c + (l + radius) + " " + t + "Z";
+    });
+    // Where a submenu overlaps its menu the two cuts would cancel out.
+    menus.forEach((node, i) => menus.slice(i + 1).forEach(other => {
+      const a = node.getBoundingClientRect(), b = other.getBoundingClientRect();
+      const l = Math.max(a.left, b.left) - box.left, t = Math.max(a.top, b.top) - box.top, r = Math.min(a.right, b.right) - box.left, e = Math.min(a.bottom, b.bottom) - box.top;
+      if (r > l && e > t) holes.push("M" + l + " " + t + "H" + r + "V" + e + "H" + l + "Z");
+    }));
+    const clip = holes.length ? "path(evenodd, \"M0 0H" + (box.right - box.left) + "V" + (box.bottom - box.top) + "H0Z" + holes.join("") + "\")" : "";
+    if (view.clip !== clip) { view.clip = clip; view.host.style.clipPath = clip; }
+    return holes.length > 0;
+  }
+  // Follow a menu while it opens, moves and closes.
+  let following = 0, followUntil = 0;
+  function followMenus() {
+    if (!view) return;
+    followUntil = Date.now() + 700;
+    if (following) return;
+    const step = () => {
+      following = 0;
+      if (!view || view.host.hidden) return;
+      if (cutHoles(area()) || Date.now() < followUntil) following = root.requestAnimationFrame(step);
+    };
+    following = root.requestAnimationFrame(step);
+  }
+  ["pointerdown", "click", "contextmenu", "keydown"].forEach(name => root.addEventListener(name, followMenus, true));
+
   function place() {
     if (!view) return;
     const box = area(), style = view.host.style;
     const next = [box.left, box.top, box.right - box.left, box.bottom - box.top].map(Math.round);
     ["left", "top", "width", "height"].forEach((name, i) => { if (style[name] !== next[i] + "px") style[name] = next[i] + "px"; });
+    cutHoles(box);
     const now = theme();
     if (view.frame.dataset.theme !== now) view.frame.dataset.theme = now;
     // A WhatsApp dialog must stay reachable. Most open above the reader.
     const covers = [...doc.querySelectorAll("[role='dialog'], [data-animate-modal-popup]")].some(node => {
-      if (node.closest("[id^='__whatrust']")) return false;
+      if (node.closest("[id^='__whatrust']") || !node.getClientRects().length) return false;
       const at = node.getBoundingClientRect();
       const left = Math.max(at.left, box.left), right = Math.min(at.right, box.right), top = Math.max(at.top, box.top), bottom = Math.min(at.bottom, box.bottom);
       if (right - left < 40 || bottom - top < 40) return false;
@@ -852,7 +920,10 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     shadow.append(el("style", { text: CSS }), frame);
     frame.addEventListener("click", closeMenu, true);
     // WhatsApp must not treat typing or clicks here as its own.
-    ["click", "dblclick", "pointerdown", "mousedown", "pointerup", "mouseup", "contextmenu"].forEach(name => host.addEventListener(name, event => event.stopPropagation()));
+    ["click", "dblclick", "pointerdown", "mousedown", "pointerup", "mouseup", "contextmenu"].forEach(name => host.addEventListener(name, event => {
+      // An open WhatsApp menu closes on a click outside it, such as this one.
+      if (!view || !view.clip) event.stopPropagation();
+    }));
     const now = view = { chat, host, frame, column: column(row), filter: "unread", query: "", items: [], more: false, busy: false, story: null,
       under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "", cards: new WeakMap(), stories: new WeakMap() };
     // An open chat behind the reader would keep marking its messages read.
@@ -1443,8 +1514,8 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   function mailto(item, limit) {
     const enc = value => encodeURIComponent(value.replace(/\r?\n/g, "\r\n"));
     const subject = enc(headline(item).title.slice(0, 160));
-    let body = strip(fullText(item));
-    if (item.link && !body.includes(item.link) && !body.includes(item.link.replace(/\/$/, ""))) body += "\n\n" + item.link;
+    let body = emailText(item);
+    if (item.link && !WHATSAPP_LINK.test(item.link) && !body.includes(item.link) && !body.includes(item.link.replace(/\/$/, ""))) body += "\n\n" + item.link;
     let url = "mailto:?subject=" + subject + "&body=" + enc(body);
     if (url.length <= limit) return { url, cut: false };
     const chars = [...body];
@@ -1453,13 +1524,76 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     url = "mailto:?subject=" + subject + "&body=" + enc(chars.slice(0, low).join("") + "…");
     return { url, cut: true };
   }
+  // Invites and chat links open nothing for someone outside the chat.
+  const WHATSAPP_LINK = /(?:https?:\/\/)?(?:(?:chat|api|web|www)\.)?(?:whatsapp\.com|wa\.me)\/[^\s<>"]*/i;
+  function emailText(item) {
+    const all = new RegExp(WHATSAPP_LINK.source, "gi"), out = [];
+    strip(fullText(item)).split("\n").forEach(line => {
+      if (!WHATSAPP_LINK.test(line)) { out.push(line); return; }
+      const rest = line.replace(all, "").replace(/\s+/g, " ").trim();
+      // "Join our group: link" goes as a whole. A sentence keeps its words.
+      if (rest.length > 60) { out.push(rest); return; }
+      if (/[\p{L}\p{N}]/u.test(rest)) return;
+      let last = out.length - 1;
+      while (last > 0 && !out[last].trim()) last--;
+      // The invitation can also stand on the line above its link.
+      if (last > 0 && out[last].length <= 80 && /(?::|[^\p{L}\p{N}\s.!?…,;)"'״׳%])\s*$/u.test(out[last])) out.length = last;
+    });
+    return out.join("\n").replace(/\n{3,}/g, "\n\n").trim();
+  }
+  const onMac = () => /Mac/.test(root.navigator.platform || "");
+  const MAX_MAIL_FILE = 25 * 1024 * 1024;
+  const FILE_NAMES = () => ({ image: L("A foto", "The photo"), video: L("O vídeo", "The video"), gif: L("O GIF", "The GIF"), audio: L("O áudio", "The audio"), document: L("O documento", "The document") });
+  const ENDINGS = { "image/jpeg": "jpg", "image/png": "png", "image/webp": "webp", "image/gif": "gif", "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm", "audio/ogg": "ogg", "audio/mpeg": "mp3", "audio/mp4": "m4a", "audio/aac": "aac", "application/pdf": "pdf" };
+  async function fileName(item, blob) {
+    if (item.kind === "document") {
+      try { const name = field(await bounded(root.WPP.chat.getMessageById(item.id), 15000), "filename"); if (typeof name === "string" && name.trim()) return name.trim().slice(-120); } catch (_) {}
+    }
+    const ending = ENDINGS[blob.type.split(";")[0].trim().toLowerCase()];
+    return (headline(item).title.replace(/[^\p{L}\p{N} _-]+/gu, "").trim().slice(0, 60).trim() || "story") + (ending ? "." + ending : "");
+  }
+  // The head's length, the head, then the file. See news_mail.rs.
+  async function sendMail(head, blob) {
+    const text = new TextEncoder().encode(JSON.stringify(head)), file = blob ? new Uint8Array(await blob.arrayBuffer()) : new Uint8Array(0);
+    const bytes = new Uint8Array(4 + text.length + file.length);
+    new DataView(bytes.buffer).setUint32(0, text.length, true);
+    bytes.set(text, 4);
+    bytes.set(file, 4 + text.length);
+    return root.__TAURI__.core.invoke("news_email", bytes);
+  }
+  let mailing = false;
+  async function emailFile(item) {
+    if (mailing) return;
+    mailing = true;
+    const at = epoch, name = FILE_NAMES()[item.kind], url = mailto(item, 12000).url;
+    let result = "failed";
+    toast(L("Preparando o e-mail…", "Getting the email ready…"), null, 90000);
+    try {
+      const blob = await download(item);
+      if (at !== epoch) return;
+      if (!blob || !blob.size) throw new Error("empty");
+      if (blob.size > MAX_MAIL_FILE) result = "large";
+      else result = await sendMail({ subject: headline(item).title.slice(0, 160), body: emailText(item), name: await fileName(item, blob) }, blob);
+    } catch (_) { /* The words can still go without it. */ }
+    finally { mailing = false; }
+    log("email file=" + result + ", " + item.kind + ", " + kindOf(chatOfMessage(item.id)));
+    if (at !== epoch) return;
+    if (result === "attached") { toast(name + L(" vai junto no rascunho", " is attached to the draft")); return; }
+    toast(name + (result === "copied" ? L(" foi copiado. No e-mail, clique no texto e pressione ⌘V para anexar.", " is copied. In the email, click in the message and press ⌘V to add it.")
+      : result === "large" ? L(" passa de 25 MB, o limite do e-mail. O rascunho tem só o texto.", " is over 25 MB, too big for email. The draft has only the text.")
+        : L(" não está disponível. O rascunho tem só o texto.", " is not available. The draft has only the text.")), null, 30000);
+    // Time to read that before the mail app comes to the front.
+    await new Promise(done => setTimeout(done, 1500));
+    if (at === epoch) sendMail({ subject: "", body: "", url }).catch(failed);
+  }
   function email(item) {
+    if (onMac() && FILE_NAMES()[item.kind]) { emailFile(item); return; }
     // Windows hands the address over on a command line of about 2,000 characters.
     const mail = mailto(item, root.__WHATRUST_WINDOWS__ ? 1900 : 12000);
     const open = () => root.open(mail.url, "_blank", "noopener");
     if (!mail.cut) { open(); toast(L("Abrindo um rascunho no seu e-mail", "Opening a draft in your mail app")); return; }
     // Both need the click that asked for them, so neither waits for the other.
-    const copied = writeClipboard(strip(fullText(item)));
+    const copied = writeClipboard(emailText(item));
     open();
     copied.then(ok => { toast(ok ? L("A notícia é longa. O texto completo foi copiado para você colar no e-mail.", "This story is long. The full text was copied, so you can paste it into the email.") : L("A notícia é longa. O e-mail tem só o começo.", "This story is long. The email has only its beginning.")); });
   }
@@ -1570,7 +1704,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
 
   root.addEventListener("keydown", event => {
     if (!view || view.host.hidden || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
-    if (view.picker) return;
+    if (view.picker || view.clip) return;
     const focus = doc.activeElement;
     if (focus && focus !== view.host && (focus.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(focus.tagName))) return;
     if (view.search && view.host.shadowRoot.activeElement === view.search) return;

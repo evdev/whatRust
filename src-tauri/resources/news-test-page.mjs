@@ -17,7 +17,7 @@ body{margin:0;font:15px -apple-system,Roboto,sans-serif;${theme === "dark" ? "ba
 <script>
 window.__WHATRUST_TEST = true; window.__WR_LANG = "en"; window.__whatrustLocked = false;
 const NEWS = "120363001@newsletter", GROUP = "120363002@g.us", FRIEND = "15550001@c.us";
-const NOW = Date.now(), listeners = {}, starListeners = [], logs = [], calls = { read: [], star: [], forward: [], opened: [], mail: [], copied: [] };
+const NOW = Date.now(), listeners = {}, starListeners = [], logs = [], calls = { files: [], read: [], star: [], forward: [], opened: [], mail: [], copied: [] };
 let who = "15559999@c.us", active = "", breakRows = false, rowsKnow = true, starsWork = true;
 class Model { constructor(values) { Object.assign(this, values); } }
 const message = (chat, n, body, more = {}) => ({ id: { _serialized: "false_" + chat + "_MSG" + String(n).padStart(4, "0") + (chat.endsWith("@g.us") ? "_15550002@c.us" : ""), fromMe: false }, type: "chat", t: Math.floor((NOW - (100 - n) * 60000) / 1000), body, star: false, notifyName: "Ana", ...more });
@@ -59,9 +59,15 @@ window.WPP = { isReady: true, on: (name, run) => (listeners[name] ||= []).push(r
   ChatStore: { getModelsArray: () => [models[GROUP], models[FRIEND]] }, NewsletterStore: { getModelsArray: () => [models[NEWS]] } } };
 // The rules of news.rs, in memory.
 const saved = {};
+let mailApp = "copied";
 let revision = 0, delayReply = () => 0, failNext = "";
 window.__TAURI__ = { core: { invoke: async (command, args) => {
   if (command === "dlog") { logs.push(args.msg); return; }
+  if (command === "news_email") {
+    const size = new DataView(args.buffer).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(args.slice(4, 4 + size)));
+    if (args.length === 4 + size) { calls.mail.push(head.url); return "text"; }
+    calls.files.push({ ...head, size: args.length - 4 - size }); return mailApp;
+  }
   if (command !== "news") throw new Error("unexpected " + command);
   const request = structuredClone(args.request), account = saved[who] ||= {}, id = request.chat_id;
   if (request.expected_identity !== who) throw "bad_request";

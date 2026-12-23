@@ -118,7 +118,7 @@ Open a channel or group that only sends news, open its header menu, and choose *
 - In **Unread** and **Saved**, click **Newest first** to switch to **Oldest first** and read the news in the order it happened. Each chat remembers your choice.
 - **Expanded** shows every story in full. Stories are marked as read as you scroll past them. Turn that off in the reader's **⋮** menu.
 - In the other views, open a story to read it on its own page. **J** and **K** move between stories, **M** toggles the read mark, **S** saves, and **Esc** goes back.
-- **Copy message**, **Share by email**, and **Forward on WhatsApp** work from each story. An email draft carries text and links. Attach photos yourself.
+- **Copy message**, **Share by email**, and **Forward on WhatsApp** work from each story. An email draft carries the text, without WhatsApp invite links. On a Mac it also takes the story's photo, video, or file, up to 25 MB: attached in Apple Mail and Outlook, and copied for you to paste with **⌘V** in Gmail and other mail apps. On Windows and Linux, attach it yourself.
 - Saving a story also stars the message in WhatsApp, and starring it on your phone saves it here.
 - Reading here does not open the chat or send read receipts. When you finish every story, whatRust clears WhatsApp's own count, which does send them. Turn that off in the reader's **⋮** menu, where you can also stop reading the chat as news.
 - **Chat view** switches to the ordinary conversation.

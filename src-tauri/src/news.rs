@@ -748,6 +748,9 @@ pub async fn news(
     let root = app.path().app_data_dir().map_err(fail)?;
     let path = store_path(&root, &account, &who.0);
     // Nothing is written to disk for people who never use the reader.
+    if matches!(request.action, Action::Chats) {
+        crate::news_mail::clean_old(&app);
+    }
     if matches!(request.action, Action::Chats) && !path.exists() {
         return Ok(NewsReply {
             revision: REVISION.fetch_add(1, Ordering::Relaxed),
@@ -778,6 +781,7 @@ fn delete_account_data(root: &Path, account: &str) -> Result<(), String> {
 
 pub fn delete_account(app: &AppHandle, account: &str) -> Result<(), String> {
     let _guard = lock::guard(&GATE);
+    crate::news_mail::delete_all(app);
     let root = app.path().app_data_dir().map_err(fail)?;
     delete_account_data(&root, account)
 }

@@ -51,6 +51,7 @@ mod menubar;
 mod mp4audio;
 mod native_icon;
 mod news;
+mod news_mail;
 mod notif_icon;
 mod notify;
 mod opener;
@@ -390,6 +391,7 @@ pub fn run() {
             chat_summary::chat_summary_delete,
             bookmarks::bookmarks,
             news::news,
+            news_mail::news_email,
             chat_summary::clear_chat_summary_consent,
             voice::fluidvoice_status,
             voice::open_fluidvoice_windows,

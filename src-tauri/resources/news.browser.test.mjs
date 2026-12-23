@@ -283,3 +283,27 @@ test("every view has the same shortcut buttons, and forwarding works from the li
   byLabel("Forward on WhatsApp", ui().querySelector(".row")).click(); ui().querySelector(".pick label input").click(); const fresh = message(NEWS, 99, "While choosing"); models[NEWS].history.push(fresh); emit("chat.new_message", fresh); await until(() => titles().includes("While choosing"), "story"); check(ui().querySelector(".pick label input").checked, "the picker closed or lost the choice");
   [...ui().querySelectorAll(".pick button")].find(item => item.textContent === "Forward").click(); await until(() => calls.forward.length === 1, "forwarded");
 `));
+
+test("an email leaves out WhatsApp invites and takes the photo along on a Mac", options, () => run(`
+  const pic = document.createElement("canvas").toDataURL("image/jpeg");
+  const texts = ["Harbor reopens\\nBoats are back at https://harborcity.example/a today.\\n\\nJoin our group:\\nhttps://chat.whatsapp.com/AbC123", "Rain tonight\\nTake a coat.\\n\\n👉 Join: https://whatsapp.com/channel/0029x"];
+  models[NEWS].history = texts.map((text, i) => message(NEWS, 60 - i, "", { type: "image", caption: text, picture: pic })); models[NEWS].unreadCount = 2;
+  ${tagged}
+  const mail = async (n, name) => { byLabel("Share by email", ui().querySelectorAll(".row")[n]).click(); await until(() => toastText().includes(name), name, 6000); };
+  await mail(0, "Opening a draft"); let body = new URL(calls.mail[0]).searchParams.get("body"); check(body === "Harbor reopens\\r\\nBoats are back at https://harborcity.example/a today.", "body " + JSON.stringify(body)); check(!calls.files.length, "file sent off the Mac");
+  Object.defineProperty(navigator, "platform", { value: "MacIntel" });
+  await mail(0, "The photo is copied"); check(calls.mail.length === 1, "the draft came before the message"); await until(() => calls.mail.length === 2, "draft"); check(!calls.mail[1].includes("whatsapp"), "invite kept");
+  check(calls.files[0].name === "Harbor reopens.jpg" && calls.files[0].size > 100 && !calls.files[0].body.includes("Join"), JSON.stringify(calls.files[0]));
+  mailApp = "attached"; await mail(1, "attached to the draft"); await wait(1700); check(calls.mail.length === 2, "two drafts"); check(calls.files[1].body === "Rain tonight\\nTake a coat.", calls.files[1].body);
+  WPP.chat.downloadMedia = async () => { throw new Error("gone"); }; await mail(1, "not available"); await until(() => calls.mail.length === 3, "text draft");
+`));
+
+test("WhatsApp's menus show in front of the reader and take the clicks", options, () => run(`${tagged}
+  const left = host().getBoundingClientRect().left, app = document.getElementById("app");
+  const menu = (css, tag = "div") => { const node = document.createElement(tag); node.style.cssText = "position:fixed;z-index:0;width:200px;height:180px;border-radius:16px;background:#fff;" + css; node.innerHTML = "<li>New list</li>"; app.append(node); return node; };
+  const top = (x, y) => document.elementFromPoint(x, y); document.body.click();
+  const plain = menu("left:" + (left - 60) + "px;top:200px"); await until(() => plain.contains(top(left + 60, 300)), "menu above the reader"); check(top(left + 300, 300) === host() && top(left + 60, 420) === host(), "too much of the reader cut away");
+  const sub = menu("left:" + (left + 100) + "px;top:260px", "ul"); await until(() => sub.contains(top(left + 250, 400)), "submenu"); check(top(left + 120, 300) !== host(), "overlap filled in");
+  let closed = 0; document.addEventListener("click", () => closed++); ui().querySelector("h1").click(); check(closed === 1, closed + " a click on the reader did not reach WhatsApp's menu"); key("Escape"); check(host(), "Escape closed the reader instead of the menu");
+  plain.remove(); sub.remove(); await until(() => top(left + 60, 300) === host() && !host().style.clipPath, "reader whole again"); ui().querySelector("h1").click(); check(closed === 1, "clicks leak without a menu");
+`));
