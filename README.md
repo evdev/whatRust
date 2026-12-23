@@ -114,8 +114,10 @@ The summary is a local card you can copy, refresh, or delete. Cancelling a refre
 
 Open a channel or group that only sends news, open its header menu, and choose **Read as news**. From then on, clicking that chat shows a list of stories instead of the conversation. Each story has its own read mark, kept on this computer, so opening the chat on your phone does not clear your list.
 
-- Filter by **Unread**, **All**, **Read**, or **Saved**, search the stories, and switch between titles only, magazine, and cards. **Mark all read** has an **Undo**.
-- Open a story to read it on its own page. **J** and **K** move between stories, **M** toggles the read mark, **S** saves, and **Esc** goes back.
+- Filter by **Unread**, **All**, **Read**, or **Saved**, search the stories, and switch between titles only, magazine, cards, and expanded. **Mark all read** has an **Undo**.
+- In **Unread** and **Saved**, click **Newest first** to switch to **Oldest first** and read the news in the order it happened. Each chat remembers your choice.
+- **Expanded** shows every story in full. Stories are marked as read as you scroll past them. Turn that off in the reader's **⋮** menu.
+- In the other views, open a story to read it on its own page. **J** and **K** move between stories, **M** toggles the read mark, **S** saves, and **Esc** goes back.
 - **Copy message**, **Share by email**, and **Forward on WhatsApp** work from each story. An email draft carries text and links. Attach photos yourself.
 - Saving a story also stars the message in WhatsApp, and starring it on your phone saves it here.
 - Reading here does not open the chat or send read receipts. When you finish every story, whatRust clears WhatsApp's own count, which does send them. Turn that off in the reader's **⋮** menu, where you can also stop reading the chat as news.

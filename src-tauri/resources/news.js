@@ -300,7 +300,7 @@
 
   function reset() {
     epoch++;
-    closeReader();
+    closeReader(true);
     hidePill();
     chats = new Map();
     loadedFor = "";
@@ -549,7 +549,8 @@
   const ICONS = {
     check: "M4 12l5 5L20 6", checks: "M2 13l4 4L16 7M12 16l1 1L22 7", back: "M15 5l-7 7 7 7", up: "M6 15l6-6 6 6", down: "M6 9l6 6 6-6",
     copy: "M9 9h11v11H9zM5 15H4V4h11v1", mail: "M3 6h18v12H3zM3 7l9 7 9-7", fwd: "M14 6l6 6-6 6M20 12H10a6 6 0 0 0-6 6", book: "M6 4h12v17l-6-5-6 5z",
-    titles: "M4 6h16M4 12h16M4 18h16", magazine: "M4 5h5v5H4zM13 6h7M13 9h5M4 14h5v5H4zM13 15h7M13 18h5", cards: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
+    newest: "M7 4v16M3 16l4 4 4-4M14 6h7M14 12h5M14 18h3", oldest: "M7 20V4M3 8l4-4 4 4M14 6h3M14 12h5M14 18h7",
+    expanded: "M4 4h16v8H4zM4 16h16M4 20h11", titles: "M4 6h16M4 12h16M4 18h16", magazine: "M4 5h5v5H4zM13 6h7M13 9h5M4 14h5v5H4zM13 15h7M13 18h5", cards: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
     bubble: "M5 5h14v10H10l-5 4z", news: "M4 5h13v14H6a2 2 0 0 1-2-2zM17 9h3v8a2 2 0 0 1-2 2M7 9h7M7 12h7M7 15h4", more: "M12 5v.01M12 12v.01M12 19v.01",
     search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20", play: "M8 5l11 7-11 7z", close: "M6 6l12 12M18 6L6 18"
   };
@@ -598,7 +599,7 @@ header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:
 .right{margin-inline-start:auto;display:flex;align-items:center;gap:4px}.segs{display:flex;gap:2px;margin-inline-end:8px}
 .seg{height:32px;width:36px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--dim)}.seg:hover{background:var(--hov)}.seg[aria-pressed=true]{background:var(--up);color:var(--fg)}
 .find{flex:1 0 100%;display:flex;align-items:center;gap:10px;height:40px;border-radius:20px;background:var(--up);color:var(--dim);padding:0 6px 0 14px}.find input{flex:1;min-width:0;font:inherit;font-size:14px;color:var(--fg);background:none;border:0;outline:0}.find .ib{width:32px;height:32px}
-.scroll{flex:1;min-height:0;overflow:auto;padding:0 16px 32px;overscroll-behavior:contain}
+.scroll{overflow-anchor:none;flex:1;min-height:0;overflow:auto;padding:0 16px 32px;overscroll-behavior:contain}
 h2{margin:18px 12px 6px;font-size:14px;font-weight:600;color:var(--dim)}
 .row{position:relative;border-radius:12px}.row:hover{background:var(--hov)}.tools{display:flex;opacity:0}.row:hover .tools,.row:focus-within .tools{opacity:1}@media(hover:none){.tools{opacity:1}}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ac);flex:none}.read .dot{background:transparent}
@@ -613,16 +614,19 @@ h2{margin:18px 12px 6px;font-size:14px;font-weight:600;color:var(--dim)}
 .foot{display:flex;align-items:center;min-height:40px}.foot .when{margin-inline-end:auto}.magazine .foot{margin-top:2px;padding-inline-start:18px}.magazine .pic{width:164px;height:112px}
 .titles .row{display:flex;gap:12px;padding:2px 12px;align-items:center;min-height:46px}.titles .open{flex:1;min-width:0;padding:8px 0;display:flex;gap:12px;align-items:center}.titles .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.titles .when{width:66px;text-align:end}
 .cards .day{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px;padding:6px 12px 14px}.cards .row{border:1px solid var(--line);overflow:hidden;display:flex;flex-direction:column}.cards .pic{width:100%;height:140px;border-radius:0}.cards .open{padding:14px 14px 4px;display:flex;flex-direction:column;justify-content:flex-start;flex:1}.cards .t{font-size:16px;line-height:1.3}.cards .snip{margin-top:6px;font-size:14px;-webkit-line-clamp:7}.cards .haspic .snip{-webkit-line-clamp:2}.cards .foot{flex-wrap:wrap;padding:0 6px 6px 14px}
+.expanded.list{max-width:704px}.expanded .row,.expanded .row:hover{border-radius:0;background:none;padding:26px 12px 14px}.expanded section>h2{margin-top:22px}.expanded .day .row+.row,.expanded section+section .row:first-child{border-top:1px solid var(--line)}.expanded .head .dot{transform:translateY(-3px)}.expanded .t{margin:0;font-size:22px;line-height:1.25;font-weight:700;letter-spacing:-.005em;user-select:text;-webkit-user-select:text}.expanded .read .t{font-weight:700;color:var(--fg)}.expanded .read .dot{display:block}.expanded .read .pic{opacity:1}.expanded .foot{margin:2px 0 12px}.expanded .tools{opacity:1;margin-inline-end:-8px}
+.end{min-height:calc(100vh - 130px);padding:56px 20px;text-align:center;color:var(--dim)}.end b{display:block;font-size:18px;font-weight:600;color:var(--fg)}.end p{margin:6px 0 0}
 .empty{padding:96px 20px;text-align:center}.empty b{font-size:22px;font-weight:600}.empty p{margin:8px 0 20px;color:var(--dim)}.wait{padding:28px;text-align:center;color:var(--dim);font-size:14px}
 .top{display:flex;align-items:center;gap:2px;padding:8px 16px;flex:none}.top i{flex:1}.top u{width:1px;height:22px;background:var(--line);margin:0 8px}
 article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{margin:8px 0 10px;font-size:29px;line-height:1.2;font-weight:700;letter-spacing:-.01em;color:var(--fg);text-wrap:balance;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
 .meta{font-size:14px;color:var(--dim);margin-bottom:16px}.acts{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px}
-.story .pic{width:100%;min-height:180px;border-radius:12px;margin-bottom:22px}.story .pic img{position:static;height:auto;max-height:70vh;object-fit:contain}.story .pic .badge{position:absolute;width:60px;height:60px;inset:0;margin:auto}.story .pic video,.story .pic audio{width:100%;max-height:70vh}.story .pic.sound{min-height:72px}
+.story .pic,.expanded .pic{width:100%;min-height:180px;border-radius:12px;margin-bottom:22px}.story .pic img,.expanded .pic img{position:static;height:auto;max-height:70vh;object-fit:contain}.story .pic .badge,.expanded .pic .badge{position:absolute;width:60px;height:60px;inset:0;margin:auto}.story .pic video,.story .pic audio,.expanded .pic video,.expanded .pic audio{width:100%;max-height:70vh}.story .pic.sound,.expanded .pic.sound{min-height:72px}
 .text p{margin:0 0 16px;font-size:17px;line-height:1.6;color:var(--body);overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}.text a,.linkcard small{color:var(--link)}.text code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
 .linkcard{display:block;width:100%;border-radius:12px;background:var(--up);padding:14px 16px;margin:4px 0 20px}.linkcard b{display:block;font-weight:600;overflow-wrap:anywhere}.linkcard small{font-size:14px;overflow-wrap:anywhere}
 .menu{position:absolute;top:58px;right:16px;width:300px;padding:8px;border-radius:14px;background:var(--pane);border:1px solid var(--line);box-shadow:0 8px 28px #0006;z-index:3}.menu button{display:flex;align-items:center;gap:12px;width:100%;min-height:44px;padding:8px 14px;border-radius:8px;font-size:14px}.menu button:hover{background:var(--hov)}.menu span{flex:1}.sw{width:36px;height:20px;border-radius:10px;background:var(--dim);position:relative;flex:none}.sw::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff}.sw.on{background:var(--ac)}.sw.on::after{left:18px}
 .veil{position:absolute;inset:0;background:#0007;z-index:4;display:flex;align-items:center;justify-content:center}.pick{width:min(420px,calc(100% - 32px));max-height:min(560px,calc(100% - 48px));background:var(--pane);border-radius:16px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 48px #0008}.pick h3{margin:0;font-size:17px;padding:18px 20px 12px}.pick .find{flex:none;margin:0 16px 8px}.pick .names{flex:1;overflow:auto;padding:0 8px;min-height:120px}.pick label{display:flex;align-items:center;gap:12px;padding:0 12px;min-height:44px;border-radius:8px;cursor:pointer}.pick label:hover{background:var(--hov)}.pick label span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.pick input[type=checkbox]{width:18px;height:18px;accent-color:var(--ac);flex:none}.pick footer{display:flex;align-items:center;gap:8px;justify-content:flex-end;padding:12px 16px;border-top:1px solid var(--line)}.pick footer p{flex:1;margin:0;font-size:13px;color:var(--dim)}
-@container (max-width:620px){header{padding:12px}.bar{padding:10px 4px 4px}.scroll{padding:0 4px 24px}.magazine .pic{width:104px;height:78px}.story h2{font-size:24px}.act.fold span{display:none}.act.fold{padding:0 12px}}
+@container (max-width:620px){header{padding:12px}.bar{padding:10px 4px 4px}.scroll{padding:0 4px 24px}.magazine .pic{width:104px;height:78px}.story h2{font-size:24px}.expanded .t{font-size:20px}.act.fold span{display:none}.act.fold{padding:0 12px}}
+@container (max-width:860px){.bar .fold span{display:none}.bar .fold{padding:0 12px}}
 @media (prefers-reduced-motion:no-preference){.tools{transition:opacity .1s}}`;
 
   function theme() {
@@ -732,6 +736,13 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   function show(box, url, alt) {
     let img = box.querySelector("img");
     if (!img) { img = el("img", { alt }); box.prepend(img); }
+    const now = view, height = box.offsetHeight;
+    // A photo that grows above the reading place must not push it down.
+    img.onload = () => {
+      const grown = box.offsetHeight - height;
+      if (view === now && grown && now.scroll && now.scroll.contains(box) && box.getBoundingClientRect().top < now.scroll.getBoundingClientRect().top) now.scroll.scrollTop += grown;
+      img.onload = null;
+    };
     img.src = url;
   }
   let pictureLogged = false;
@@ -843,7 +854,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     // WhatsApp must not treat typing or clicks here as its own.
     ["click", "dblclick", "pointerdown", "mousedown", "pointerup", "mouseup", "contextmenu"].forEach(name => host.addEventListener(name, event => event.stopPropagation()));
     const now = view = { chat, host, frame, column: column(row), filter: "unread", query: "", items: [], more: false, busy: false, story: null,
-      under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "" };
+      under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "", cards: new WeakMap(), stories: new WeakMap() };
     // An open chat behind the reader would keep marking its messages read.
     const active = activeChat();
     if (active) {
@@ -862,18 +873,22 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     }
     doc.body.append(host);
     root.addEventListener("resize", place);
+    root.addEventListener("resize", settle);
     render();
     place();
     paintRows();
     setTimeout(() => { if (view === now) place(); }, 300);
     load(true).then(() => fill(chat));
   }
-  function closeReader() {
+  function closeReader(gone) {
     if (!view) return;
     const old = view;
+    // After a lock or an account change the marks have nowhere safe to go.
+    if (gone) skimmed = []; else { passed(old); sendPassed(); }
     view = null;
     if (old.seen) old.seen.disconnect();
     root.removeEventListener("resize", place);
+    root.removeEventListener("resize", settle);
     old.host.remove();
     wanted.length = 0;
     paintRows();
@@ -881,6 +896,17 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   function rowPicture(row) {
     const img = row && row.querySelector("img");
     return img && /^(?:https:|blob:|data:image\/)/.test(img.src) ? img.src : "";
+  }
+
+  /* Unread and saved stories can be read in the order they happened. The
+   * other lists reach back through the whole history, so they start at the
+   * newest story. */
+  const canSort = now => /^(?:unread|saved)$/.test(now.filter);
+  const oldestFirst = now => canSort(now) && (chats.get(now.chat) || {}).order === "oldest";
+  const compare = (a, b) => a.sent_at - b.sent_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  const cursor = item => item ? { sent_at: item.sent_at, id: item.id } : null;
+  function listing(now, last, limit) {
+    return { filter: now.filter, query: now.query, order: oldestFirst(now) ? "oldest" : "newest", after: cursor(last), limit };
   }
 
   async function load(first) {
@@ -891,7 +917,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     now.failed = false;
     const last = first ? null : now.items[now.items.length - 1];
     try {
-      const args = { filter: now.filter, query: now.query, before: last ? { sent_at: last.sent_at, id: last.id } : null, limit: PAGE };
+      const args = listing(now, last, PAGE);
       let reply = await call("list", now.chat, args);
       if (view !== now || now.ask !== ask) return;
       // Past the end of what is saved: read an older page from WhatsApp.
@@ -921,7 +947,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       now.more = false;
     }
     now.busy = false;
-    if (!now.story) render(); else paintStoryNav();
+    if (!now.story) redraw(); else paintStoryNav();
     if (now.missed) { now.missed = false; refreshOpen(now.chat).catch(() => {}); }
   }
   // New or edited stories while the reader is open. Stories already on screen
@@ -931,22 +957,32 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     if (!now || now.chat !== chat) return;
     if (now.busy) { now.missed = true; return; }
     const ask = now.ask;
-    const reply = await call("list", chat, { filter: now.filter, query: now.query, before: null, limit: 100 });
+    const upward = oldestFirst(now), end = upward && now.items[now.items.length - 1];
+    let reply = await call("list", chat, listing(now, null, 100));
+    // New stories belong at the end, so read on to where the list stops.
+    let found = reply.items;
+    while (end && view === now && now.ask === ask && reply.more && compare(found[found.length - 1], end) <= 0) {
+      const next = await call("list", chat, listing(now, found[found.length - 1], 100));
+      // The oldest reply decides whether a mark made here is newer.
+      reply = Object.assign(next, { revision: reply.revision });
+      found = found.concat(next.items);
+    }
     if (view !== now) return;
     if (now.ask !== ask) { now.missed = now.busy; return; }
     const known = new Map(now.items.map(item => [item.id, item]));
     const oldest = now.items.length && now.more ? now.items[now.items.length - 1].sent_at : 0;
     let changed = false;
-    reply.items.forEach(item => {
+    if (upward) now.more = reply.more;
+    found.forEach(item => {
       const have = known.get(item.id);
-      if (!have) { if (item.sent_at >= oldest) { now.items.push(item); changed = true; } return; }
+      if (!have) { if (upward || item.sent_at >= oldest) { now.items.push(item); changed = true; } return; }
       // A mark saved or still being saved here can be newer than this reply.
       const names = ["text", "kind", "link", "link_title"].concat(have.saving || have.marked > reply.revision ? [] : ["saved", "read"]);
-      names.forEach(name => { if (have[name] !== item[name]) { have[name] = item[name]; changed = true; } });
+      names.forEach(name => { if (have[name] !== item[name]) { have[name] = item[name]; changed = true; if (name !== "saved" && name !== "read") now.cards.delete(have); else if (have.paint) have.paint(); } });
     });
     if (!changed) return;
-    now.items.sort((a, b) => b.sent_at - a.sent_at || (a.id < b.id ? 1 : -1));
-    if (!now.story) render();
+    now.items.sort(upward ? compare : (a, b) => compare(b, a));
+    if (!now.story) redraw();
     else paintStoryNav();
   }
 
@@ -970,12 +1006,16 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   function toggleMenu() {
     if (view.menu) { view.menu.remove(); view.menu = null; view.menuClosed = Date.now(); return; }
     const chat = chats.get(view.chat), now = view;
-    const flip = el("i", { class: "sw" + (chat.clear_count ? " on" : "") });
+    const choice = (name, label, done) => {
+      const flip = el("i", { class: "sw" + (chat[name] ? " on" : "") });
+      return el("button", { type: "button", role: "switch", "aria-checked": String(chat[name]), on: { click: event => {
+        const on = !chats.get(now.chat)[name], target = event.currentTarget;
+        call("settings", now.chat, { [name]: on }).then(() => { flip.classList.toggle("on", on); target.setAttribute("aria-checked", String(on)); if (done && view === now) done(); }, failed);
+      } } }, el("span", { text: label }), flip);
+    };
     view.menu = el("div", { class: "menu" },
-      el("button", { type: "button", role: "switch", "aria-checked": String(chat.clear_count), on: { click: event => {
-        const on = !chats.get(now.chat).clear_count, target = event.currentTarget;
-        call("settings", now.chat, { clear_count: on }).then(() => { flip.classList.toggle("on", on); target.setAttribute("aria-checked", String(on)); }, failed);
-      } } }, el("span", { text: L("Zerar a contagem do WhatsApp quando eu terminar", "Clear WhatsApp's count when I finish") }), flip),
+      chat.layout === "expanded" && !now.story && choice("scroll_read", L("Marcar como lidas ao rolar a página", "Mark stories read as I scroll past them"), () => redraw()),
+      choice("clear_count", L("Zerar a contagem do WhatsApp quando eu terminar", "Clear WhatsApp's count when I finish")),
       button("", "", () => { const id = now.chat; call("untag", id).then(() => { closeReader(); toast(L("Este chat voltou ao normal", "This chat is back to normal")); }, failed); }, icon("bubble", 19), el("span", { text: L("Parar de ler como notícias", "Stop reading as news") })));
     view.frame.append(view.menu);
   }
@@ -989,27 +1029,113 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const node = [...now.scroll.querySelectorAll(".row")].find(row => row.getBoundingClientRect().bottom > top);
     return node && { id: node.dataset.story, offset: node.getBoundingClientRect().top - top };
   }
+  const restore = (now, keep) => {
+    const row = keep && [...now.scroll.querySelectorAll(".row")].find(node => node.dataset.story === keep.id);
+    if (row) now.scroll.scrollTop += row.getBoundingClientRect().top - now.scroll.getBoundingClientRect().top - keep.offset;
+    settle();
+  };
+  /* New stories go into the list already on screen, so a playing video, a
+   * selection and an open dialog are left alone. */
+  function redraw() {
+    const now = view;
+    if (!now || doc.hidden || now.showing || !now.list || !now.list.isConnected || now.shape !== shape(now)) { render(); return; }
+    passed(now);
+    const keep = anchor(now);
+    fillList(now);
+    paintCounts();
+    restore(now, keep);
+    nearEnd();
+  }
+
+  // ---- Reading by scrolling ----------------------------------------------
+
+  const layoutOf = now => (chats.get(now.chat) || {}).layout || "magazine";
+  // The first story whose end is still below the top edge, or their number.
+  function firstShown(now) {
+    const rows = now.scroll.querySelectorAll(".row"), top = now.scroll.getBoundingClientRect().top + 2;
+    let low = 0, high = rows.length;
+    while (low < high) {
+      const at = (low + high) >> 1;
+      if (rows[at].getBoundingClientRect().bottom > top) high = at; else low = at + 1;
+    }
+    return { rows, at: low };
+  }
+  const readable = now => now && !now.showing && now.scroll && now.scroll.clientHeight > 0 && layoutOf(now) === "expanded";
+  // The page moved without the reader scrolling, so nothing was passed.
+  function settle() { if (view) view.at = readable(view) ? firstShown(view).at : null; }
+  let skimmed = [], skimTimer = 0;
+  function passed(now) {
+    if (!readable(now)) return;
+    const { rows, at } = firstShown(now), from = now.at;
+    now.at = at;
+    if (from === null || from === undefined || !(chats.get(now.chat) || {}).scroll_read) return;
+    for (let i = from; i < at; i++) {
+      const item = now.stories.get(rows[i]);
+      // One marked unread by hand stays unread.
+      if (!item || item.read || item.kept) continue;
+      item.read = true;
+      item.saving = (item.saving || 0) + 1;
+      if (item.paint) item.paint();
+      skimmed.push({ item, chat: now.chat });
+    }
+    if (skimmed.length && !skimTimer) skimTimer = setTimeout(sendPassed, 400);
+  }
+  function sendPassed() {
+    clearTimeout(skimTimer);
+    skimTimer = 0;
+    const batch = skimmed;
+    if (!batch.length) return;
+    skimmed = [];
+    const chat = batch[0].chat;
+    call("mark", chat, { ids: batch.map(({ item }) => item.id), read: true }).then(reply => {
+      batch.forEach(({ item }) => { item.saving--; item.marked = reply.revision; });
+      finished(chat);
+    }, error => {
+      batch.forEach(({ item }) => { item.saving--; item.read = false; if (item.paint) item.paint(); });
+      failed(error);
+    });
+  }
+  // J and K in the expanded list go from story to story.
+  function stepList(by) {
+    const now = view, { rows, at } = firstShown(now);
+    if (!rows.length) return;
+    const edge = now.scroll.getBoundingClientRect().top;
+    const inside = rows[at] && rows[at].getBoundingClientRect().top < edge - 2;
+    const next = rows[Math.max(0, by > 0 ? at + 1 : inside ? at : at - 1)];
+    if (next) now.scroll.scrollTop += next.getBoundingClientRect().top - edge;
+    else if (by > 0) now.scroll.scrollTop = now.scroll.scrollHeight;
+  }
+  function currentStory() {
+    if (view.story || !readable(view)) return view.story;
+    const { rows, at } = firstShown(view);
+    // A last line still showing at the top is not the story being read.
+    const top = view.scroll.getBoundingClientRect().top;
+    const row = rows[at + 1] && rows[at].getBoundingClientRect().bottom < top + 60 ? rows[at + 1] : rows[at];
+    return row ? view.stories.get(row) : null;
+  }
+
   function render(jump) {
     const now = view;
     if (!now) return;
     if (doc.hidden) { now.dirty = true; return; }
     now.dirty = false;
+    if (!jump) passed(now);
     const wasList = now.scroll && !now.showing, keep = wasList && !jump && !now.story ? anchor(now) : null;
     if (wasList && !jump) now.scrollTop = now.scroll.scrollTop;
     const focus = now.frame.getRootNode().activeElement;
     const typing = now.search && focus === now.search, caret = typing ? now.search.selectionStart : 0;
-    const menu = now.menu;
-    if (now.picker) now.picker = null;
+    const menu = now.menu, veil = now.picker && !now.showing && !now.story ? now.veil : null;
+    if (!veil) now.picker = now.veil = null;
     now.search = now.markAll = null;
     if (now.seen) now.seen.disconnect();
     now.showing = now.story;
     now.frame.replaceChildren(header(), ...(now.story ? storyPage() : listPage()));
-    if (menu) now.frame.append(menu);
+    now.frame.append(...[menu, veil].filter(Boolean));
     paintCounts();
     if (now.story) { now.scroll.focus({ preventScroll: true }); return; }
     now.scroll.scrollTop = now.scrollTop;
-    const row = keep && [...now.scroll.querySelectorAll(".row")].find(node => node.dataset.story === keep.id);
-    if (row) now.scroll.scrollTop += row.getBoundingClientRect().top - now.scroll.getBoundingClientRect().top - keep.offset;
+    restore(now, keep);
+    if (veil) { now.focused = true; nearEnd(); return; }
     if (typing && now.search) { now.search.focus(); now.search.setSelectionRange(caret, caret); }
     else if (focus || !now.focused) now.scroll.focus({ preventScroll: true });
     now.focused = true;
@@ -1024,7 +1150,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   }
   function listPage() {
     const now = view, chat = chats.get(now.chat) || { layout: "magazine" };
-    const layouts = [["titles", L("Só títulos", "Titles only")], ["magazine", L("Revista", "Magazine")], ["cards", L("Cartões", "Cards")]];
+    const layouts = [["titles", L("Só títulos", "Titles only")], ["magazine", L("Revista", "Magazine")], ["cards", L("Cartões", "Cards")], ["expanded", L("Notícias completas", "Expanded")]];
     now.markAll = button("act small fold", L("Marcar todas como lidas", "Mark all read"), markAll, icon("checks", 18), el("span", { text: L("Marcar todas", "Mark all read") }));
     const tools = el("div", { class: "right" }, iconButton("search", L("Buscar nas notícias", "Search stories"), () => { now.finding = !now.finding; now.typed = ""; if (!now.finding && now.query) { now.query = ""; setFilter(now.filter); } else render(); if (now.search) now.search.focus(); }),
       el("div", { class: "segs", role: "group", "aria-label": L("Visual", "Layout") }, ...layouts.map(([name, label]) => {
@@ -1032,23 +1158,58 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
         node.setAttribute("aria-pressed", String(chat.layout === name));
         return node;
       })), now.markAll);
+    if (canSort(now)) {
+      const upward = oldestFirst(now), label = upward ? L("Mais antigas primeiro", "Oldest first") : L("Mais recentes primeiro", "Newest first");
+      const sort = button("act small bare fold", label + ". " + (upward ? L("Mostrar as mais recentes primeiro", "Show newest first") : L("Mostrar as mais antigas primeiro", "Show oldest first")), () => {
+        // Another click can come before the first one is saved.
+        if (now.sorting) return;
+        now.sorting = true;
+        call("settings", now.chat, { order: upward ? "newest" : "oldest" }).then(() => { if (view === now) setFilter(now.filter); }, failed).finally(() => { now.sorting = false; });
+      }, icon(upward ? "oldest" : "newest", 18), el("span", { text: upward ? L("Mais antigas", "Oldest first") : L("Mais recentes", "Newest first") }));
+      tools.prepend(sort);
+    }
     const bar = el("div", { class: "bar" }, el("div", {}, ...FILTERS().map(([name, label]) => {
       const node = button("chip", "", () => setFilter(name), label);
       node.setAttribute("aria-pressed", String(now.filter === name));
       return node;
     }), tools, now.finding && findBox()));
-    const list = el("div", { class: "list " + chat.layout });
-    let day = "", group = null;
+    now.list = el("div", { class: "list " + chat.layout });
+    now.shape = shape(now);
+    now.cards = new WeakMap();
+    fillList(now);
+    now.scroll = el("div", { class: "scroll", tabindex: "-1", on: { scroll: () => { passed(now); nearEnd(); } } }, now.list);
+    return [bar, now.scroll];
+  }
+  // What the list page was drawn for, other than its stories.
+  const shape = now => [now.filter, layoutOf(now), oldestFirst(now), now.finding, scrollReads(now)].join();
+  const scrollReads = now => layoutOf(now) === "expanded" && !!(chats.get(now.chat) || {}).scroll_read;
+  function fillList(now) {
+    const layout = layoutOf(now), days = [];
     now.items.forEach(item => {
       const name = dayName(item.sent_at);
-      if (name !== day) { day = name; group = el("div", { class: "day" }); list.append(el("section", {}, el("h2", { text: name }), group)); }
-      group.append(card(item, chat.layout));
+      if (!days.length || days[days.length - 1].name !== name) days.push({ name, nodes: [] });
+      let node = now.cards.get(item);
+      if (!node) { node = layout === "expanded" ? wholeStory(item) : card(item, layout); now.cards.set(item, node); now.stories.set(node, item); }
+      days[days.length - 1].nodes.push(node);
     });
-    if (!now.items.length) list.append(now.busy ? el("div", { class: "wait", text: L("Carregando…", "Loading…") }) : now.failed ? failure() : emptyState());
+    const old = new Map([...now.list.children].filter(node => node.dataset.day).map(node => [node.dataset.day, node]));
+    const parts = days.map(({ name, nodes }) => {
+      const section = old.get(name) || el("section", { "data-day": name }, el("h2", { text: name }), el("div", { class: "day" }));
+      arrange(section.lastChild, nodes);
+      return section;
+    });
+    if (!now.items.length) parts.push(now.busy ? el("div", { class: "wait", text: L("Carregando…", "Loading…") }) : now.failed ? failure() : emptyState());
     now.tail = el("div", { class: "wait", text: L("Carregando…", "Loading…"), hidden: !(now.items.length && now.more) });
-    list.append(now.tail);
-    now.scroll = el("div", { class: "scroll", tabindex: "-1", on: { scroll: nearEnd } }, list);
-    return [bar, now.scroll];
+    parts.push(now.tail);
+    // Room for the last story to be scrolled past like the others.
+    if (scrollReads(now) && now.items.length && !now.more && now.filter !== "read") parts.push(el("div", { class: "end" }, el("b", { text: L("Isso é tudo", "That's everything") }), el("p", { text: L("Continue rolando para marcar as últimas como lidas.", "Keep scrolling to mark the last stories as read.") })));
+    arrange(now.list, parts);
+  }
+  // Put these children in this order without moving those already in place.
+  function arrange(parent, nodes) {
+    const wanted = new Set(nodes);
+    [...parent.childNodes].forEach(node => { if (!wanted.has(node)) node.remove(); });
+    nodes.forEach((node, at) => { if (parent.childNodes[at] !== node) parent.insertBefore(node, parent.childNodes[at] || null); });
   }
   function nearEnd() {
     const now = view;
@@ -1097,7 +1258,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const text = headline(item), picture = layout !== "titles" && hasPicture(item);
     const node = el("article", { class: "row" + (picture ? " haspic" : ""), "data-story": item.id });
     const { saved, read } = marks(item, node);
-    const tools = el("div", { class: "tools" }, saved, iconButton("copy", L("Copiar mensagem", "Copy message"), () => copy(item)), iconButton("mail", L("Enviar por e-mail", "Share by email"), () => email(item)), read);
+    const tools = el("div", { class: "tools" }, saved, iconButton("copy", L("Copiar mensagem", "Copy message"), () => copy(item)), iconButton("mail", L("Enviar por e-mail", "Share by email"), () => email(item)), iconButton("fwd", L("Encaminhar no WhatsApp", "Forward on WhatsApp"), () => forward(item)), read);
     const title = el("span", { class: "t", dir: "auto", text: text.title }), dot = el("span", { class: "dot", "aria-hidden": "true" });
     const open = () => openStory(item);
     if (layout === "titles") {
@@ -1111,6 +1272,17 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     if (image) image.addEventListener("click", open);
     if (layout === "cards") node.append(...[image, main, foot].filter(Boolean));
     else node.append(...[el("div", { class: "main" }, main, foot), image].filter(Boolean));
+    return node;
+  }
+
+  // A story in the expanded list, with nothing left to open.
+  function wholeStory(item) {
+    const text = headline(item), node = el("article", { class: "row", "data-story": item.id });
+    const { saved, read } = marks(item, node);
+    node.append(el("div", { class: "head" }, el("h3", { class: "t", dir: "auto", text: text.title }), el("span", { class: "dot", "aria-hidden": "true" })),
+      el("div", { class: "foot" }, el("span", { class: "when by", text: clock(item.sent_at) + (item.author ? " · " + item.author : "") }),
+        el("div", { class: "tools" }, saved, iconButton("copy", L("Copiar mensagem", "Copy message"), () => copy(item)), iconButton("mail", L("Enviar por e-mail", "Share by email"), () => email(item)), iconButton("fwd", L("Encaminhar no WhatsApp", "Forward on WhatsApp"), () => forward(item)), read)));
+    storyBody(item, text, node);
     return node;
   }
 
@@ -1142,10 +1314,17 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       el("div", { class: "meta by", text: dayName(item.sent_at) + L(" às ", " at ") + clock(item.sent_at) + (item.author ? " · " + item.author : "") }),
       el("div", { class: "acts" }, button("act", "", () => copy(item), icon("copy", 18), L("Copiar mensagem", "Copy message")), button("act", "", () => email(item), icon("mail", 18), L("Enviar por e-mail", "Share by email")),
         button("act", "", () => forward(item), icon("fwd", 18), L("Encaminhar no WhatsApp", "Forward on WhatsApp"))));
+    storyBody(item, text, article);
+    now.scroll = el("div", { class: "scroll", tabindex: "-1" }, article);
+    setTimeout(() => { if (view === now) paintStoryNav(); }, 0);
+    return [top, now.scroll];
+  }
+  // The photo, text and link of a story, on its own page or in the list.
+  function storyBody(item, text, article) {
     if (hasPicture(item)) { const box = pictureBox(item); if (item.kind !== "image") playable(box, item, "video"); article.append(box); }
     if (item.kind === "audio") { const box = el("div", { class: "pic sound" }, el("span", { class: "badge" }, icon("play", 20))); playable(box, item, "audio"); article.append(box); }
     if (text.rest) { const body = el("div", { class: "text" }); body.append(rich(text.rest)); article.append(body); }
-    if (/^(?:poll|location|contact|document)$/.test(item.kind)) article.append(button("act", "", () => openNative(now.chat, item.id), icon("bubble", 18), L("Abrir na conversa", "Open in chat view")));
+    if (/^(?:poll|location|contact|document)$/.test(item.kind)) article.append(button("act", "", () => openNative(view.chat, item.id), icon("bubble", 18), L("Abrir na conversa", "Open in chat view")));
     if (item.link) {
       let site = item.link;
       try { site = new URL(item.link).hostname.replace(/^www\./, ""); } catch (_) {}
@@ -1155,9 +1334,6 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       const link = event.target.closest && event.target.closest("a[href]");
       if (link) { event.preventDefault(); root.open(link.href, "_blank", "noopener"); }
     });
-    now.scroll = el("div", { class: "scroll", tabindex: "-1" }, article);
-    setTimeout(() => { if (view === now) paintStoryNav(); }, 0);
-    return [top, now.scroll];
   }
   function playable(box, item, tag) {
     const play = el("button", { type: "button", class: "badge", "aria-label": L("Reproduzir", "Play") }, icon("play", 26));
@@ -1185,6 +1361,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   function setRead(item, read, quiet) {
     const now = view, before = item.read;
     item.read = read;
+    item.kept = !read;
     if (item.paint) item.paint();
     saving(item, call("mark", now.chat, { ids: [item.id], read })).then(() => { if (!quiet) toast(read ? L("Marcada como lida", "Marked as read") : L("Marcada como não lida", "Marked as unread")); finished(now.chat); },
       error => { item.read = before; if (item.paint) item.paint(); failed(error); });
@@ -1294,7 +1471,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const choices = all.map(raw => ({ id: chatId(raw), name: chatName("", raw), raw }))
       .filter(chat => /@(?:c\.us|lid|g\.us)$/.test(chat.id) && chat.name && chat.id !== now.chat && !field(chat.raw, "isReadOnly"));
     const names = el("div", { class: "names" }), note = el("p", { role: "status" });
-    const close = () => { veil.remove(); if (view === now) { now.picker = null; now.scroll.focus({ preventScroll: true }); } };
+    const close = () => { veil.remove(); if (view === now) { now.picker = now.veil = null; now.scroll.focus({ preventScroll: true }); } };
     const send = button("act small main", "", async () => {
       send.disabled = true;
       let sent = 0;
@@ -1327,6 +1504,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
         el("footer", {}, note, button("act small", "", close, L("Cancelar", "Cancel")), send)));
     draw();
     now.picker = close;
+    now.veil = veil;
     now.frame.append(veil);
     search.focus();
   }
@@ -1396,8 +1574,9 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const focus = doc.activeElement;
     if (focus && focus !== view.host && (focus.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(focus.tagName))) return;
     if (view.search && view.host.shadowRoot.activeElement === view.search) return;
-    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key, story = view.story;
-    if (key === "Escape") { if (view.menu) toggleMenu(); else if (story) closeStory(); else closeReader(); }
+    const key = event.key.length === 1 ? event.key.toLowerCase() : event.key, story = currentStory(), whole = readable(view);
+    if (key === "Escape") { if (view.menu) toggleMenu(); else if (view.story) closeStory(); else closeReader(); }
+    else if (whole && (key === "j" || key === "k")) stepList(key === "j" ? 1 : -1);
     else if (key === "j") { if (story) step(1); else if (view.items[0]) openStory(view.items[0]); }
     else if (key === "k" && story) step(-1);
     else if (key === "m" && story) setRead(story, !story.read);

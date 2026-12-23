@@ -42,6 +42,8 @@ CREATE TABLE IF NOT EXISTS news_source (
   filled_to INTEGER NOT NULL DEFAULT 0,
   layout TEXT NOT NULL DEFAULT 'magazine',
   clear_count INTEGER NOT NULL DEFAULT 1,
+  sort_order TEXT NOT NULL DEFAULT 'newest',
+  scroll_read INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (source, source_id)
 );
 CREATE TABLE IF NOT EXISTS news_item (
@@ -88,6 +90,7 @@ pub struct NewItem {
 }
 
 #[derive(Deserialize)]
+/// The last story already listed.
 pub struct Cursor {
     sent_at: i64,
     id: String,
@@ -120,7 +123,9 @@ enum Action {
         filter: Filter,
         #[serde(default)]
         query: String,
-        before: Option<Cursor>,
+        #[serde(default)]
+        order: Order,
+        after: Option<Cursor>,
         limit: usize,
     },
     Mark {
@@ -147,6 +152,8 @@ enum Action {
     Settings {
         layout: Option<Layout>,
         clear_count: Option<bool>,
+        order: Option<Order>,
+        scroll_read: Option<bool>,
     },
 }
 
@@ -159,12 +166,30 @@ enum Filter {
     Saved,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum Order {
+    #[default]
+    Newest,
+    Oldest,
+}
+
+impl Order {
+    fn name(self) -> &'static str {
+        match self {
+            Order::Newest => "newest",
+            Order::Oldest => "oldest",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Layout {
     Titles,
     Magazine,
     Cards,
+    Expanded,
 }
 
 impl Layout {
@@ -173,6 +198,7 @@ impl Layout {
             Layout::Titles => "titles",
             Layout::Magazine => "magazine",
             Layout::Cards => "cards",
+            Layout::Expanded => "expanded",
         }
     }
 }
@@ -198,6 +224,9 @@ pub struct Chat {
     filled_to: i64,
     layout: String,
     clear_count: bool,
+    order: String,
+    /// In the expanded layout, stories are read once scrolled past.
+    scroll_read: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -240,8 +269,30 @@ fn open(path: &Path) -> Result<Connection, String> {
     connection
         .execute_batch("PRAGMA journal_mode=WAL; PRAGMA secure_delete=ON;")
         .map_err(fail)?;
-    connection.execute_batch(SCHEMA).map_err(fail)?;
+    prepare(&connection)?;
     Ok(connection)
+}
+
+fn prepare(c: &Connection) -> Result<(), String> {
+    c.execute_batch(SCHEMA).map_err(fail)?;
+    // Files from the first test build do not have these columns.
+    for (name, kind) in [
+        ("sort_order", "TEXT NOT NULL DEFAULT 'newest'"),
+        ("scroll_read", "INTEGER NOT NULL DEFAULT 1"),
+    ] {
+        let present: bool = c
+            .query_row(
+                "SELECT COUNT(*)>0 FROM pragma_table_info('news_source') WHERE name=?1",
+                [name],
+                |row| row.get(0),
+            )
+            .map_err(fail)?;
+        if !present {
+            c.execute_batch(&format!("ALTER TABLE news_source ADD COLUMN {name} {kind}"))
+                .map_err(fail)?;
+        }
+    }
+    Ok(())
 }
 
 /// Only groups and channels can be read as news.
@@ -428,7 +479,8 @@ fn list(
     chat: &str,
     filter: Filter,
     query: &str,
-    before: Option<&Cursor>,
+    order: Order,
+    after: Option<&Cursor>,
     limit: usize,
 ) -> Result<(Vec<Item>, bool), String> {
     let limit = limit.clamp(1, MAX_PAGE);
@@ -450,12 +502,18 @@ fn list(
         values.push(&pattern);
         values.push(&pattern);
     }
-    if let Some(cursor) = before {
-        sql.push_str(" AND (sent_at,item_id) < (?,?)");
+    let (past, direction) = match order {
+        Order::Newest => ('<', "DESC"),
+        Order::Oldest => ('>', "ASC"),
+    };
+    if let Some(cursor) = after {
+        sql.push_str(&format!(" AND (sent_at,item_id) {past} (?,?)"));
         values.push(&cursor.sent_at);
         values.push(&cursor.id);
     }
-    sql.push_str(" ORDER BY sent_at DESC, item_id DESC LIMIT ?");
+    sql.push_str(&format!(
+        " ORDER BY sent_at {direction}, item_id {direction} LIMIT ?"
+    ));
     values.push(&fetch);
     let mut statement = c.prepare_cached(&sql).map_err(fail)?;
     let mut items = statement
@@ -483,7 +541,7 @@ fn list(
 fn chats(c: &Connection) -> Result<Vec<Chat>, String> {
     let mut statement = c
         .prepare_cached(
-            "SELECT s.source_id, s.name, s.layout, s.clear_count, s.filled_to,
+            "SELECT s.source_id, s.name, s.layout, s.clear_count, s.filled_to, s.sort_order, s.scroll_read,
                     (SELECT COUNT(*) FROM news_item i
                      WHERE i.source=s.source AND i.source_id=s.source_id AND i.read=0)
              FROM news_source s WHERE s.source=?1 AND s.tagged=1 ORDER BY s.source_id",
@@ -497,7 +555,9 @@ fn chats(c: &Connection) -> Result<Vec<Chat>, String> {
                 layout: row.get(2)?,
                 clear_count: row.get(3)?,
                 filled_to: row.get(4)?,
-                unread: row.get(5)?,
+                order: row.get(5)?,
+                scroll_read: row.get(6)?,
+                unread: row.get(7)?,
             })
         })
         .map_err(fail)?;
@@ -579,10 +639,12 @@ fn apply(
             Action::List {
                 filter,
                 query,
-                before,
+                order,
+                after,
                 limit,
             } => {
-                (reply.items, reply.more) = list(c, chat, filter, &query, before.as_ref(), limit)?;
+                (reply.items, reply.more) =
+                    list(c, chat, filter, &query, order, after.as_ref(), limit)?;
             }
             Action::Mark { ids, read } => {
                 check_ids(&ids, chat)?;
@@ -638,11 +700,21 @@ fn apply(
             Action::Settings {
                 layout,
                 clear_count,
+                order,
+                scroll_read,
             } => {
                 c.execute(
-                    "UPDATE news_source SET layout=COALESCE(?3,layout), clear_count=COALESCE(?4,clear_count)
+                    "UPDATE news_source SET layout=COALESCE(?3,layout), clear_count=COALESCE(?4,clear_count),
+                       sort_order=COALESCE(?5,sort_order), scroll_read=COALESCE(?6,scroll_read)
                      WHERE source=?1 AND source_id=?2",
-                    params![SOURCE, chat, layout.map(Layout::name), clear_count],
+                    params![
+                        SOURCE,
+                        chat,
+                        layout.map(Layout::name),
+                        clear_count,
+                        order.map(Order::name),
+                        scroll_read,
+                    ],
                 )
                 .map_err(fail)?;
             }
@@ -733,7 +805,7 @@ mod tests {
 
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
-        c.execute_batch(SCHEMA).unwrap();
+        prepare(&c).unwrap();
         c
     }
 
@@ -756,7 +828,8 @@ mod tests {
         let action = Action::List {
             filter,
             query: String::new(),
-            before: None,
+            order: Order::Newest,
+            after: None,
             limit: 100,
         };
         run(c, action).items.into_iter().map(|i| i.text).collect()
@@ -914,19 +987,20 @@ mod tests {
         }
         start(&mut c, 0, items);
         let mut seen = std::collections::HashSet::new();
-        let mut before = None;
+        let mut after = None;
         loop {
             let reply = run(
                 &mut c,
                 Action::List {
                     filter: Filter::All,
                     query: String::new(),
-                    before,
+                    order: Order::Newest,
+                    after,
                     limit: 3,
                 },
             );
             let last = reply.items.last().unwrap();
-            before = Some(Cursor {
+            after = Some(Cursor {
                 sent_at: last.sent_at,
                 id: last.id.clone(),
             });
@@ -941,6 +1015,74 @@ mod tests {
     }
 
     #[test]
+    fn oldest_first_starts_at_the_oldest_story_and_pages_forward() {
+        let mut c = db();
+        let mut items: Vec<_> = (1..8).map(item).collect();
+        items[3].sent_at = items[2].sent_at;
+        start(&mut c, 7, items);
+        run(
+            &mut c,
+            Action::Mark {
+                ids: vec![item(1).id],
+                read: true,
+            },
+        );
+        let (mut seen, mut after) = (Vec::new(), None);
+        loop {
+            let reply = run(
+                &mut c,
+                Action::List {
+                    filter: Filter::Unread,
+                    query: String::new(),
+                    order: Order::Oldest,
+                    after,
+                    limit: 2,
+                },
+            );
+            after = reply.items.last().map(|last| Cursor {
+                sent_at: last.sent_at,
+                id: last.id.clone(),
+            });
+            seen.extend(reply.items.into_iter().map(|i| i.text));
+            if !reply.more {
+                break;
+            }
+        }
+        assert_eq!(
+            seen,
+            ["Story 2", "Story 3", "Story 4", "Story 5", "Story 6", "Story 7"]
+        );
+    }
+
+    #[test]
+    fn a_file_from_the_first_test_build_gains_the_order_and_keeps_its_marks() {
+        let mut c = Connection::open_in_memory().unwrap();
+        c.execute_batch(&SCHEMA.replace(
+            "  sort_order TEXT NOT NULL DEFAULT 'newest',\n  scroll_read INTEGER NOT NULL DEFAULT 1,\n",
+            "",
+        ))
+            .unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO news_source(source,source_id,layout) VALUES('whatsapp','{CHAT}','cards')"
+        ))
+        .unwrap();
+        prepare(&c).unwrap();
+        prepare(&c).unwrap();
+        let chat = &run(&mut c, Action::Chats).chats[0];
+        assert_eq!((&*chat.layout, &*chat.order), ("cards", "newest"));
+        assert!(chat.scroll_read);
+        let action = Action::Settings {
+            layout: Some(Layout::Expanded),
+            clear_count: None,
+            order: Some(Order::Oldest),
+            scroll_read: Some(false),
+        };
+        let chat = &run(&mut c, action).chats[0];
+        assert_eq!((&*chat.layout, &*chat.order), ("expanded", "oldest"));
+        assert!(!chat.scroll_read);
+    }
+
+    #[test]
     fn search_treats_wildcards_as_text() {
         let mut c = db();
         let mut percent = item(2);
@@ -950,7 +1092,8 @@ mod tests {
             let action = Action::List {
                 filter: Filter::All,
                 query: query.into(),
-                before: None,
+                order: Order::Newest,
+                after: None,
                 limit: 10,
             };
             run(&mut c, action).items.len()
@@ -1003,7 +1146,7 @@ mod tests {
     fn request_reads_the_page_format_and_requires_an_identity() {
         let request: NewsRequest = serde_json::from_value(serde_json::json!({
             "action": "list", "expected_identity": "1@c.us", "chat_id": CHAT,
-            "filter": "unread", "before": null, "limit": 40
+            "filter": "unread", "order": "oldest", "after": null, "limit": 40
         }))
         .unwrap();
         assert!(matches!(

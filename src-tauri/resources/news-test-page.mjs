@@ -74,7 +74,7 @@ window.__TAURI__ = { core: { invoke: async (command, args) => {
     Object.assign(have, { text: item.text, link: item.link }); };
   if (request.action === "tag" && !(feed && feed.tagged)) {
     const items = request.items.sort((a, b) => b.sent_at - a.sent_at);
-    feed = account[id] = { items: feed ? feed.items : [], tagged: true, layout: "magazine", clear_count: true, name: request.name, before: items[0] ? items[0].sent_at : NOW, filled_to: items[0] ? items[0].sent_at : NOW };
+    feed = account[id] = { items: feed ? feed.items : [], tagged: true, layout: "magazine", clear_count: true, order: feed && feed.order || "newest", scroll_read: feed ? feed.scroll_read : true, name: request.name, before: items[0] ? items[0].sent_at : NOW, filled_to: items[0] ? items[0].sent_at : NOW };
     items.forEach((item, at) => put(item, at >= request.unread));
   } else if (request.action !== "chats" && !(feed && feed.tagged)) throw "not_tagged";
   if (request.action === "untag") feed.tagged = false;
@@ -85,13 +85,14 @@ window.__TAURI__ = { core: { invoke: async (command, args) => {
   if (request.action === "save") feed.items.find(item => item.id === request.id).saved = request.saved;
   if (request.action === "starred") feed.items.find(item => item.id === request.id).starred = request.starred;
   if (request.action === "remove") feed.items = feed.items.filter(item => !request.ids.some(gone => item.id === gone || item.id.startsWith(gone + "_")));
-  if (request.action === "settings") { if (request.layout) feed.layout = request.layout; if (request.clear_count !== undefined && request.clear_count !== null) feed.clear_count = request.clear_count; }
+  if (request.action === "settings") { if (request.layout) feed.layout = request.layout; if (request.order) feed.order = request.order; if (typeof request.scroll_read === "boolean") feed.scroll_read = request.scroll_read; if (request.clear_count !== undefined && request.clear_count !== null) feed.clear_count = request.clear_count; }
   if (request.action === "list") {
+    const past = (a, b) => (a.sent_at - b.sent_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)) * (request.order === "oldest" ? 1 : -1);
     const all = feed.items.filter(item => ({ all: true, unread: !item.read, read: item.read, saved: item.saved })[request.filter]).filter(item => item.text.toLowerCase().includes((request.query || "").toLowerCase()))
-      .sort((a, b) => b.sent_at - a.sent_at || (a.id < b.id ? 1 : -1)).filter(item => !request.before || item.sent_at < request.before.sent_at || (item.sent_at === request.before.sent_at && item.id < request.before.id));
+      .sort(past).filter(item => !request.after || past(item, request.after) > 0);
     reply.items = structuredClone(all.slice(0, request.limit)); reply.more = all.length > request.limit;
   }
-  reply.chats = Object.entries(account).filter(([, value]) => value.tagged).map(([chat_id, value]) => ({ chat_id, name: value.name, unread: value.items.filter(item => !item.read).length, filled_to: value.filled_to, layout: value.layout, clear_count: value.clear_count }));
+  reply.chats = Object.entries(account).filter(([, value]) => value.tagged).map(([chat_id, value]) => ({ chat_id, name: value.name, unread: value.items.filter(item => !item.read).length, filled_to: value.filled_to, layout: value.layout, clear_count: value.clear_count, order: value.order, scroll_read: value.scroll_read }));
   await wait(delayReply(request));
   return reply;
 } } };

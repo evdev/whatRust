@@ -230,3 +230,56 @@ test("Hebrew headlines follow their text, and a brief loss of the account keeps 
   check(text.left - list.left > list.right - text.right, "Hebrew headline sits on the left");
   const old = who; who = ""; await wait(2500); check(host(), "closed on a brief loss"); who = old; await wait(2500); check(host() && titles().length === 1, "did not come back");
 `));
+
+test("Unread and Saved can start at the oldest story of all, and each chat remembers it", options, () => run(`
+  for (let n = 1; n <= 130; n++) models[NEWS].history.push(message(NEWS, 1000 + n, "Item " + n, { t: Math.floor(NOW / 1000) - 200000 + n })); models[NEWS].history = models[NEWS].history.filter(item => item.id._serialized ? item.id._serialized.includes("MSG1") : String(item.id).includes("MSG1")); models[NEWS].unreadCount = 130;
+  ${tagged}
+  check(titles()[0] === "Item 130", "newest first by default: " + titles()[0]);
+  byText("Newest first").click(); await until(() => titles()[0] === "Item 1", "oldest first"); check(byText("Oldest first"), "label"); check(titles().length < 130, "loaded everything at once");
+  const fresh = message(NEWS, 1500, "Just in", { t: Math.floor(NOW / 1000) }); models[NEWS].history.push(fresh); emit("chat.new_message", fresh); await until(() => count().startsWith("131"), "count"); await wait(300);
+  check(titles()[0] === "Item 1", "the page moved"); check(titles().every((title, at) => title === "Item " + (at + 1)), "gap or wrong order");
+  for (let i = 0; i < 40 && titles().length < 131; i++) { await wait(150); const list = ui().querySelector(".scroll"); list.scrollTop = list.scrollHeight; list.dispatchEvent(new Event("scroll")); }
+  check(titles().length === 131 && titles()[130] === "Just in", "end " + titles().length + titles().slice(-1));
+  const later = message(NEWS, 1501, "Later", { t: Math.floor(NOW / 1000) + 5 }); models[NEWS].history.push(later); emit("chat.new_message", later); await until(() => titles()[131] === "Later", "new story at the end");
+  ui().querySelector(".scroll").scrollTop = 0; ui().querySelector(".row .open").click(); await until(() => ui().querySelector(".story h2").textContent === "Item 1", "story"); key("j"); await until(() => ui().querySelector(".story h2").textContent === "Item 2", "next goes forward in time"); key("Escape");
+  byText("All").click(); await until(() => titles()[0] === "Later", "All stays newest first"); check(!byText("Oldest first") && !byText("Newest first"), "choice shown on All");
+  byText("Read").click(); await until(() => titles()[0] === "Item 2", "Read stays newest first"); check(!byText("Oldest first"), "choice shown on Read");
+  byText("Saved").click(); await wait(200); check(byText("Oldest first"), "missing on Saved");
+  key("Escape"); press(row(NEWS)); await until(() => ui() && titles()[0] === "Item 3", "remembered");
+`));
+
+const expanded = `models[NEWS].history = []; for (let n = 1; n <= 12; n++) models[NEWS].history.push(message(NEWS, n, "Item " + n + "\\n" + "A full line of the story. ".repeat(40) + "\\n\\nThe end of " + n, { t: Math.floor(NOW / 1000) - 3000 + n })); models[NEWS].unreadCount = 12;
+  ${tagged}
+  const list = () => ui().querySelector(".scroll"), node = n => [...ui().querySelectorAll(".row")].find(item => item.querySelector(".t").textContent === "Item " + n);
+  const scroll = async top => { list().scrollTop = top; list().dispatchEvent(new Event("scroll")); await wait(20); }; const past = async n => scroll(list().scrollTop + node(n).getBoundingClientRect().bottom - list().getBoundingClientRect().top + 5);
+  byLabel("Expanded").click(); await until(() => ui().querySelector(".expanded"), "expanded view");`;
+
+test("the expanded view shows whole stories and marks them read once scrolled past", options, () => run(`${expanded}
+  check(node(12).textContent.includes("The end of 12"), "story cut short"); await wait(600); check(count().startsWith("12"), "marked without scrolling");
+  const wasAt = node(9); await past(11); const place = wasAt.getBoundingClientRect().top; check(node(12).classList.contains("read") && node(11).classList.contains("read") && !node(10).classList.contains("read"), "wrong stories marked");
+  await until(() => count().startsWith("10"), "count"); check(titles().length === 12 && node(9) === wasAt && wasAt.getBoundingClientRect().top === place, "the page moved or a story vanished");
+  const fresh = message(NEWS, 99, "Item 13\\nNew", { t: Math.floor(NOW / 1000) }); models[NEWS].history.push(fresh); emit("chat.new_message", fresh); await until(() => titles().length === 13, "new story"); check(Math.abs(wasAt.getBoundingClientRect().top - place) < 2 && node(9) === wasAt, "new story moved the page");
+  await past(10); await wait(600); check(!node(13).classList.contains("read"), "a story that arrived above was marked unseen"); check(node(10).classList.contains("read"), "10 not marked");
+  byLabel("Mark as unread", node(10)).click(); await scroll(0); await wait(); check(!node(13).classList.contains("read"), "marked on the way up"); await past(10); await wait(600); check(!node(10).classList.contains("read"), "a story kept unread by hand was marked again"); check(node(13).classList.contains("read"), "13 not marked");
+  await scroll(list().scrollHeight); await until(() => count().startsWith("1 "), "the last stories can be passed"); key("Escape"); press(row(NEWS)); await until(() => ui() && titles().length === 1 && titles()[0] === "Item 10", "marks were kept");
+`));
+
+test("marking while scrolling can be turned off, and other views never do it", options, () => run(`${expanded}
+  byLabel("Options").click(); [...ui().querySelectorAll("[role=switch]")].find(item => item.textContent.includes("as I scroll")).click(); await wait(200); check(!ui().querySelector(".end"), "spare room at the end");
+  await scroll(3000); await wait(700); check(count().startsWith("12"), "marked although turned off");
+  [...ui().querySelectorAll("[role=switch]")].find(item => item.textContent.includes("as I scroll")).click(); await wait(700); check(count().startsWith("12"), "turning it on marked stories");
+  byLabel("Cards").click(); await until(() => ui().querySelector(".cards"), "cards"); await scroll(0); await scroll(400); await wait(700); check(count().startsWith("12"), "cards marked by scrolling");
+`));
+
+test("keys, a failed save and closing in the expanded view", options, () => run(`${expanded}
+  key("j"); list().dispatchEvent(new Event("scroll")); await wait(); check(Math.abs(node(11).getBoundingClientRect().top - list().getBoundingClientRect().top) < 2 && node(12).classList.contains("read"), "J did not go to the next story"); key("k"); check(Math.abs(node(12).getBoundingClientRect().top - list().getBoundingClientRect().top) < 2, "K did not go back");
+  await wait(600); failNext = "mark"; await past(11); await until(() => toastText().startsWith("Could not save"), "message"); check(!node(11).classList.contains("read"), "still shown as read");
+  await past(10); key("Escape"); await wait(200); press(row(NEWS)); await until(() => ui() && titles().length, "again"); check(!titles().includes("Item 10"), "a mark made just before closing was lost");
+`));
+
+test("every view has the same shortcut buttons, and forwarding works from the list", options, () => run(`${tagged}
+  for (const name of ["Titles only", "Magazine", "Cards", "Expanded"]) { byLabel(name).click(); await wait(200); const tools = ui().querySelector(".row .tools"); for (const label of ["Save for later", "Copy message", "Share by email", "Forward on WhatsApp", "Mark as read"]) check(byLabel(label, tools), name + " lacks " + label);
+    const row = ui().querySelector(".row").getBoundingClientRect(), last = tools.lastChild.getBoundingClientRect(); check(last.right <= row.right + 10 && last.bottom <= row.bottom + 1, name + " cuts the buttons off"); }
+  byLabel("Forward on WhatsApp", ui().querySelector(".row")).click(); ui().querySelector(".pick label input").click(); const fresh = message(NEWS, 99, "While choosing"); models[NEWS].history.push(fresh); emit("chat.new_message", fresh); await until(() => titles().includes("While choosing"), "story"); check(ui().querySelector(".pick label input").checked, "the picker closed or lost the choice");
+  [...ui().querySelectorAll(".pick button")].find(item => item.textContent === "Forward").click(); await until(() => calls.forward.length === 1, "forwarded");
+`));
