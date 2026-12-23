@@ -27,6 +27,8 @@
   let retryAt = 0;
   // Changes with the lock and the account. Late results of an older one are dropped.
   let epoch = 0;
+  // Replies can arrive out of order. Only the newest one sets the counts.
+  let revision = 0;
   let view = null;
   // WhatsApp's count just before an untagged chat was opened. Opening clears it.
   let countBeforeOpen = null;
@@ -92,6 +94,8 @@
     if (!who || root.__whatrustLocked) return Promise.reject(new Error("context_changed"));
     return root.__TAURI__.core.invoke("news", { request: Object.assign({ action, chat_id: chat || "", expected_identity: who }, args) }).then(reply => {
       if (at !== epoch || root.__whatrustLocked || identity() !== who) throw new Error("context_changed");
+      if (reply.revision < revision) return reply;
+      revision = reply.revision;
       chats = new Map(reply.chats.map(item => [item.chat_id, item]));
       watchPage();
       paintRows();
@@ -161,6 +165,7 @@
     catch (_) { return []; }
   }
   // One page of history without opening the chat. `before` is a message id.
+  // `rows.complete` is false when WhatsApp's own history could not be read.
   async function history(chat, count, before) {
     const options = { count, direction: "before" };
     if (before) options.id = before;
@@ -168,10 +173,17 @@
     try { rows = await bounded(root.WPP.chat.getMessages(chat, options), 20000) || []; }
     catch (reason) { error = reason && (reason.code || reason.name) || "error"; }
     let source = "history";
-    if (!rows.length && !before) { rows = loadedMessages(chat); source = "memory"; }
+    if (!rows.length && !before) {
+      const loaded = loadedMessages(chat);
+      if (loaded.length || error) { rows = loaded; source = "memory"; }
+    }
     if (!before || error) log("read " + kindOf(chat) + " messages=" + rows.length + " from=" + source + (error ? " error=" + String(error).replace(/[^\w.-]/g, "").slice(0, 40) : ""));
+    rows = [...rows];
+    rows.complete = !error && source === "history";
     return rows;
   }
+  const oldestOf = rows => rows.reduce((min, raw) => { const at = stamp(field(raw, "t")); return at && at < min.at ? { at, id: wid(field(raw, "id")) } : min; }, { at: Infinity, id: "" });
+  const newestOf = rows => rows.reduce((max, raw) => Math.max(max, stamp(field(raw, "t"))), 0);
   const plain = items => items.map(({ chat, ...item }) => item);
   async function save(chat, rows) {
     const found = rows.map(toItem).filter(item => item && item.chat === chat);
@@ -182,34 +194,41 @@
   }
   async function remove(chat, ids) {
     await call("remove", chat, { ids });
-    if (!view || view.chat !== chat) return;
+    const now = view;
+    if (!now || now.chat !== chat) return;
     const gone = item => ids.some(id => item.id === id || item.id.startsWith(id + "_"));
-    if (!view.items.some(gone)) return;
-    if (view.story && gone(view.story)) view.story = null;
-    view.items = view.items.filter(item => !gone(item));
+    if (!now.items.some(gone)) return;
+    const reading = now.story && !gone(now.story);
+    now.items = now.items.filter(item => !gone(item));
+    if (reading) { paintStoryNav(); return; }
+    now.story = null;
     render();
   }
 
-  // Fill what arrived while the app was closed, back to the newest known story.
+  /* Fill what arrived while the app was closed or offline. `filled_to` is how
+   * far history is known to be complete. A live message can be saved before
+   * the older ones it follows, so the newest story cannot tell that. */
   const filling = new Map();
   function fill(chat) {
     if (filling.has(chat)) return filling.get(chat);
     const at = epoch;
     const work = (async () => {
-      const known = (await call("list", chat, { filter: "all", before: null, limit: 1 })).items[0];
-      let before = "", oldest = Infinity;
-      for (let page = 0; page < 12; page++) {
+      const target = chats.get(chat).filled_to;
+      let before = "", oldest = Infinity, newest = 0, whole = true;
+      for (let page = 0; page < 20; page++) {
         const rows = await history(chat, 50, before);
         if (at !== epoch || !chats.has(chat)) return;
         await save(chat, rows);
-        const times = rows.map(raw => [stamp(field(raw, "t")), raw]).filter(entry => entry[0]);
-        const first = times.reduce((min, entry) => entry[0] < min[0] ? entry : min, [Infinity]);
-        if (first[0] >= oldest || (known && first[0] <= known.sent_at) || !known) break;
-        oldest = first[0];
-        before = wid(first[1].id);
+        whole = whole && rows.complete;
+        newest = Math.max(newest, newestOf(rows));
+        const first = oldestOf(rows);
+        if (!rows.complete || first.at >= oldest || first.at <= target) break;
+        oldest = first.at;
+        before = first.id;
       }
+      if (whole && newest > target) await call("filled", chat, { at: newest });
       await refreshOpen(chat);
-    })().catch(() => {}).finally(() => filling.delete(chat));
+    })().catch(() => {}).finally(() => { if (filling.get(chat) === work) filling.delete(chat); });
     filling.set(chat, work);
     return work;
   }
@@ -259,6 +278,7 @@
     });
     on("chat.active_chat", chat => onActive(chatId(chat)));
     on("conn.main_ready", () => fillAll());
+    on("conn.online", online => { if (online !== false) fillAll(); });
     try {
       // Stars set on the phone arrive as a change on the message.
       wpp.whatsapp.MsgStore.on("change:star", message => {
@@ -296,7 +316,9 @@
   let channelCheck = 0;
   function tick() {
     const who = identity();
-    if (loadedFor && (who !== loadedFor || root.__whatrustLocked)) reset();
+    // WhatsApp can lose its identity for a moment while it reconnects. Another
+    // account, or no chat list, means this one is gone.
+    if (loadedFor && (root.__whatrustLocked || (who && who !== loadedFor) || !doc.getElementById("side"))) reset();
     if (!ready()) return;
     listen();
     if (!loadedFor && !loading && Date.now() >= retryAt) {
@@ -316,23 +338,28 @@
   setInterval(tick, 2000);
 
   /* Turn a chat into news and show it. Called from the chat's own menu. */
+  let starting = false;
   async function start(chat) {
     if (!eligible(chat) || !ready()) return;
     if (chats.has(chat)) { openReader(chat); return; }
-    toast(L("Carregando as notícias…", "Loading stories…"));
+    if (starting) return;
+    listen();
+    starting = true;
+    toast(L("Carregando as notícias…", "Loading stories…"), null, 60000);
     const unread = countBeforeOpen && countBeforeOpen.chat === chat ? countBeforeOpen.count : unreadCount(chat);
     try {
       const at = epoch;
       const rows = await history(chat, Math.min(450, Math.max(80, unread + 30)));
       if (at !== epoch) return;
-      const items = rows.map(toItem).filter(item => item && !item.removed && item.chat === chat).slice(-500);
+      const items = rows.map(toItem).filter(item => item && !item.removed && item.chat === chat).sort((a, b) => b.sent_at - a.sent_at).slice(0, 500);
       await call("tag", chat, { name: chatName(chat), unread, items: plain(items) });
       log("tagged " + kindOf(chat) + " stories=" + items.length + " unread=" + unread);
       hideToast();
       openReader(chat);
     } catch (error) {
       if (!/context_changed/.test(String(error && error.message))) toast(L("Não foi possível abrir como notícias. Tente de novo.", "Could not open this chat as news. Try again."));
-    }
+      else hideToast();
+    } finally { starting = false; }
   }
   root.__wrNews = { eligible, start, tagged: id => chats.has(id) };
 
@@ -356,14 +383,17 @@
     const title = row.querySelector("span[title]") || row.querySelector("span[dir='auto']");
     return title ? { node: title, text: (title.getAttribute("title") || title.textContent || "").replace(/\s+/g, " ").trim() } : null;
   }
-  // The chat a list row shows: what React rendered it from, checked against
-  // the name on screen, or the name alone when only one chat has it.
+  // The chat a list row shows: what React rendered the row from, or its name
+  // when only one chat has it. Components around the row are not searched,
+  // since they can hold some other chat, such as the open one.
   function rowChat(row) {
     const title = titleOf(row);
     if (!title || !title.text) return "";
     const key = Object.keys(title.node).find(name => /^__react(?:Fiber|InternalInstance)/.test(name));
     let fiber = key && title.node[key];
-    for (let step = 0; fiber && step < 40; step++, fiber = fiber.return) {
+    for (let step = 0; fiber && step < 60; step++, fiber = fiber.return) {
+      const node = fiber.stateNode;
+      if (node && node.nodeType === 1 && node !== row && node.contains(row)) break;
       let id = "";
       try { id = modelIn(fiber.memoizedProps); } catch (_) {}
       if (id) return id;
@@ -406,19 +436,21 @@
   }
 
   let bypass = false;
-  let swallow = null;
+  let swallow = false;
   function onPointer(event) {
     if (bypass || root.__whatrustLocked) return;
     if (event.type !== "pointerdown") {
       // The rest of the press that opened the reader.
-      if (swallow && Date.now() - swallow.at < 1200 && swallow.row.contains(event.target)) {
+      // WhatsApp may already have redrawn the row under the pointer.
+      if (swallow && event.detail !== 0) {
         event.preventDefault();
         event.stopImmediatePropagation();
-        if (event.type === "click") swallow = null;
+        if (event.type === "click") swallow = false;
         return;
       }
       if (event.type !== "click" || event.detail !== 0) return;
     }
+    if (event.type === "pointerdown") swallow = false;
     if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
     const target = event.target, row = rowOf(target);
     if (!row) {
@@ -433,7 +465,7 @@
     if (chat && chats.has(chat) && !searching()) {
       event.preventDefault();
       event.stopImmediatePropagation();
-      if (event.type === "pointerdown") swallow = { at: Date.now(), row };
+      if (event.type === "pointerdown") swallow = true;
       openReader(chat, row);
       return;
     }
@@ -466,7 +498,7 @@
     if (!chats.size) { if (observer) { observer.disconnect(); observer = null; } return; }
     if (observer || !doc.documentElement) return;
     observer = new (root.__wrPageObserver || root.MutationObserver)(() => {
-      if (!rowTimer) rowTimer = setTimeout(() => { rowTimer = 0; paintRows(); }, 250);
+      if (!rowTimer) rowTimer = setTimeout(() => { rowTimer = 0; paintRows(); if (view && !doc.hidden) place(); }, 250);
     });
     observer.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ["title"], wrIgnore: ["composer", "messages"], wrVisible: true });
   }
@@ -577,7 +609,7 @@ h2{margin:18px 12px 6px;font-size:14px;font-weight:600;color:var(--dim)}
 .pic{position:relative;flex:none;overflow:hidden;border-radius:8px;background:var(--up);color:var(--dim);display:flex;align-items:center;justify-content:center}.pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .badge{position:relative;z-index:1;width:40px;height:40px;border-radius:50%;background:#0009;color:#fff;display:flex;align-items:center;justify-content:center}
 .magazine .row{display:flex;gap:18px;padding:14px 12px;align-items:flex-start}.magazine .main{flex:1;min-width:0}.magazine .open{width:100%;display:block}
-.head{display:flex;gap:10px;align-items:baseline}.head .dot{transform:translateY(-1px)}.magazine .t{font-size:17px;line-height:1.3}.magazine .snip{margin:5px 0 0;margin-inline-start:18px;font-size:14.5px;line-height:1.5}
+.head{display:flex;gap:10px;align-items:baseline}.head .t{flex:1;min-width:0}.head .dot{transform:translateY(-1px)}.magazine .t{font-size:17px;line-height:1.3}.magazine .snip{margin:5px 0 0;margin-inline-start:18px;font-size:14.5px;line-height:1.5}
 .foot{display:flex;align-items:center;min-height:40px}.foot .when{margin-inline-end:auto}.magazine .foot{margin-top:2px;padding-inline-start:18px}.magazine .pic{width:164px;height:112px}
 .titles .row{display:flex;gap:12px;padding:2px 12px;align-items:center;min-height:46px}.titles .open{flex:1;min-width:0;padding:8px 0;display:flex;gap:12px;align-items:center}.titles .t{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.titles .when{width:66px;text-align:end}
 .cards .day{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:16px;padding:6px 12px 14px}.cards .row{border:1px solid var(--line);overflow:hidden;display:flex;flex-direction:column}.cards .pic{width:100%;height:140px;border-radius:0}.cards .open{padding:14px 14px 4px;display:flex;flex-direction:column;justify-content:flex-start;flex:1}.cards .t{font-size:16px;line-height:1.3}.cards .snip{margin-top:6px;font-size:14px;-webkit-line-clamp:7}.cards .haspic .snip{-webkit-line-clamp:2}.cards .foot{flex-wrap:wrap;padding:0 6px 6px 14px}
@@ -606,21 +638,21 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   // ---- Text --------------------------------------------------------------
 
   const MARKS = { "*": "b", "_": "i", "~": "s", "`": "code" };
-  const MARK_RE = /(^|[\s\p{P}\p{S}])(```|[*_~`])(?=\S)([\s\S]*?\S)\2(?=$|[\s\p{P}\p{S}])/u;
+  const MARK_RE = /(^|[\s\p{P}\p{S}])(?:```([\s\S]+?)```|([*_~`])(?=\S)([^\n]*?\S)\3(?=$|[\s\p{P}\p{S}]))/u;
   // WhatsApp's inline marks and links as small parts: [{ text, tags, url }].
   function parts(text, tags) {
     tags = tags || [];
     const out = [];
     let last = 0;
     const plainText = value => {
-      const match = value && MARK_RE.exec(value);
-      if (!match || (match[3].includes("\n") && match[2] !== "```")) { if (value) out.push({ text: value, tags }); return; }
-      const at = match.index + match[1].length;
-      if (at) out.push({ text: value.slice(0, at), tags });
-      const tag = match[2] === "```" ? "code" : MARKS[match[2]];
-      if (tag === "code") out.push({ text: match[3], tags: tags.concat(tag) });
-      else out.push(...parts(match[3], tags.concat(tag)));
-      plainText(value.slice(match.index + match[0].length));
+      for (let match; value && (match = MARK_RE.exec(value)); value = value.slice(match.index + match[0].length)) {
+        const at = match.index + match[1].length;
+        if (at) out.push({ text: value.slice(0, at), tags });
+        const block = match[2] !== undefined, tag = block ? "code" : MARKS[match[3]];
+        if (tag === "code") out.push({ text: block ? match[2] : match[4], tags: tags.concat(tag) });
+        else out.push(...parts(match[4], tags.concat(tag)));
+      }
+      if (value) out.push({ text: value, tags });
     };
     for (const found of text.matchAll(URL_RE)) {
       const url = trimUrl(found[0]), href = webLink(/^www\./i.test(url) ? "https://" + url : url);
@@ -637,7 +669,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const box = doc.createDocumentFragment();
     text.split(/\n{2,}/).forEach(block => {
       if (!block.trim()) return;
-      const p = el("p");
+      const p = el("p", { dir: "auto" });
       parts(block).forEach(part => {
         let node = doc.createDocumentFragment();
         part.text.split("\n").forEach((line, i) => { if (i) node.append(el("br")); node.append(line); });
@@ -703,6 +735,20 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     img.src = url;
   }
   let pictureLogged = false;
+  // One download per photo, however often the list is redrawn meanwhile.
+  const downloads = new Map();
+  function photo(item) {
+    if (downloads.has(item.id)) return downloads.get(item.id);
+    const at = epoch;
+    const work = download(item).then(blob => {
+      if (at !== epoch || !blob || !/^image\//.test(blob.type)) return "";
+      const url = URL.createObjectURL(blob);
+      keepPicture(item.id, url);
+      return url;
+    }).finally(() => downloads.delete(item.id));
+    downloads.set(item.id, work);
+    return work;
+  }
   async function loadPicture({ box, item }) {
     const at = epoch, alt = headline(item).title;
     if (pictures.has(item.id)) { show(box, pictures.get(item.id), alt); return; }
@@ -712,9 +758,8 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       if (at !== epoch || !box.isConnected) return;
       if (small) show(box, small, alt);
       if (item.kind === "image") {
-        const blob = await download(item);
-        if (at !== epoch) return;
-        if (blob && /^image\//.test(blob.type)) { const url = URL.createObjectURL(blob); keepPicture(item.id, url); show(box, url, alt); ok = true; }
+        const url = await photo(item);
+        if (url) { show(box, url, alt); ok = true; }
       } else ok = !!small;
     } catch (_) { /* WhatsApp no longer has it. The story still reads fine. */ }
     if (!pictureLogged) { pictureLogged = true; log("picture ok=" + ok + ", " + kindOf(chatOfMessage(item.id))); }
@@ -764,14 +809,16 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     ["left", "top", "width", "height"].forEach((name, i) => { if (style[name] !== next[i] + "px") style[name] = next[i] + "px"; });
     const now = theme();
     if (view.frame.dataset.theme !== now) view.frame.dataset.theme = now;
-    // A WhatsApp dialog must stay reachable above the reader.
-    const dialog = [...doc.querySelectorAll("[role='dialog'], [data-animate-modal-popup]")].some(node => {
+    // A WhatsApp dialog must stay reachable. Most open above the reader.
+    const covers = [...doc.querySelectorAll("[role='dialog'], [data-animate-modal-popup]")].some(node => {
       if (node.closest("[id^='__whatrust']")) return false;
       const at = node.getBoundingClientRect();
-      return at.width > 0 && at.height > 0;
+      const left = Math.max(at.left, box.left), right = Math.min(at.right, box.right), top = Math.max(at.top, box.top), bottom = Math.min(at.bottom, box.bottom);
+      if (right - left < 40 || bottom - top < 40) return false;
+      return view.host.hidden || doc.elementFromPoint((left + right) / 2, (top + bottom) / 2) === view.host;
     });
-    if (view.host.hidden !== dialog) view.host.hidden = dialog;
-    if (dialog || view.raised) return;
+    if (view.host.hidden !== covers) view.host.hidden = covers;
+    if (covers || view.raised) return;
     const x = (box.left + box.right) / 2, y = (box.top + box.bottom) / 2;
     for (const z of [1, 101, 201, 1001, 10001]) {
       style.zIndex = z;
@@ -792,10 +839,11 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const shadow = host.attachShadow({ mode: "open" });
     const frame = el("div", { class: "wr" });
     shadow.append(el("style", { text: CSS }), frame);
+    frame.addEventListener("click", closeMenu, true);
     // WhatsApp must not treat typing or clicks here as its own.
     ["click", "dblclick", "pointerdown", "mousedown", "pointerup", "mouseup", "contextmenu"].forEach(name => host.addEventListener(name, event => event.stopPropagation()));
     const now = view = { chat, host, frame, column: column(row), filter: "unread", query: "", items: [], more: false, busy: false, story: null,
-      under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, finished: 0, edge: 0 };
+      under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "" };
     // An open chat behind the reader would keep marking its messages read.
     const active = activeChat();
     if (active) {
@@ -849,10 +897,17 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       // Past the end of what is saved: read an older page from WhatsApp.
       if (!first && !reply.items.length && !now.olderDone && !now.query && /^(?:all|read)$/.test(now.filter)) {
         const oldest = now.items[now.items.length - 1];
-        const rows = oldest ? await history(now.chat, 50, oldest.id) : [];
+        let before = oldest ? oldest.id : "", older = false;
+        // A page can hold only reactions, stickers or notices.
+        for (let page = 0; before && !older && page < 6; page++) {
+          const rows = await history(now.chat, 50, before);
+          if (view !== now || now.ask !== ask) return;
+          older = (await save(now.chat, rows)).some(item => item.sent_at < oldest.sent_at);
+          const first = oldestOf(rows).id;
+          before = first === before ? "" : first;
+        }
         if (view !== now || now.ask !== ask) return;
-        const saved = await save(now.chat, rows);
-        if (!saved.some(item => item.sent_at < oldest.sent_at)) now.olderDone = true;
+        if (!older) now.olderDone = true;
         reply = await call("list", now.chat, args);
         if (view !== now || now.ask !== ask) return;
       }
@@ -866,23 +921,28 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       now.more = false;
     }
     now.busy = false;
-    if (!now.story || first) render(); else paintStoryNav();
+    if (!now.story) render(); else paintStoryNav();
+    if (now.missed) { now.missed = false; refreshOpen(now.chat).catch(() => {}); }
   }
   // New or edited stories while the reader is open. Stories already on screen
   // keep their place, including ones that no longer match the filter.
   async function refreshOpen(chat) {
     const now = view;
-    if (!now || now.chat !== chat || now.busy) return;
+    if (!now || now.chat !== chat) return;
+    if (now.busy) { now.missed = true; return; }
     const ask = now.ask;
     const reply = await call("list", chat, { filter: now.filter, query: now.query, before: null, limit: 100 });
-    if (view !== now || now.ask !== ask) return;
+    if (view !== now) return;
+    if (now.ask !== ask) { now.missed = now.busy; return; }
     const known = new Map(now.items.map(item => [item.id, item]));
     const oldest = now.items.length && now.more ? now.items[now.items.length - 1].sent_at : 0;
     let changed = false;
     reply.items.forEach(item => {
       const have = known.get(item.id);
       if (!have) { if (item.sent_at >= oldest) { now.items.push(item); changed = true; } return; }
-      if (["text", "kind", "link", "link_title", "saved", "read"].some(name => have[name] !== item[name])) { Object.assign(have, item); changed = true; }
+      // A mark saved or still being saved here can be newer than this reply.
+      const names = ["text", "kind", "link", "link_title"].concat(have.saving || have.marked > reply.revision ? [] : ["saved", "read"]);
+      names.forEach(name => { if (have[name] !== item[name]) { have[name] = item[name]; changed = true; } });
     });
     if (!changed) return;
     now.items.sort((a, b) => b.sent_at - a.sent_at || (a.id < b.id ? 1 : -1));
@@ -903,12 +963,12 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const avatar = el("span", { class: "avatar", "aria-hidden": "true" });
     if (view.picture) avatar.append(el("img", { src: view.picture, alt: "" })); else avatar.textContent = [...name][0] || "";
     view.count = el("div", { class: "count", role: "status" });
-    return el("header", {}, avatar, el("div", { class: "who" }, el("h1", { text: name }), view.count),
+    return el("header", {}, avatar, el("div", { class: "who" }, el("h1", { dir: "auto", text: name }), view.count),
       button("act small fold", L("Ver como conversa", "Chat view"), () => openNative(view.chat, view.story && view.story.id), icon("bubble", 18), el("span", { text: L("Ver conversa", "Chat view") })),
-      iconButton("more", L("Opções", "Options"), toggleMenu));
+      iconButton("more", L("Opções", "Options"), () => { if (Date.now() - view.menuClosed > 50) toggleMenu(); }));
   }
   function toggleMenu() {
-    if (view.menu) { view.menu.remove(); view.menu = null; return; }
+    if (view.menu) { view.menu.remove(); view.menu = null; view.menuClosed = Date.now(); return; }
     const chat = chats.get(view.chat), now = view;
     const flip = el("i", { class: "sw" + (chat.clear_count ? " on" : "") });
     view.menu = el("div", { class: "menu" },
@@ -919,35 +979,48 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       button("", "", () => { const id = now.chat; call("untag", id).then(() => { closeReader(); toast(L("Este chat voltou ao normal", "This chat is back to normal")); }, failed); }, icon("bubble", 19), el("span", { text: L("Parar de ler como notícias", "Stop reading as news") })));
     view.frame.append(view.menu);
   }
+  function closeMenu(event) { if (view && view.menu && !view.menu.contains(event.composedPath()[0])) toggleMenu(); }
   const failed = error => { if (!/context_changed/.test(String(error && error.message))) toast(L("Não foi possível salvar. Tente de novo.", "Could not save that. Try again.")); };
 
-  function render() {
+  // The first story in view, so new ones above it do not move the page.
+  function anchor(now) {
+    if (!now.scroll || now.scroll.scrollTop < 4) return null;
+    const top = now.scroll.getBoundingClientRect().top;
+    const node = [...now.scroll.querySelectorAll(".row")].find(row => row.getBoundingClientRect().bottom > top);
+    return node && { id: node.dataset.story, offset: node.getBoundingClientRect().top - top };
+  }
+  function render(jump) {
     const now = view;
     if (!now) return;
     if (doc.hidden) { now.dirty = true; return; }
     now.dirty = false;
-    if (now.scroll && !now.showing) now.scrollTop = now.scroll.scrollTop;
-    const typing = now.search && now.frame.getRootNode().activeElement === now.search;
-    const caret = typing ? now.search.selectionStart : 0;
-    now.menu = now.search = now.markAll = null;
+    const wasList = now.scroll && !now.showing, keep = wasList && !jump && !now.story ? anchor(now) : null;
+    if (wasList && !jump) now.scrollTop = now.scroll.scrollTop;
+    const focus = now.frame.getRootNode().activeElement;
+    const typing = now.search && focus === now.search, caret = typing ? now.search.selectionStart : 0;
+    const menu = now.menu;
+    if (now.picker) now.picker = null;
+    now.search = now.markAll = null;
     if (now.seen) now.seen.disconnect();
     now.showing = now.story;
     now.frame.replaceChildren(header(), ...(now.story ? storyPage() : listPage()));
+    if (menu) now.frame.append(menu);
     paintCounts();
-    if (now.story) { now.scroll.scrollTop = 0; now.scroll.focus({ preventScroll: true }); }
-    else {
-      now.scroll.scrollTop = now.scrollTop;
-      if (typing && now.search) { now.search.focus(); now.search.setSelectionRange(caret, caret); }
-      nearEnd();
-    }
+    if (now.story) { now.scroll.focus({ preventScroll: true }); return; }
+    now.scroll.scrollTop = now.scrollTop;
+    const row = keep && [...now.scroll.querySelectorAll(".row")].find(node => node.dataset.story === keep.id);
+    if (row) now.scroll.scrollTop += row.getBoundingClientRect().top - now.scroll.getBoundingClientRect().top - keep.offset;
+    if (typing && now.search) { now.search.focus(); now.search.setSelectionRange(caret, caret); }
+    else if (focus || !now.focused) now.scroll.focus({ preventScroll: true });
+    now.focused = true;
+    nearEnd();
   }
   doc.addEventListener("visibilitychange", () => { if (!doc.hidden) { if (view && view.dirty) render(); if (chats.size) paintRows(); } });
 
   function setFilter(filter) {
     Object.assign(view, { filter, story: null, scrollTop: 0, items: [], more: false });
-    if (view.scroll) view.scroll.scrollTop = 0;
     load(true);
-    render();
+    render(true);
   }
   function listPage() {
     const now = view, chat = chats.get(now.chat) || { layout: "magazine" };
@@ -985,7 +1058,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const now = view;
     now.search = el("input", { type: "search", maxlength: 160, placeholder: L("Buscar nas notícias", "Search stories"), "aria-label": L("Buscar nas notícias", "Search stories"), on: {
       // A story can arrive and redraw this field between two letters.
-      input: event => { now.typed = event.target.value; clearTimeout(now.typing); now.typing = setTimeout(() => { if (view !== now || !now.finding) return; now.query = now.typed.trim(); now.scrollTop = 0; load(true); }, 250); },
+      input: event => { now.typed = event.target.value; clearTimeout(now.typing); now.typing = setTimeout(() => { if (view !== now || !now.finding) return; now.query = now.typed.trim(); if (now.scroll) now.scroll.scrollTop = 0; load(true); }, 250); },
       keydown: event => { event.stopPropagation(); if (event.key === "Escape") { now.finding = false; now.typed = ""; if (now.query) { now.query = ""; setFilter(now.filter); } else render(); } } } });
     now.search.value = now.typed;
     return el("div", { class: "find" }, icon("search", 18), now.search);
@@ -1022,17 +1095,17 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   }
   function card(item, layout) {
     const text = headline(item), picture = layout !== "titles" && hasPicture(item);
-    const node = el("article", { class: "row" + (picture ? " haspic" : "") });
+    const node = el("article", { class: "row" + (picture ? " haspic" : ""), "data-story": item.id });
     const { saved, read } = marks(item, node);
     const tools = el("div", { class: "tools" }, saved, iconButton("copy", L("Copiar mensagem", "Copy message"), () => copy(item)), iconButton("mail", L("Enviar por e-mail", "Share by email"), () => email(item)), read);
-    const title = el("span", { class: "t", text: text.title }), dot = el("span", { class: "dot", "aria-hidden": "true" });
+    const title = el("span", { class: "t", dir: "auto", text: text.title }), dot = el("span", { class: "dot", "aria-hidden": "true" });
     const open = () => openStory(item);
     if (layout === "titles") {
       node.append(button("open", "", open, dot, title), tools, el("span", { class: "when", text: clock(item.sent_at) }));
       return node;
     }
     const lead = strip(text.rest).replace(/\s+/g, " ").trim().slice(0, 600);
-    const main = button("open", "", open, el("span", { class: "head" }, dot, title), lead && el("span", { class: "snip", text: lead }));
+    const main = button("open", "", open, el("span", { class: "head" }, dot, title), lead && el("span", { class: "snip", dir: "auto", text: lead }));
     const foot = el("div", { class: "foot" }, el("span", { class: "when by", text: clock(item.sent_at) + (item.author ? " · " + item.author : "") }), tools);
     const image = picture && pictureBox(item);
     if (image) image.addEventListener("click", open);
@@ -1065,7 +1138,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const { saved, read } = marks(item, el("div"));
     now.nav = [iconButton("up", L("Notícia anterior (K)", "Previous story (K)"), () => step(-1)), iconButton("down", L("Próxima notícia (J)", "Next story (J)"), () => step(1))];
     const top = el("div", { class: "top" }, button("act bare", "", closeStory, icon("back", 20), L("Notícias", "Stories")), el("i"), saved, read, el("u"), ...now.nav);
-    article.append(el("h2", { class: "t", text: text.title }),
+    article.append(el("h2", { class: "t", dir: "auto", text: text.title }),
       el("div", { class: "meta by", text: dayName(item.sent_at) + L(" às ", " at ") + clock(item.sent_at) + (item.author ? " · " + item.author : "") }),
       el("div", { class: "acts" }, button("act", "", () => copy(item), icon("copy", 18), L("Copiar mensagem", "Copy message")), button("act", "", () => email(item), icon("mail", 18), L("Enviar por e-mail", "Share by email")),
         button("act", "", () => forward(item), icon("fwd", 18), L("Encaminhar no WhatsApp", "Forward on WhatsApp"))));
@@ -1076,7 +1149,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     if (item.link) {
       let site = item.link;
       try { site = new URL(item.link).hostname.replace(/^www\./, ""); } catch (_) {}
-      article.append(button("linkcard", "", () => root.open(item.link, "_blank", "noopener"), el("b", { text: item.link_title || L("Abrir o link", "Open the link") }), el("small", { text: site })));
+      article.append(button("linkcard", "", () => root.open(item.link, "_blank", "noopener"), el("b", { dir: "auto", text: item.link_title || L("Abrir o link", "Open the link") }), el("small", { text: site })));
     }
     article.addEventListener("click", event => {
       const link = event.target.closest && event.target.closest("a[href]");
@@ -1105,25 +1178,32 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
 
   // ---- Actions -----------------------------------------------------------
 
+  function saving(item, work) {
+    item.saving = (item.saving || 0) + 1;
+    return work.then(reply => { item.marked = reply.revision; return reply; }).finally(() => { item.saving--; });
+  }
   function setRead(item, read, quiet) {
     const now = view, before = item.read;
     item.read = read;
     if (item.paint) item.paint();
-    call("mark", now.chat, { ids: [item.id], read }).then(() => { if (!quiet) toast(read ? L("Marcada como lida", "Marked as read") : L("Marcada como não lida", "Marked as unread")); finished(now.chat); },
+    saving(item, call("mark", now.chat, { ids: [item.id], read })).then(() => { if (!quiet) toast(read ? L("Marcada como lida", "Marked as read") : L("Marcada como não lida", "Marked as unread")); finished(now.chat); },
       error => { item.read = before; if (item.paint) item.paint(); failed(error); });
   }
   function markAll() {
     const now = view, chat = now.chat;
     call("mark_all", chat).then(reply => {
       const ids = new Set(reply.changed);
-      const paint = read => { now.items.forEach(item => { if (ids.has(item.id)) { item.read = read; if (item.paint) item.paint(); } }); };
-      paint(true);
+      const paint = (read, at) => { now.items.forEach(item => { if (ids.has(item.id)) { item.read = read; item.marked = at; if (item.paint) item.paint(); } }); };
+      paint(true, reply.revision);
       const n = ids.size;
       toast(n === 1 ? L("1 notícia marcada como lida", "1 story marked as read") : L(n + " notícias marcadas como lidas", n + " stories marked as read"), async () => {
         try {
           const all = [...ids];
-          for (let i = 0; i < all.length; i += 1000) await call("mark", chat, { ids: all.slice(i, i + 1000), read: false });
-          paint(false);
+          let last = 0;
+          for (let i = 0; i < all.length; i += 1000) last = (await call("mark", chat, { ids: all.slice(i, i + 1000), read: false })).revision;
+          paint(false, last);
+          // The filter may have changed since, and left these stories out.
+          await refreshOpen(chat);
         } catch (error) { failed(error); }
       });
       finished(chat);
@@ -1153,7 +1233,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const chat = view.chat;
     item.saved = saved;
     if (item.paint) item.paint();
-    call("save", chat, { id: item.id, saved }).then(() => {
+    saving(item, call("save", chat, { id: item.id, saved })).then(() => {
       toast(saved ? L("Notícia salva", "Saved") : L("Removida das salvas", "Removed from saved"));
       const work = (starring.get(item.id) || Promise.resolve()).then(async () => {
         await bounded(root.WPP.chat.starMessage(item.id, saved), 15000);
@@ -1201,7 +1281,10 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const mail = mailto(item, root.__WHATRUST_WINDOWS__ ? 1900 : 12000);
     const open = () => root.open(mail.url, "_blank", "noopener");
     if (!mail.cut) { open(); toast(L("Abrindo um rascunho no seu e-mail", "Opening a draft in your mail app")); return; }
-    writeClipboard(strip(fullText(item))).then(ok => { open(); toast(ok ? L("A notícia é longa. O texto completo foi copiado para você colar no e-mail.", "This story is long. The full text was copied, so you can paste it into the email.") : L("A notícia é longa. O e-mail tem só o começo.", "This story is long. The email has only its beginning.")); });
+    // Both need the click that asked for them, so neither waits for the other.
+    const copied = writeClipboard(strip(fullText(item)));
+    open();
+    copied.then(ok => { toast(ok ? L("A notícia é longa. O texto completo foi copiado para você colar no e-mail.", "This story is long. The full text was copied, so you can paste it into the email.") : L("A notícia é longa. O e-mail tem só o começo.", "This story is long. The email has only its beginning.")); });
   }
 
   function forward(item) {
@@ -1235,7 +1318,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
           send.disabled = !picked.size;
         } } });
         box.checked = picked.has(chat.id);
-        return el("label", {}, box, el("span", { class: "by", text: chat.name }));
+        return el("label", {}, box, el("span", { class: "by", dir: "auto", text: chat.name }));
       }));
       send.disabled = !picked.size;
     }
@@ -1298,13 +1381,13 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
 
   let toastTimer = 0;
   function hideToast() { clearTimeout(toastTimer); const old = doc.getElementById("__whatrust_news_toast"); if (old) old.remove(); }
-  function toast(message, undo) {
+  function toast(message, undo, ms) {
     hideToast();
     const box = view ? view.host.getBoundingClientRect() : { left: 0, width: root.innerWidth };
     const node = el("div", { id: "__whatrust_news_toast", role: "status", style: "position:fixed;z-index:100010;bottom:24px;left:" + Math.round(box.left + box.width / 2) + "px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;min-height:44px;max-width:min(520px,calc(100vw - 32px));box-sizing:border-box;padding:8px 16px;border-radius:10px;background:#233138;color:#fff;font:14px/1.4 -apple-system,'Segoe UI',Roboto,sans-serif;box-shadow:0 4px 18px #0005" }, el("span", { text: message }));
     if (undo) node.append(el("button", { type: "button", text: L("Desfazer", "Undo"), style: "border:0;background:none;color:#21c063;font:inherit;font-weight:700;cursor:pointer;padding:6px 8px", on: { click: () => { hideToast(); undo(); } } }));
     doc.body.append(node);
-    toastTimer = setTimeout(hideToast, undo ? 7000 : 3000);
+    toastTimer = setTimeout(hideToast, ms || (undo ? 7000 : 3000));
   }
 
   root.addEventListener("keydown", event => {

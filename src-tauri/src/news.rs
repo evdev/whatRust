@@ -10,12 +10,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex,
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tauri::{AppHandle, Manager, Webview};
 
 static GATE: Mutex<()> = Mutex::new(());
+static REVISION: AtomicU64 = AtomicU64::new(1);
 
 /// The only source today. RSS feeds would sit beside it under another name.
 const SOURCE: &str = "whatsapp";
@@ -35,6 +39,7 @@ CREATE TABLE IF NOT EXISTS news_source (
   name TEXT NOT NULL DEFAULT '',
   tagged INTEGER NOT NULL DEFAULT 1,
   read_before INTEGER NOT NULL DEFAULT 0,
+  filled_to INTEGER NOT NULL DEFAULT 0,
   layout TEXT NOT NULL DEFAULT 'magazine',
   clear_count INTEGER NOT NULL DEFAULT 1,
   PRIMARY KEY (source, source_id)
@@ -123,6 +128,10 @@ enum Action {
         read: bool,
     },
     MarkAll,
+    /// Every message up to `at` has been collected.
+    Filled {
+        at: i64,
+    },
     Save {
         id: String,
         saved: bool,
@@ -186,12 +195,15 @@ pub struct Chat {
     chat_id: String,
     name: String,
     unread: i64,
+    filled_to: i64,
     layout: String,
     clear_count: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
 pub struct NewsReply {
+    /// Grows with every request, since replies can reach the page out of order.
+    revision: u64,
     /// Every tagged chat, so the page never works from a stale count.
     chats: Vec<Chat>,
     items: Vec<Item>,
@@ -377,8 +389,9 @@ fn tag(
     // newest known message is a new story even if it arrives before the save.
     let read_before = incoming.first().map_or(now, |item| item.sent_at);
     c.execute(
-        "INSERT INTO news_source(source,source_id,name,tagged,read_before) VALUES(?1,?2,?3,1,?4)
-         ON CONFLICT(source,source_id) DO UPDATE SET name=excluded.name, tagged=1, read_before=excluded.read_before",
+        "INSERT INTO news_source(source,source_id,name,tagged,read_before,filled_to) VALUES(?1,?2,?3,1,?4,?4)
+         ON CONFLICT(source,source_id) DO UPDATE SET name=excluded.name, tagged=1,
+           read_before=excluded.read_before, filled_to=excluded.filled_to",
         params![SOURCE, chat, cut(name, 400), read_before],
     )
     .map_err(fail)?;
@@ -470,7 +483,7 @@ fn list(
 fn chats(c: &Connection) -> Result<Vec<Chat>, String> {
     let mut statement = c
         .prepare_cached(
-            "SELECT s.source_id, s.name, s.layout, s.clear_count,
+            "SELECT s.source_id, s.name, s.layout, s.clear_count, s.filled_to,
                     (SELECT COUNT(*) FROM news_item i
                      WHERE i.source=s.source AND i.source_id=s.source_id AND i.read=0)
              FROM news_source s WHERE s.source=?1 AND s.tagged=1 ORDER BY s.source_id",
@@ -483,7 +496,8 @@ fn chats(c: &Connection) -> Result<Vec<Chat>, String> {
                 name: row.get(1)?,
                 layout: row.get(2)?,
                 clear_count: row.get(3)?,
-                unread: row.get(4)?,
+                filled_to: row.get(4)?,
+                unread: row.get(5)?,
             })
         })
         .map_err(fail)?;
@@ -518,7 +532,10 @@ fn apply(
     now: i64,
 ) -> Result<NewsReply, String> {
     let transaction = c.transaction().map_err(fail)?;
-    let mut reply = NewsReply::default();
+    let mut reply = NewsReply {
+        revision: REVISION.fetch_add(1, Ordering::Relaxed),
+        ..Default::default()
+    };
     transaction
         .execute(
             "DELETE FROM news_item WHERE expires_at IS NOT NULL AND expires_at<=?1",
@@ -583,6 +600,13 @@ fn apply(
                     .map_err(fail)?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(fail)?;
+            }
+            Action::Filled { at } => {
+                c.execute(
+                    "UPDATE news_source SET filled_to=MAX(filled_to,?3) WHERE source=?1 AND source_id=?2",
+                    params![SOURCE, chat, at],
+                )
+                .map_err(fail)?;
             }
             Action::Save { id, saved } => {
                 c.execute(
@@ -653,7 +677,10 @@ pub async fn news(
     let path = store_path(&root, &account, &who.0);
     // Nothing is written to disk for people who never use the reader.
     if matches!(request.action, Action::Chats) && !path.exists() {
-        return Ok(NewsReply::default());
+        return Ok(NewsReply {
+            revision: REVISION.fetch_add(1, Ordering::Relaxed),
+            ..Default::default()
+        });
     }
     let mut connection = open(&path)?;
     apply(

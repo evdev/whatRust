@@ -18,7 +18,7 @@ body{margin:0;font:15px -apple-system,Roboto,sans-serif;${theme === "dark" ? "ba
 window.__WHATRUST_TEST = true; window.__WR_LANG = "en"; window.__whatrustLocked = false;
 const NEWS = "120363001@newsletter", GROUP = "120363002@g.us", FRIEND = "15550001@c.us";
 const NOW = Date.now(), listeners = {}, starListeners = [], logs = [], calls = { read: [], star: [], forward: [], opened: [], mail: [], copied: [] };
-let who = "15559999@c.us", active = "", breakRows = false, starsWork = true;
+let who = "15559999@c.us", active = "", breakRows = false, rowsKnow = true, starsWork = true;
 class Model { constructor(values) { Object.assign(this, values); } }
 const message = (chat, n, body, more = {}) => ({ id: { _serialized: "false_" + chat + "_MSG" + String(n).padStart(4, "0") + (chat.endsWith("@g.us") ? "_15550002@c.us" : ""), fromMe: false }, type: "chat", t: Math.floor((NOW - (100 - n) * 60000) / 1000), body, star: false, notifyName: "Ana", ...more });
 const models = {
@@ -42,7 +42,7 @@ function drawRows() {
     const row = document.createElement("div"); row.setAttribute("role", "listitem"); row.dataset.test = chat.id._serialized;
     row.innerHTML = '<i></i><div><div class="name"><span dir="auto" title=""></span></div><small></small></div>';
     const title = row.querySelector("span"); title.textContent = title.title = chat.name; row.querySelector("small").textContent = chat.unreadCount ? chat.unreadCount + " unread" : "";
-    if (!breakRows) title["__reactFiber$test"] = { memoizedProps: { title: chat.name }, return: { memoizedProps: { chat }, return: null } };
+    if (!breakRows) title["__reactFiber$test"] = { memoizedProps: { title: chat.name }, return: { memoizedProps: { chat: rowsKnow === false ? undefined : chat }, return: { memoizedProps: {}, stateNode: row, return: { memoizedProps: {}, stateNode: pane, return: { memoizedProps: { chat: models[FRIEND] }, return: null } } } } };
     row.addEventListener("mousedown", () => openChat(chat.id._serialized));
     pane.append(row);
   }
@@ -59,24 +59,27 @@ window.WPP = { isReady: true, on: (name, run) => (listeners[name] ||= []).push(r
   ChatStore: { getModelsArray: () => [models[GROUP], models[FRIEND]] }, NewsletterStore: { getModelsArray: () => [models[NEWS]] } } };
 // The rules of news.rs, in memory.
 const saved = {};
+let revision = 0, delayReply = () => 0, failNext = "";
 window.__TAURI__ = { core: { invoke: async (command, args) => {
   if (command === "dlog") { logs.push(args.msg); return; }
   if (command !== "news") throw new Error("unexpected " + command);
   const request = structuredClone(args.request), account = saved[who] ||= {}, id = request.chat_id;
   if (request.expected_identity !== who) throw "bad_request";
-  const reply = { chats: [], items: [], more: false, changed: [] };
+  const reply = { revision: ++revision, chats: [], items: [], more: false, changed: [] };
   let feed = account[id];
+  if (failNext === request.action) { failNext = ""; throw "news_storage: disk full"; }
   const put = (item, isRead) => { const have = feed.items.find(old => old.id === item.id);
     if (!have) { feed.items.push({ ...item, read: isRead, saved: !!item.starred, starred: !!item.starred }); return; }
     if (item.starred !== null && item.starred !== have.starred) have.saved = have.starred = item.starred;
     Object.assign(have, { text: item.text, link: item.link }); };
   if (request.action === "tag" && !(feed && feed.tagged)) {
     const items = request.items.sort((a, b) => b.sent_at - a.sent_at);
-    feed = account[id] = { items: feed ? feed.items : [], tagged: true, layout: "magazine", clear_count: true, name: request.name, before: items[0] ? items[0].sent_at : NOW };
+    feed = account[id] = { items: feed ? feed.items : [], tagged: true, layout: "magazine", clear_count: true, name: request.name, before: items[0] ? items[0].sent_at : NOW, filled_to: items[0] ? items[0].sent_at : NOW };
     items.forEach((item, at) => put(item, at >= request.unread));
   } else if (request.action !== "chats" && !(feed && feed.tagged)) throw "not_tagged";
   if (request.action === "untag") feed.tagged = false;
   if (request.action === "ingest") request.items.forEach(item => put(item, item.sent_at < feed.before));
+  if (request.action === "filled") feed.filled_to = Math.max(feed.filled_to, request.at);
   if (request.action === "mark") feed.items.forEach(item => { if (request.ids.includes(item.id)) item.read = request.read; });
   if (request.action === "mark_all") feed.items.forEach(item => { if (!item.read) { item.read = true; reply.changed.push(item.id); } });
   if (request.action === "save") feed.items.find(item => item.id === request.id).saved = request.saved;
@@ -88,7 +91,8 @@ window.__TAURI__ = { core: { invoke: async (command, args) => {
       .sort((a, b) => b.sent_at - a.sent_at || (a.id < b.id ? 1 : -1)).filter(item => !request.before || item.sent_at < request.before.sent_at || (item.sent_at === request.before.sent_at && item.id < request.before.id));
     reply.items = structuredClone(all.slice(0, request.limit)); reply.more = all.length > request.limit;
   }
-  reply.chats = Object.entries(account).filter(([, value]) => value.tagged).map(([chat_id, value]) => ({ chat_id, name: value.name, unread: value.items.filter(item => !item.read).length, layout: value.layout, clear_count: value.clear_count }));
+  reply.chats = Object.entries(account).filter(([, value]) => value.tagged).map(([chat_id, value]) => ({ chat_id, name: value.name, unread: value.items.filter(item => !item.read).length, filled_to: value.filled_to, layout: value.layout, clear_count: value.clear_count }));
+  await wait(delayReply(request));
   return reply;
 } } };
 window.open = url => { calls.mail.push(url); };

@@ -94,7 +94,7 @@ test("new, edited and deleted posts reach the open reader; repeats do not", opti
   emit("chat.new_message", fresh); emit("chat.new_message", fresh); await until(() => titles()[0] === "Breaking", "new story");
   check(titles().length === 4 && count() === "4 unread stories", "duplicate");
   fresh.body = "Corrected\\nJust in"; emit("chat.msg_edited", { msg: fresh }); await until(() => titles()[0] === "Corrected", "edit");
-  emit("chat.msg_revoke", { refId: fresh.id }); await until(() => titles().length === 3, "deletion");
+  fresh.type = "revoked"; emit("chat.msg_revoke", { refId: fresh.id }); await until(() => titles().length === 3, "deletion");
   emit("chat.new_message", { ...message(NEWS, 98, ""), type: "sticker" }); emit("chat.new_message", { ...message(NEWS, 97, "secret"), type: "image", isViewOnce: true }); await wait(900);
   check(titles().length === 3, "a sticker or view-once photo became a story");
 `));
@@ -143,4 +143,90 @@ test("titles, formatting and links", options, () => run(`
   const link = parts("See https://a.example/x_y_z. Then").find(part => part.url); check(link.text === "https://a.example/x_y_z", link.text); check(!parts("javascript:alert(1)").some(part => part.url), "script link");
   const cut = mailto(story("T\\n" + "é".repeat(5000)), 1900); check(cut.cut && cut.url.length <= 1900, "mail length " + cut.url.length); decodeURIComponent(cut.url);
   const gone = toItem({ ...message(NEWS, 7, "x"), ephemeralDuration: 86400 }); check(gone.expires_at === gone.sent_at + 86400000, "expiry"); check(toItem(message(FRIEND, 1, "hi")) === null, "a direct chat");
+`));
+
+test("a chat above the list in the page is not mistaken for the row's own", options, () => run(`${tagged}
+  rowsKnow = false; drawRows(); press(row(GROUP)); await until(() => active === GROUP, "group"); check(!host(), "reader");
+  press(row(NEWS)); await until(() => ui() && titles().length === 3, "found by name"); check(active !== NEWS, "opened natively");
+`));
+
+test("a slow press on a row WhatsApp redraws meanwhile stays in the reader", options, () => run(`${tagged}
+  press(row(FRIEND)); await until(() => !host(), "closed");
+  const at = { bubbles: true, cancelable: true, composed: true, button: 0, detail: 1, clientX: 100, clientY: 80 };
+  row(NEWS).dispatchEvent(new PointerEvent("pointerdown", at)); drawRows(); await wait(1800);
+  for (const name of ["mousedown", "mouseup", "click"]) row(NEWS).dispatchEvent(new MouseEvent(name, at));
+  await wait(200); check(host() && active === "", "the rest of the press opened the chat");
+  press(row(FRIEND)); check(active === FRIEND, "the next click was swallowed");
+`));
+
+test("stories missed while offline are filled in, even behind a newer live one", options, () => run(`${tagged}
+  await until(() => window.__wrNewsApi.state().chats.get(NEWS), "chat"); await wait(2500);
+  for (let n = 1; n <= 130; n++) models[NEWS].history.push(message(NEWS, 2000 + n, "Missed " + n, { t: Math.floor(NOW / 1000) + n }));
+  emit("chat.new_message", models[NEWS].history.at(-1)); await until(() => count() === "4 unread stories", "live story");
+  emit("conn.main_ready"); await until(() => count() === "133 unread stories", "gap: " + count());
+`));
+
+test("late replies do not bring back old counts or undo a mark", options, () => run(`${tagged}
+  await wait(2500);
+  delayReply = request => request.action === "list" ? 900 : 0;
+  emit("conn.main_ready"); await wait(150);
+  byLabel("Mark as read", ui().querySelector(".row")).click(); await until(() => count() === "2 unread stories", "marked"); await wait(2500);
+  check(count() === "2 unread stories" && ui().querySelectorAll(".row.read").length === 1, "an old reply won: " + count());
+`));
+
+test("a story that arrives while the list loads is not lost", options, () => run(`${tagged}
+  await wait(2500); delayReply = request => request.action === "list" ? 1500 : 0; byText("All").click(); await wait(100);
+  const fresh = message(NEWS, 99, "Late breaking"); models[NEWS].history.push(fresh); emit("chat.new_message", fresh);
+  await until(() => titles()[0] === "Late breaking", "story", 8000);
+`));
+
+test("new stories keep the reading place, the open menu and the search text", options, () => run(`
+  for (let n = 1; n <= 60; n++) models[NEWS].history.push(message(NEWS, 1000 + n, "Item " + n + "\\nText", { t: Math.floor(NOW / 1000) - 5000 + n })); models[NEWS].unreadCount = 60;
+  ${tagged}
+  await wait(2500); const list = () => ui().querySelector(".scroll"); list().scrollTop = 900; await wait();
+  const top = () => { const edge = list().getBoundingClientRect().top; const node = [...ui().querySelectorAll(".row")].find(item => item.getBoundingClientRect().bottom > edge); return node.dataset.story + Math.round(node.getBoundingClientRect().top); };
+  const before = top(); byLabel("Options").click(); check(ui().querySelector(".menu"), "menu");
+  const fresh = message(NEWS, 99, "On top", { t: Math.floor(NOW / 1000) }); models[NEWS].history.push(fresh); emit("chat.new_message", fresh); await until(() => titles()[0] === "On top", "story");
+  check(top() === before, "the page moved " + before + " " + top()); check(ui().querySelector(".menu"), "menu closed"); ui().querySelector("h1").click(); check(!ui().querySelector(".menu"), "menu stayed");
+  byLabel("Search stories").click(); const box = ui().querySelector("input"); box.value = "on "; box.dispatchEvent(new Event("input"));
+  const other = message(NEWS, 98, "Again", { t: Math.floor(NOW / 1000) + 5 }); emit("chat.new_message", other); await wait(1500); check(ui().querySelector("input").value === "on ", "typed text lost");
+`));
+
+test("deleting a story leaves the one being read alone, and closes its own page", options, () => run(`${tagged}
+  ui().querySelector(".row .open").click(); byText("Forward on WhatsApp").click(); emit("chat.msg_revoke", { refId: "false_" + NEWS + "_MSG0005" }); await wait(300); check(ui().querySelector(".pick"), "the picker closed");
+  emit("chat.msg_revoke", { refId: "false_" + NEWS + "_MSG0006" }); await until(() => ui().querySelector(".list"), "back to the list"); key("Escape"); check(!host(), "keys stopped working");
+`));
+
+test("a failed save is undone on screen and reported", options, () => run(`${tagged}
+  failNext = "mark"; byLabel("Mark as read", ui().querySelector(".row")).click(); await until(() => toastText().startsWith("Could not save"), "message"); check(!ui().querySelector(".row.read"), "still shown as read");
+  failNext = "list"; byText("All").click(); await until(() => byText("Try again"), "retry"); byText("Try again").click(); await until(() => titles().length === 6, "retried");
+`));
+
+test("WhatsApp's dialogs stay reachable, and a hidden page draws nothing", options, () => run(`${tagged}
+  await wait(400); const dialog = document.createElement("div"); dialog.setAttribute("role", "dialog"); dialog.style.cssText = "position:fixed;left:600px;top:200px;width:300px;height:200px"; document.getElementById("app").append(dialog);
+  await until(() => host().hidden, "reader above the dialog"); dialog.remove(); await until(() => !host().hidden, "reader back");
+  dialog.style.zIndex = 500; document.getElementById("app").append(dialog); await wait(2500); check(!host().hidden, "hidden for a dialog that was above it"); dialog.remove();
+  Object.defineProperty(document, "hidden", { value: true, configurable: true }); const node = ui().querySelector(".list"); emit("chat.new_message", message(NEWS, 99, "Unseen")); await wait(1200); check(ui().querySelector(".list") === node, "drew while hidden");
+  Object.defineProperty(document, "hidden", { value: false, configurable: true }); document.dispatchEvent(new Event("visibilitychange")); await until(() => titles()[0] === "Unseen", "caught up");
+`));
+
+test("a page of stickers does not end the history", options, () => run(`
+  models[GROUP].history = []; for (let n = 1; n <= 220; n++) models[GROUP].history.push(message(GROUP, 1000 + n, "Item " + n, { type: n > 20 && n <= 140 ? "sticker" : "chat", t: Math.floor(NOW / 1000) - 90000 + n }));
+  press(row(GROUP)); await window.__wrNews.start(GROUP); await until(() => ui(), "reader"); byText("All").click();
+  for (let i = 0; i < 60 && titles().length < 100; i++) { await wait(200); const list = ui().querySelector(".scroll"); list.scrollTop = list.scrollHeight; list.dispatchEvent(new Event("scroll")); }
+  check(titles().length === 100, "stopped at " + titles().length);
+`));
+
+test("formatting across lines and long texts", options, () => run(`
+  const { parts, strip } = window.__wrNewsApi; const bold = text => parts(text).filter(part => part.tags.includes("b")).map(part => part.text).join();
+  check(bold("5 * 3\\n*Pier 4* open\\n*Dock* shut") === "Pier 4,Dock", bold("5 * 3\\n*Pier 4* open\\n*Dock* shut")); check(parts("\\u0060\\u0060\\u0060a\\nb\\u0060\\u0060\\u0060")[0].tags[0] === "code", "code block");
+  const start = performance.now(); strip("*a* _b_ * ~ ".repeat(5500)); check(performance.now() - start < 1500, "slow formatting " + (performance.now() - start));
+`));
+
+test("Hebrew headlines follow their text, and a brief loss of the account keeps the reader", options, () => run(`
+  models[NEWS].history = [message(NEWS, 1, "הספרייה נפתחת מחדש\\nהדלתות נפתחות בשבת", { t: Math.floor(NOW / 1000) })]; models[NEWS].unreadCount = 1;
+  press(row(NEWS)); await window.__wrNews.start(NEWS); await until(() => titles().length === 1, "story");
+  const range = document.createRange(); range.selectNodeContents(ui().querySelector(".row .t")); const text = range.getBoundingClientRect(), list = ui().querySelector(".row").getBoundingClientRect();
+  check(text.left - list.left > list.right - text.right, "Hebrew headline sits on the left");
+  const old = who; who = ""; await wait(2500); check(host(), "closed on a brief loss"); who = old; await wait(2500); check(host() && titles().length === 1, "did not come back");
 `));
