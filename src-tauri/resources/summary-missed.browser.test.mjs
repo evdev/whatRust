@@ -12,7 +12,7 @@ import { pathToFileURL } from "node:url";
 const chrome = [process.env.CHROME_BIN, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome", "/usr/bin/google-chrome", "/usr/bin/chromium"].find(path => path && existsSync(path));
 const read = name => readFileSync(new URL(name, import.meta.url), "utf8").replace(/  if \(!root\.location \|\| root\.location\.origin[^\n]*\n/, "");
 
-export function page(script, { theme = "dark", unread = 14, total = 40 } = {}) {
+export function page(script, { theme = "dark", unread = 14, total = 40, business = false, marker = true } = {}) {
   return `<!doctype html><meta charset="utf-8"><style>
 body{margin:0;font:14px system-ui;${theme === "dark" ? "background:#161717;color:#fafafa" : "background:#f5f1eb;color:#0a0a0a"}}
 #main{position:fixed;inset:0;display:flex;flex-direction:column}#main header{height:58px;flex:none;padding:18px;box-sizing:border-box;${theme === "dark" ? "background:#161717" : "background:#fff"}}
@@ -21,7 +21,7 @@ body{margin:0;font:14px system-ui;${theme === "dark" ? "background:#161717;color
 .marker{display:flex;justify-content:center;padding:8px;margin:8px 0;background:#8881}.pill{display:inline-block;overflow:hidden;white-space:nowrap;padding:5px 12px;border-radius:8px;font-size:12px;${theme === "dark" ? "background:#1d1f1f;color:#aaa" : "background:#fff;color:#555"}}
 pre{position:fixed;bottom:0;right:0;margin:0}</style><div id="app"></div><pre id="result">PENDING</pre><script>
 window.__WR_LANG = "en"; window.__whatrustLocked = false;
-const FRIEND = "1@c.us", OTHER = "2@c.us", TOTAL = ${total}, UNREAD = ${unread}, now = Math.floor(Date.now() / 1000);
+const FRIEND = "1@c.us", OTHER = "2@c.us", TOTAL = ${total}, UNREAD = ${unread}, MARKER = ${marker}, now = Math.floor(Date.now() / 1000);
 const calls = [], errors = []; let active = FRIEND, stored = [], sequence = 0, finishModel = null, consented = true, bottoms = 0;
 window.addEventListener("error", event => errors.push(event.message));
 window.addEventListener("unhandledrejection", event => errors.push(String(event.reason)));
@@ -37,7 +37,7 @@ function openChat(id, upTo = TOTAL) {
   active = id; const chat = chats[id]; chat.msgs.models = chat.all.slice(0, upTo);
   document.getElementById("app").innerHTML = '<div id="main"><header><span dir="auto">' + chat.formattedTitle + '</span></header><div id="scroll"></div><footer></footer></div>';
   chat.msgs.models.forEach((item, i) => {
-    if (id === FRIEND && UNREAD && i === TOTAL - UNREAD) { const marker = document.createElement("div"); marker.className = "marker"; marker.innerHTML = '<span class="pill" aria-live="polite"><span></span></span>'; marker.firstChild.firstChild.textContent = UNREAD + (UNREAD === 1 ? " unread message" : " unread messages"); document.getElementById("scroll").append(marker); }
+    if (id === FRIEND && MARKER && UNREAD && i === TOTAL - UNREAD) { const marker = document.createElement("div"); marker.className = "marker"; marker.innerHTML = '<span class="pill" aria-live="polite"><span></span></span>'; marker.firstChild.firstChild.textContent = UNREAD + (UNREAD === 1 ? " unread message" : " unread messages"); document.getElementById("scroll").append(marker); }
     addRow(item);
   });
   const marker = document.querySelector(".marker"); if (marker) document.getElementById("scroll").scrollTop = marker.offsetTop - 150;
@@ -45,9 +45,12 @@ function openChat(id, upTo = TOTAL) {
 const seen = new WeakSet();
 setInterval(() => { const box = scroll(), marker = theirs(); if (marker && !seen.has(marker) && box.scrollHeight - box.clientHeight - box.scrollTop < 50) { seen.add(marker); setTimeout(() => marker.remove(), 2500); } }, 200);
 const theirs = () => $("#scroll > .marker:not([data-wr-chat-summary])"), ours = () => $('[data-wr-chat-summary="missed-line"]');
-window.WPP = { isReady: true, contact: { get: async () => null }, chat: { get: id => chats[id], getActiveChat: () => chats[active],
+// Opening a chat clears its count, which WhatsApp announces with the old one.
+let countChanged = null, known = Infinity;
+function openUnread(id, count) { openChat(id); scroll().scrollTop = 1e9; countChanged(chats[id], 0, count); }
+window.WPP = { isReady: true, profile: { isBusiness: () => ${business} }, whatsapp: { ChatStore: { on: (name, run) => { if (name === "change:unreadCount") countChanged = run; } } }, contact: { get: async () => null }, chat: { get: id => chats[id], getActiveChat: () => chats[active],
   openChatBottom: async id => { bottoms++; openChat(id); document.getElementById("scroll").scrollTop = 1e9; },
-  getMessages: async (id, options) => { const all = chats[id].all, end = options.id ? all.findIndex(item => item.id._serialized === options.id) : all.length; return all.slice(Math.max(0, end - options.count), end); } } };
+  getMessages: async (id, options) => { const all = chats[id].all, end = options.id ? all.findIndex(item => item.id._serialized === options.id) : all.length; return all.slice(Math.max(0, end - options.count, all.length - known), end); } } };
 const POINTS = ["Ana wants to leave at nine on Saturday and take the coast road.", "Ben can drive but needs the car back by six.", "Nobody has booked lunch yet; Ana asked for ideas."];
 window.points = POINTS;
 window.__TAURI__ = { core: { invoke: async (cmd, args) => {
@@ -181,3 +184,35 @@ test("a short chat keeps its button, and a real marker replaces the copy", { ski
   await until(() => theirs().contains(button()), "the new marker's button"); check(!ours(), "the old copy stayed");
   button().click(); await until(() => requests().length, "request"); check(requests()[0].args.message_count === 2, "covered " + requests()[0].args.message_count);
 `, { total: 6, unread: 3 }));
+
+const quiet = { business: true, marker: false };
+
+test("a business chat without WhatsApp's marker gets its own line at the end", { skip: !chrome }, () => run(`
+  await wait(500); check(!button(), "a line without unread messages"); openChat(OTHER); await wait(900);
+  openUnread(FRIEND, UNREAD); await until(button, "button"); await wait(400);
+  check(ours().textContent.startsWith(UNREAD + " unread messages"), ours().textContent);
+  check(ours().closest("[data-id]") === [...document.querySelectorAll("[data-id]")].at(-1) && gap() < 4, "the line is not in view at the end: " + gap());
+  addRow({ ...message(FRIEND, 98) }); scroll().scrollTop = 1e9; await until(() => ours() && ours().closest("[data-id]").getAttribute("data-id").endsWith("98"), "the line to follow a new message");
+  button().click(); await until(() => requests().length, "request");
+  check(requests()[0].args.message_count === UNREAD && requests()[0].args.window_start_ms === chats[FRIEND].all[TOTAL - UNREAD].t * 1000, "covered " + requests()[0].args.message_count);
+  await wait(500); check(live() && !ours(), "the line stayed beside the progress");
+  finishModel(); await until(saved, "card"); await wait(700); check(!ours() && !button(), "the line stayed beside the card");
+  press(saved(), "Delete"); await until(button, "the line after deleting the card");
+  openChat(OTHER); await wait(1000); check(!ours() && !button(), "the line followed into another chat");
+  openChat(FRIEND); await wait(2500); check(!button(), "a chat already read has a line");
+`, quiet));
+
+test("the line waits for late history and sits above messages on screen", { skip: !chrome }, () => {
+  run(`await wait(500); openChat(OTHER); await wait(900); known = 1; openUnread(FRIEND, UNREAD); await wait(3000); check(!button(), "a line from one message"); known = Infinity;
+    await until(button, "button"); check(ours().textContent.startsWith(UNREAD + " "), ours().textContent);`, quiet);
+  run(`await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, 3); await until(button, "button"); await wait(400);
+    const first = document.querySelector('[data-id$="MSG000038"]').parentElement; check(ours().nextElementSibling === first, "not above the first missed message");
+    button().click(); await until(() => requests().length, "request"); check(requests()[0].args.message_count === 3, "covered " + requests()[0].args.message_count);`, quiet);
+});
+
+test("no own line in personal accounts, for one message, or beside WhatsApp's marker", { skip: !chrome }, () => {
+  run(`await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, UNREAD); await wait(5000); check(!button(), "a personal account got a line");`, { marker: false });
+  run(`await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, 1); await wait(5000); check(!button(), "one message got a line");`, quiet);
+  run(`await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, UNREAD); await until(button, "button"); await wait(5000);
+    check(document.querySelectorAll('[data-wr-chat-summary="missed"]').length === 1 && button().closest(".marker"), "WhatsApp's marker lost its place");`, { business: true });
+});
