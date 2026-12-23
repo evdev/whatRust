@@ -1898,7 +1898,7 @@ fn split_media(bytes: &[u8], max_media: usize) -> Result<Framed, &'static str> {
     })
 }
 
-fn payload_limited(body: &InvokeBody, max_media: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn payload_limited(body: &InvokeBody, max_media: usize) -> Result<Vec<u8>, String> {
     let max = max_media.saturating_add(FRAME_SLACK);
     match body {
         InvokeBody::Raw(bytes) => {

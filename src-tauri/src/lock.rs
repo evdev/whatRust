@@ -168,7 +168,7 @@ pub(crate) const INITIAL_LOCK_SCRIPT: &str = "window.__whatrustLocked=true;";
 /// Tell an account page the lock state and let its features react.
 pub(crate) fn lock_state_script(locked: bool) -> String {
     format!(
-        "window.__whatrustLocked={locked};window.__wrAutoTranslateLockChanged?.();window.__wrChatSummaryLockChanged?.();window.__wrMediaStorageLockChanged?.();window.__wrMessageActionsLockChanged?.();window.__wrBookmarksLockChanged?.();window.__wrScheduleDeliveryRefresh?.();window.__wrScheduleChanged?.();window.__whatrustAttentionRefresh?.();window.__wrSyncRefresh?.()"
+        "window.__whatrustLocked={locked};window.__wrAutoTranslateLockChanged?.();window.__wrChatSummaryLockChanged?.();window.__wrMediaStorageLockChanged?.();window.__wrMessageActionsLockChanged?.();window.__wrBookmarksLockChanged?.();window.__wrNewsLockChanged?.();window.__wrScheduleDeliveryRefresh?.();window.__wrScheduleChanged?.();window.__whatrustAttentionRefresh?.();window.__wrSyncRefresh?.()"
     )
 }
 

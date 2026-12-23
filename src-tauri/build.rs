@@ -121,6 +121,8 @@ fn main() {
             "chat_summaries",
             "chat_summary_delete",
             "bookmarks",
+            "news",
+            "news_email",
             "todo_list",
             "todo_bind_identity",
             "attention_bind_identity",

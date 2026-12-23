@@ -170,6 +170,10 @@ jobs:
         if: matrix.js
         run: node --test src-tauri/resources/bookmarks.browser.test.mjs
 
+      - name: News reader tests
+        if: matrix.js
+        run: node --test src-tauri/resources/news.browser.test.mjs
+
       - name: summary.js tests — ranges and menu placement
         if: matrix.js
         run: |

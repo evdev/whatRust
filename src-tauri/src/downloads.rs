@@ -422,8 +422,7 @@ fn normalize_existing_or_parent(path: &Path) -> PathBuf {
     strip_verbatim(path)
 }
 
-#[cfg(any(windows, test))]
-fn sanitize_stage_filename(name: &str) -> String {
+pub(crate) fn sanitize_stage_filename(name: &str) -> String {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
         .chars()
