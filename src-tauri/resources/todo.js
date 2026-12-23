@@ -5390,26 +5390,49 @@
   }, true);
 
   var scheduled = false;
+  var scheduledAt = 0;
+  var scheduleTimer = 0;
+  var refreshErrorLogged = false;
   function schedule() {
-    if (scheduled) return;
+    var now = Date.now();
+    if (scheduled) {
+      // The page can drop a queued timer while it loads. Without this the flag
+      // would stay set and no later change would ever refresh the rail.
+      if (now - scheduledAt < 2000) return;
+      clearTimeout(scheduleTimer);
+      crumb("todo: queued refresh never ran, waited " + (now - scheduledAt) + "ms");
+    }
     scheduled = true;
-    setTimeout(function () {
+    scheduledAt = now;
+    scheduleTimer = setTimeout(function () {
       scheduled = false;
       if (pending || (typeof root.__whatrustPageBusy === "function" && root.__whatrustPageBusy())) {
         schedule();
         return;
       }
-      bindThemeApp();
-      mountRail();
-      paintMarkers();
-      paintSavedMessageSummaries();
-      paintSavedTranslations();
-      if (refreshVoiceForVisit && typeof root.__whatrustRefreshVoiceReplacement === "function") {
-        refreshVoiceForVisit = false;
-        root.__whatrustRefreshVoiceReplacement();
+      try {
+        refreshPage();
+      } catch (error) {
+        if (!refreshErrorLogged) {
+          refreshErrorLogged = true;
+          crumb("todo: refresh failed: " + (error && error.message ? error.message : error));
+        }
+        throw error;
       }
-      if (open) placePanel();
     }, 200);
+  }
+
+  function refreshPage() {
+    bindThemeApp();
+    mountRail();
+    paintMarkers();
+    paintSavedMessageSummaries();
+    paintSavedTranslations();
+    if (refreshVoiceForVisit && typeof root.__whatrustRefreshVoiceReplacement === "function") {
+      refreshVoiceForVisit = false;
+      root.__whatrustRefreshVoiceReplacement();
+    }
+    if (open) placePanel();
   }
 
   function bindThemeApp() {

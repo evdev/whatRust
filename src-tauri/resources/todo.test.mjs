@@ -141,7 +141,7 @@ const railContext = {
 };
 railContext.window = railContext;
 runInNewContext(source.replace(/  if \(document\.readyState === "loading"\) document\.addEventListener\("DOMContentLoaded", arm\);\r?\n  else arm\(\);/,
-  '  root.railTest = { mountRail: mountRail, sync: syncScheduleAvailability, paint: paintBadge, fit: fitRailButtons };'), railContext);
+  '  root.railTest = { mountRail: mountRail, sync: syncScheduleAvailability, paint: paintBadge, fit: fitRailButtons, schedule: schedule };'), railContext);
 const mountTestRail = () => railContext.railTest.mountRail();
 const compactStack = new RailEl("div");
 const fiveControls = Array.from({ length: 5 }, () => new RailEl("button"));
@@ -232,6 +232,33 @@ assert(scheduledCalls.length === 5 && scheduledCalls.at(-1).container === schedu
 railBody.appendChild(railStack);
 mountTestRail();
 assert(scheduledFallback.style.display === "none" && railStack.children.length === 4, "a recovered rail hides the fallback and restores the entry after Replies");
+
+// The page can drop a queued timer while it loads. A later change must still
+// bring the rail back instead of leaving the fallback labels on screen.
+const RealDate = Date;
+let railNow = RealDate.now();
+railContext.Date = class extends RealDate { static now() { return railNow; } };
+const railLog = [];
+railContext.__TAURI__ = { core: { invoke: (cmd, args) => { if (cmd === "dlog") railLog.push(args.msg); return Promise.resolve(); } } };
+railStack.parentNode.removeChild(railStack);
+for (let attempt = 0; attempt < 10; attempt++) mountTestRail();
+assert(scheduledFallback.style.display === "inline-flex", "the fallback is on screen before the switcher arrives");
+railTimers.length = 0;
+railContext.railTest.schedule();
+railTimers.length = 0; // the page dropped it
+railBody.appendChild(railStack);
+railNow += 500;
+railContext.railTest.schedule();
+assert(railTimers.length === 0, "a refresh that is still queued is not queued twice");
+railNow += 2000;
+railContext.railTest.schedule();
+assert(railTimers.length === 1 && railLog.some((line) => line.startsWith("todo: queued refresh never ran")), "a lost refresh is queued again and logged");
+railTimers.shift()();
+assert(scheduledFallback.style.display === "none" && railStack.children.length === 4, "the rail replaces the fallback after a lost refresh");
+delete railContext.__TAURI__;
+railContext.Date = RealDate;
+railTimers.length = 0;
+
 delete railContext.__wrMountScheduledPage;
 mountTestRail();
 assert(!railDoc.getElementById("__whatrust_todo_scheduled") && scheduledFallback.style.display === "none", "removing scheduler availability removes its controls without changing the existing rail entries");
