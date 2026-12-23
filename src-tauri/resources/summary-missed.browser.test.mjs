@@ -1,4 +1,6 @@
-/* The Summarize button beside WhatsApp's unread marker, in a real layout. */
+/* The Summarize button beside WhatsApp's unread marker, in a real layout. The
+ * stand-in page builds the marker as WhatsApp does and, like it, removes the
+ * marker 2.5 seconds after the end of the chat is seen. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +18,7 @@ body{margin:0;font:14px system-ui;${theme === "dark" ? "background:#161717;color
 #main{position:fixed;inset:0;display:flex;flex-direction:column}#main header{height:58px;flex:none;padding:18px;box-sizing:border-box;${theme === "dark" ? "background:#161717" : "background:#fff"}}
 #scroll{flex:1;overflow-y:auto;min-height:0}#main footer{height:60px;flex:none}
 [data-id]{padding:4px 60px}.bubble{display:inline-block;padding:8px 12px;border-radius:8px;${theme === "dark" ? "background:#242626" : "background:#fff"}}
-.marker{display:flex;justify-content:center;padding:8px;margin:8px 0;background:#8881}.marker span{padding:5px 12px;border-radius:8px;font-size:12px;${theme === "dark" ? "background:#1d1f1f;color:#aaa" : "background:#fff;color:#555"}}
+.marker{display:flex;justify-content:center;padding:8px;margin:8px 0;background:#8881}.pill{display:inline-block;overflow:hidden;white-space:nowrap;padding:5px 12px;border-radius:8px;font-size:12px;${theme === "dark" ? "background:#1d1f1f;color:#aaa" : "background:#fff;color:#555"}}
 pre{position:fixed;bottom:0;right:0;margin:0}</style><div id="app"></div><pre id="result">PENDING</pre><script>
 window.__WR_LANG = "en"; window.__whatrustLocked = false;
 const FRIEND = "1@c.us", OTHER = "2@c.us", TOTAL = ${total}, UNREAD = ${unread}, now = Math.floor(Date.now() / 1000);
@@ -35,11 +37,14 @@ function openChat(id, upTo = TOTAL) {
   active = id; const chat = chats[id]; chat.msgs.models = chat.all.slice(0, upTo);
   document.getElementById("app").innerHTML = '<div id="main"><header><span dir="auto">' + chat.formattedTitle + '</span></header><div id="scroll"></div><footer></footer></div>';
   chat.msgs.models.forEach((item, i) => {
-    if (id === FRIEND && UNREAD && i === TOTAL - UNREAD) { const marker = document.createElement("div"); marker.className = "marker"; marker.innerHTML = "<span></span>"; marker.firstChild.textContent = UNREAD + (UNREAD === 1 ? " unread message" : " unread messages"); document.getElementById("scroll").append(marker); }
+    if (id === FRIEND && UNREAD && i === TOTAL - UNREAD) { const marker = document.createElement("div"); marker.className = "marker"; marker.innerHTML = '<span class="pill" aria-live="polite"><span></span></span>'; marker.firstChild.firstChild.textContent = UNREAD + (UNREAD === 1 ? " unread message" : " unread messages"); document.getElementById("scroll").append(marker); }
     addRow(item);
   });
   const marker = document.querySelector(".marker"); if (marker) document.getElementById("scroll").scrollTop = marker.offsetTop - 150;
 }
+const seen = new WeakSet();
+setInterval(() => { const box = scroll(), marker = theirs(); if (marker && !seen.has(marker) && box.scrollHeight - box.clientHeight - box.scrollTop < 50) { seen.add(marker); setTimeout(() => marker.remove(), 2500); } }, 200);
+const theirs = () => $("#scroll > .marker:not([data-wr-chat-summary])"), ours = () => $('[data-wr-chat-summary="missed-line"]');
 window.WPP = { isReady: true, contact: { get: async () => null }, chat: { get: id => chats[id], getActiveChat: () => chats[active],
   openChatBottom: async id => { bottoms++; openChat(id); document.getElementById("scroll").scrollTop = 1e9; },
   getMessages: async (id, options) => { const all = chats[id].all, end = options.id ? all.findIndex(item => item.id._serialized === options.id) : all.length; return all.slice(Math.max(0, end - options.count), end); } } };
@@ -82,7 +87,7 @@ function run(script, options) {
 test("the button summarizes exactly the missed messages at the end of the chat", { skip: !chrome }, () => run(`
   const before = await until(button, "button");
   check(before.closest(".marker"), "the button is not in the marker");
-  check(Math.abs(before.getBoundingClientRect().top - $(".marker span").getBoundingClientRect().top) < 14, "the button is not beside the count");
+  check(Math.abs(before.getBoundingClientRect().top - $(".pill").getBoundingClientRect().top) < 14, "the button is not beside the count");
   check(document.querySelectorAll('[data-wr-chat-summary="missed"]').length === 1, "a message that says unread got a button");
   check(gap() > 200, "the test page did not start above the end");
   before.click();
@@ -150,6 +155,29 @@ test("errors, cancel, consent and chat changes", { skip: !chrome }, () => run(`
 test("one missed message or none has no button, and a rewritten marker gets it back", { skip: !chrome }, () => {
   run(`await wait(1500); check(!button(), "one message has a button");`, { unread: 1 });
   run(`await wait(1500); check(!button(), "no marker but a button");`, { unread: 0 });
-  run(`await until(button, "button"); $(".marker span").textContent = "15 unread messages"; await wait(100); await until(button, "button after a rewrite");
-    window.__whatrustLocked = true; __wrChatSummaryLockChanged(); await wait(500); check(!button(), "the button stayed while locked");`);
+  run(`await until(button, "button"); $(".pill span").textContent = "15 unread messages"; await wait(100); await until(button, "button after a rewrite");
+    window.__whatrustLocked = true; __wrChatSummaryLockChanged(); await wait(500); check(!button() && !ours(), "the button stayed while locked");
+    window.__whatrustLocked = false; __wrChatSummaryLockChanged(); await until(button, "button after unlocking");`);
 });
+
+test("the button outlives WhatsApp's marker without moving the chat", { skip: !chrome }, () => run(`
+  await until(button, "button"); const place = button().getBoundingClientRect().top, first = document.querySelector('[data-id$="MSG000027"]'), row = first.getBoundingClientRect().top;
+  const was = theirs(); was.remove(); await wait(0);
+  check(ours() && button().closest("[data-wr-chat-summary='missed-line']"), "the button went with the marker");
+  check(button().getBoundingClientRect().top === place && first.getBoundingClientRect().top === row, "the chat jumped");
+  check(ours().nextElementSibling === first.parentElement && !ours().querySelector("[aria-live]"), "the copy is misplaced");
+  const older = document.createElement("div"); older.setAttribute("role", "row"); older.innerHTML = '<div data-id="false_1@c.us_MSG0000AA"></div>'; scroll().insertBefore(older, first.parentElement);
+  await until(() => ours().nextElementSibling === first.parentElement, "the copy to follow its message");
+  button().click(); await until(() => requests().length, "request"); check(requests()[0].args.message_count === UNREAD, "covered " + requests()[0].args.message_count);
+  finishModel(); await until(saved, "card"); await wait(4000); check(document.querySelectorAll('[data-wr-chat-summary="missed"]').length === 1, "buttons: " + document.querySelectorAll('[data-wr-chat-summary="missed"]').length);
+  openChat(OTHER); await wait(1000); check(!ours() && !button(), "the copy followed into another chat");
+`));
+
+test("a short chat keeps its button, and a real marker replaces the copy", { skip: !chrome }, () => run(`
+  await until(button, "button"); await until(() => !theirs(), "WhatsApp to remove its marker"); await wait(1500);
+  check(button() && button().closest(".marker") === ours(), "the button is gone");
+  const marker = ours().cloneNode(true); marker.removeAttribute("data-wr-chat-summary"); marker.querySelector("button").remove(); marker.querySelector(".pill").setAttribute("aria-live", "polite"); marker.querySelector(".pill span").textContent = "2 unread messages";
+  scroll().insertBefore(marker, document.querySelector('[data-id$="MSG000005"]').parentElement);
+  await until(() => theirs().contains(button()), "the new marker's button"); check(!ours(), "the old copy stayed");
+  button().click(); await until(() => requests().length, "request"); check(requests()[0].args.message_count === 2, "covered " + requests()[0].args.message_count);
+`, { total: 6, unread: 3 }));

@@ -253,11 +253,9 @@ for (const text of ["5 unread messages", "1 UNREAD MESSAGE", "3 mensagens não l
   assert(api.unreadMarkerText(text), "the unread marker is recognized: " + text);
 }
 assert(!api.unreadMarkerText("Today") && !api.unreadMarkerText("12/20/2026") && !api.unreadMarkerText("unread " + "x".repeat(80)), "dates and long text are not the unread marker");
-assert(api.missedStart("5 unread messages", 7000, []) === 7000, "missed messages start at the row under the marker");
-assert(api.missedStart("1 unread message", 7000, []) === 0, "a single missed message has no button");
-assert(api.missedStart("3 unread messages", 0, [1000, 4000, 2000, 3000]) === 2000, "without a row time the count is walked back");
-assert(api.missedStart("9 unread messages", 0, [1000, 2000]) === 0, "an unloaded start is not guessed");
-assert(api.missedStart("unread messages", 2000, [1000, 2000, 3000]) === 2000, "a marker without a number counts the messages after it");
+assert(api.unreadMarkerText("4 непрочитанных сообщения", true) && !api.unreadMarkerText("4 непрочитанных сообщения"), "in other languages only the announced count is the marker");
+assert(api.markerCount("5 unread messages") === 5 && api.markerCount("1,234 unread messages") === 1234 && api.markerCount("1.234 mensagens não lidas") === 1234, "the marker's number is read with its separators");
+assert(api.markerCount("unread messages") === 0, "a marker without digits has no number");
 assert(api.windowBounds("unread", now, 0, now - 5 * hour).start === now - 5 * hour, "a missed range starts where it was told to");
 const thisYear = new Date().getFullYear();
 const at = (...parts) => new Date(...parts).getTime();

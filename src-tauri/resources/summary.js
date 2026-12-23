@@ -71,25 +71,18 @@
     return value + unit;
   }
 
-  // WhatsApp's own marker above the first unread message. It is plain text in
-  // the interface language, with no stable attribute to look for.
-  var UNREAD_TEXT = /unread|n[ãa]o lid|sin leer|no le[ií]d|non lu|ungelesen|non lett|ongelezen|непрочитан|okunmam|belum dibaca|غير مقروء|לא נקרא|未读|未讀|未読|읽지 않은/i;
-  function unreadMarkerText(text) {
+  // WhatsApp's own marker above the first unread message. It is a live region
+  // that holds only its text, "5 unread messages" in the interface language.
+  var UNREAD_TEXT = /unread|n[ãa]o lid|sin leer|no le[ií]d|non lu|ungelesen|non lett|ongelezen|غير مقروء|לא נקרא/i;
+  function unreadMarkerText(text, announced) {
     text = String(text || "").replace(/\s+/g, " ").trim();
-    return text.length > 0 && text.length <= 60 && UNREAD_TEXT.test(text);
+    return text.length > 0 && text.length <= 60 && (UNREAD_TEXT.test(text) || !!announced && /\d/.test(text));
   }
 
-  // Where the missed stretch starts, or 0 when there is nothing worth a
-  // summary. `rowAt` is the time of the message under the marker; without it,
-  // the marker's own count is walked back through the loaded messages.
-  function missedStart(text, rowAt, incoming) {
-    var times = (incoming || []).slice().sort(function (a, b) { return b - a; });
-    var digits = /\d+/.exec(text || "");
-    var count = digits ? Number(digits[0]) : 0;
-    var at = rowAt || (count && times.length >= count ? times[count - 1] : 0);
-    if (!at) return 0;
-    if (!count) count = times.filter(function (time) { return time >= at; }).length;
-    return count > 1 ? at : 0;
+  // The number in "1,234 unread messages", or 0 when it is not written in digits.
+  function markerCount(text) {
+    var digits = /\d[\d.,\s\u066c]*/.exec(text || "");
+    return digits ? Number(digits[0].replace(/\D/g, "")) : 0;
   }
 
   function localParts(at, offsetMin) {
@@ -622,7 +615,7 @@
       rangeTitle: rangeTitle,
       spanLabel: spanLabel,
       unreadMarkerText: unreadMarkerText,
-      missedStart: missedStart,
+      markerCount: markerCount,
       summaryColors: summaryColors,
       summarySlot: summarySlot,
       atChatBottom: atChatBottom,
@@ -1542,7 +1535,9 @@
     // Message rows are skipped whole, so only the few nodes between them are
     // read and a message that says "unread" is never taken for the marker.
     var walker = document.createTreeWalker(main, 5, { acceptNode: function (node) {
-      if (node.nodeType === 3) return unreadMarkerText(node.nodeValue) ? 1 : 3;
+      if (node.nodeType === 3) {
+        return unreadMarkerText(node.nodeValue, node.parentElement.closest('[aria-live="polite"]')) ? 1 : 3;
+      }
       var tag = node.tagName.toLowerCase();
       return tag === "header" || tag === "footer" || node.hasAttribute("data-id") || node.hasAttribute("data-wr-chat-summary") ? 2 : 3;
     } });
@@ -1553,10 +1548,67 @@
 
   var lastMarkerLog = "";
   function markerLog(detail) {
-    detail = openId + detail;
-    if (detail === lastMarkerLog) return;
-    lastMarkerLog = detail;
-    crumb("summary: unread marker " + detail.slice(openId.length));
+    if (openId + detail === lastMarkerLog) return;
+    lastMarkerLog = openId + detail;
+    crumb("summary: unread marker " + detail);
+  }
+
+  // The stretch missed in the open chat. WhatsApp removes its marker a couple
+  // of seconds after the end of the chat is seen, so a copy takes its place and
+  // the button stays until another chat is opened.
+  var missed = null;
+  var missedButton = null;
+
+  function childWithin(parent, node) {
+    while (node && node.parentElement !== parent) node = node.parentElement;
+    return node;
+  }
+
+  function noteMarker(main, marker) {
+    var host = marker.parentElement;
+    var nodes = main.querySelectorAll("[data-id]");
+    var times = messageTimes();
+    for (var i = 0; i < nodes.length; i++) {
+      if (!(marker.compareDocumentPosition(nodes[i]) & 4)) continue;
+      var id = attr(nodes[i], "data-id");
+      var at = times[id] || times[messageToken(id)] || 0;
+      if (!at) continue;
+      var count = markerCount(marker.nodeValue);
+      if (!count) {
+        var chat = rawChat(openId);
+        modelList(chat && chat.msgs).forEach(function (msg) {
+          if (msg && !(msg.id && msg.id.fromMe) && stampOf(msg) >= at) count++;
+        });
+      }
+      markerLog("found count=" + count);
+      if (count < 2) return false;
+      var line = host;
+      while (line.parentElement !== main && !line.parentElement.contains(nodes[i])) line = line.parentElement;
+      var copy = line.cloneNode(true);
+      copy.querySelectorAll("[data-wr-chat-summary]").forEach(function (node) { node.remove(); });
+      copy.querySelectorAll("[aria-live]").forEach(function (node) { node.removeAttribute("aria-live"); });
+      copy.setAttribute("data-wr-chat-summary", "missed-line");
+      missed = { chat: openId, start: at, first: id, list: line.parentElement, copy: copy };
+      return true;
+    }
+    markerLog("found without a known message");
+    return false;
+  }
+
+  // Puts the copy back where the marker was, above the first missed message.
+  function placeMissedCopy(main) {
+    var first = main.querySelector('[data-id="' + cssEscape(missed.first) + '"]');
+    if (!first) { missed.copy.remove(); return null; }
+    if (!missed.list.isConnected || !missed.list.contains(first)) {
+      var rows = main.querySelectorAll("[data-id]");
+      var list = first.parentElement;
+      while (list !== main && !list.contains(rows[rows.length - 1])) list = list.parentElement;
+      missed.list = list;
+    }
+    var before = childWithin(missed.list, first);
+    if (missed.copy.nextElementSibling !== before) missed.list.insertBefore(missed.copy, before);
+    var walker = document.createTreeWalker(missed.copy, 4);
+    return walker.nextNode() ? walker.currentNode.parentElement : null;
   }
 
   // The button lives inside the marker's own text element, so it stays beside
@@ -1564,59 +1616,39 @@
   // text the button goes with it and the next paint adds it back.
   function paintMissed(main) {
     var marker = root.__whatrustLocked ? null : missedMarker(main);
-    var host = marker && marker.parentElement;
-    var start = 0;
-    if (host) {
-      var next = null;
-      var rows = mountedMessages(main);
-      for (var i = 0; i < rows.length && !next; i++) {
-        if (marker.compareDocumentPosition(rows[i]) & 4) next = rows[i];
-      }
-      if (next) {
-        var times = messageTimes();
-        var ids = [attr(next, "data-id")];
-        next.querySelectorAll("[data-id]").forEach(function (child) { ids.push(attr(child, "data-id")); });
-        var known = ids.map(function (id) { return times[id] || times[messageToken(id)] || 0; }).filter(Boolean);
-        var incoming = [];
-        if (!known.length || !/\d/.test(marker.nodeValue)) {
-          var chat = rawChat(openId);
-          modelList(chat && chat.msgs).forEach(function (msg) {
-            if (msg && !(msg.id && msg.id.fromMe) && stampOf(msg)) incoming.push(stampOf(msg));
-          });
-        }
-        start = missedStart(marker.nodeValue, known.length ? Math.min.apply(null, known) : 0, incoming);
-        markerLog("found timed=" + !!known.length + " button=" + !!start);
-      }
-    }
-    var buttons = main.querySelectorAll('[data-wr-chat-summary="missed"]');
-    var kept = null;
-    for (var b = 0; b < buttons.length; b++) {
-      if (start && !kept && buttons[b].parentNode === host) kept = buttons[b];
-      else buttons[b].remove();
-    }
-    if (!start) return;
+    // The page can show another chat before the next chat check notices.
+    if (marker && !sameChat({ id: openId })) { watchChat(); return; }
+    var host = marker && noteMarker(main, marker) ? marker.parentElement : null;
+    if (missed && missed.chat !== openId) missed = null;
+    if (!host && missed && !root.__whatrustLocked) host = placeMissedCopy(main);
+    main.querySelectorAll('[data-wr-chat-summary="missed-line"]').forEach(function (line) {
+      if (!missed || line !== missed.copy || !line.contains(host)) line.remove();
+    });
+    main.querySelectorAll('[data-wr-chat-summary="missed"]').forEach(function (button) {
+      if (button !== missedButton || button.parentNode !== host) button.remove();
+    });
+    if (!host) { missedButton = null; return; }
     colors();
     var accent = theme === "dark" ? "#21c063" : "#00704f";
-    if (!kept) {
-      kept = document.createElement("button");
-      kept.type = "button";
-      kept.setAttribute("data-wr-chat-summary", "missed");
-      kept.setAttribute("aria-label", L("Resumir as mensagens perdidas", "Summarize missed messages"));
-      kept.textContent = "✦ " + L("Resumir", "Summarize");
+    if (!missedButton || missedButton.parentNode !== host) {
+      missedButton = document.createElement("button");
+      missedButton.type = "button";
+      missedButton.setAttribute("data-wr-chat-summary", "missed");
+      missedButton.setAttribute("aria-label", L("Resumir as mensagens perdidas", "Summarize missed messages"));
+      missedButton.textContent = "✦ " + L("Resumir", "Summarize");
       ["pointerdown", "mousedown"].forEach(function (type) {
-        kept.addEventListener(type, function (event) { event.stopPropagation(); });
+        missedButton.addEventListener(type, function (event) { event.stopPropagation(); });
       });
-      kept.addEventListener("click", function (event) {
+      missedButton.addEventListener("click", function (event) {
         event.preventDefault();
         event.stopPropagation();
-        summarizeMissed(Number(attr(event.currentTarget, "data-start")));
+        if (missed) summarizeMissed(missed.start);
       });
-      host.appendChild(kept);
+      host.appendChild(missedButton);
     }
-    if (attr(kept, "data-start") !== String(start)) kept.setAttribute("data-start", String(start));
-    if (attr(kept, "data-theme") !== theme) {
-      kept.setAttribute("data-theme", theme);
-      kept.style.cssText = "display:inline-block;margin:0 0 0 8px;margin-inline:8px 0;padding:1px 9px;border:1px solid " + accent + ";border-radius:999px;background:transparent;color:" + accent + ";font:600 12px/1.5 system-ui;text-transform:none;letter-spacing:normal;white-space:nowrap;vertical-align:baseline;cursor:pointer;pointer-events:auto";
+    if (attr(missedButton, "data-theme") !== theme) {
+      missedButton.setAttribute("data-theme", theme);
+      missedButton.style.cssText = "display:inline-block;margin:-3px 0;margin-inline:8px 0;padding:1px 9px;border:1px solid " + accent + ";border-radius:999px;background:transparent;color:" + accent + ";font:600 12px/16px system-ui;text-transform:none;letter-spacing:normal;white-space:nowrap;vertical-align:baseline;cursor:pointer;pointer-events:auto";
     }
   }
 
@@ -2301,6 +2333,7 @@
     var id = chat ? chat.id : "";
     if (id === openId && !sessionChanged) return;
     setupSeq++;
+    if (id !== openId) missed = null;
     openId = id;
     if (pending) hideCompanion();
     hideCard();
@@ -2367,6 +2400,8 @@
     if (typeof MutationObserver === "function") {
       new (root.__wrPageObserver || MutationObserver)(function (records) {
         var main = document.getElementById("main");
+        // Before the next frame, so the copy replaces the marker unseen.
+        if (main && missedButton && !missedButton.isConnected && !root.__whatrustLocked && sameChat({ id: openId })) paintMissed(main);
         if (!main || records.some(function (record) {
           var target = record.target;
           return target === main || main.contains(target) || (target.contains && target.contains(main));
