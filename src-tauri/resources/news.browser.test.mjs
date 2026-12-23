@@ -290,6 +290,7 @@ test("an email leaves out WhatsApp invites and takes the photo along on a Mac", 
   models[NEWS].history = texts.map((text, i) => message(NEWS, 60 - i, "", { type: "image", caption: text, picture: pic })); models[NEWS].unreadCount = 2;
   ${tagged}
   const mail = async (n, name) => { byLabel("Share by email", ui().querySelectorAll(".row")[n]).click(); await until(() => toastText().includes(name), name, 6000); };
+  Object.defineProperty(navigator, "platform", { value: "Linux x86_64", configurable: true });
   await mail(0, "Opening a draft"); let body = new URL(calls.mail[0]).searchParams.get("body"); check(body === "Harbor reopens\\r\\nBoats are back at https://harborcity.example/a today.", "body " + JSON.stringify(body)); check(!calls.files.length, "file sent off the Mac");
   Object.defineProperty(navigator, "platform", { value: "MacIntel" });
   await mail(0, "The photo is copied"); check(calls.mail.length === 1, "the draft came before the message"); await until(() => calls.mail.length === 2, "draft"); check(!calls.mail[1].includes("whatsapp"), "invite kept");
@@ -306,4 +307,15 @@ test("WhatsApp's menus show in front of the reader and take the clicks", options
   const sub = menu("left:" + (left + 100) + "px;top:260px", "ul"); await until(() => sub.contains(top(left + 250, 400)), "submenu"); check(top(left + 120, 300) !== host(), "overlap filled in");
   let closed = 0; document.addEventListener("click", () => closed++); ui().querySelector("h1").click(); check(closed === 1, closed + " a click on the reader did not reach WhatsApp's menu"); key("Escape"); check(host(), "Escape closed the reader instead of the menu");
   plain.remove(); sub.remove(); await until(() => top(left + 60, 300) === host() && !host().style.clipPath, "reader whole again"); ui().querySelector("h1").click(); check(closed === 1, "clicks leak without a menu");
+`));
+
+test("a channel with a long backlog brings in every unread story", options, () => run(`
+  models[NEWS].history = []; for (let n = 1; n <= 1200; n++) models[NEWS].history.push(message(NEWS, 1000 + n, "Item " + n, { t: Math.floor(NOW / 1000) - 90000 + n })); models[NEWS].unreadCount = 1061;
+  ${tagged}
+  check(count() === "1061 unread stories", count()); byText("Newest first").click(); await until(() => titles()[0] === "Item 140", "oldest unread " + titles()[0]);
+`));
+
+test("a chat that ignores the close command is closed with a key", options, () => run(`
+  stubborn = true; ${tagged}
+  await until(() => active === "", "closed"); await wait(500); check(host(), "the key closed the reader too"); check(logs.some(line => line.includes("closed open chat=true by=key")), "log");
 `));

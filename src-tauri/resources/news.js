@@ -349,9 +349,19 @@
     const unread = countBeforeOpen && countBeforeOpen.chat === chat ? countBeforeOpen.count : unreadCount(chat);
     try {
       const at = epoch;
-      const rows = await history(chat, Math.min(450, Math.max(80, unread + 30)));
-      if (at !== epoch) return;
-      const items = rows.map(toItem).filter(item => item && !item.removed && item.chat === chat).sort((a, b) => b.sent_at - a.sent_at).slice(0, 500);
+      // A busy channel can have over a thousand unread, and reading from the
+      // oldest one needs them all.
+      const want = Math.min(4000, Math.max(80, unread + 30)), found = new Map();
+      for (let before = "", oldest = Infinity; ;) {
+        const rows = await history(chat, Math.min(450, want), before);
+        if (at !== epoch) return;
+        rows.map(toItem).forEach(item => { if (item && !item.removed && item.chat === chat) found.set(item.id, item); });
+        const first = oldestOf(rows);
+        if (!first.id || first.at >= oldest || found.size >= want) break;
+        oldest = first.at;
+        before = first.id;
+      }
+      const items = [...found.values()].sort((a, b) => b.sent_at - a.sent_at).slice(0, 5000);
       await call("tag", chat, { name: chatName(chat), unread, items: plain(items) });
       log("tagged " + kindOf(chat) + " stories=" + items.length + " unread=" + unread);
       hideToast();
@@ -871,14 +881,20 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     if (!view) return;
     followUntil = Date.now() + 700;
     if (following) return;
-    const step = () => {
+    let last = 0;
+    const step = now => {
       following = 0;
       if (!view || view.host.hidden) return;
-      if (cutHoles(area()) || Date.now() < followUntil) following = root.requestAnimationFrame(step);
+      // Every frame only while a menu is open. Looking for one can wait a bit.
+      let open = !!view.clip;
+      if (open || now - last > 70) { last = now; open = cutHoles(area()); }
+      if (open || Date.now() < followUntil) following = root.requestAnimationFrame(step);
     };
     following = root.requestAnimationFrame(step);
   }
-  ["pointerdown", "click", "contextmenu", "keydown"].forEach(name => root.addEventListener(name, followMenus, true));
+  ["pointerdown", "click", "contextmenu"].forEach(name => root.addEventListener(name, followMenus, true));
+  // The keys that open or close a menu, not every letter typed.
+  root.addEventListener("keydown", event => { if (/^(?:Enter| |Escape|ContextMenu|F10|ArrowDown)$/.test(event.key)) followMenus(); }, true);
 
   function place() {
     if (!view) return;
@@ -930,7 +946,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const active = activeChat();
     if (active) {
       view.under = active;
-      try { Promise.resolve(root.WPP.chat.closeChat()).then(() => { log("closed open chat=" + !activeChat()); if (view === now) place(); }, () => {}); } catch (_) {}
+      closeBehind(now, active);
     }
     if (typeof root.IntersectionObserver === "function") {
       view.seen = new root.IntersectionObserver(entries => {
@@ -950,6 +966,24 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     paintRows();
     setTimeout(() => { if (view === now) place(); }, 300);
     load(true).then(() => fill(chat));
+  }
+  // Channels do not always close the way groups do, so check that it worked.
+  let escaping = false;
+  async function closeBehind(now, chat) {
+    const open = () => activeChat() === chat, pause = () => new Promise(done => setTimeout(done, 400));
+    let by = "command";
+    try { await root.WPP.chat.closeChat(); } catch (_) {}
+    if (open()) await pause();
+    if (view !== now) return;
+    if (open()) {
+      by = "key";
+      escaping = true;
+      try { (doc.getElementById("main") || doc.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true })); }
+      finally { escaping = false; }
+      await pause();
+    }
+    log("closed open chat=" + !open() + " by=" + by + ", " + kindOf(chat));
+    if (view === now) place();
   }
   function closeReader(gone) {
     if (!view) return;
@@ -1703,7 +1737,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   }
 
   root.addEventListener("keydown", event => {
-    if (!view || view.host.hidden || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+    if (!view || escaping || view.host.hidden || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
     if (view.picker || view.clip) return;
     const focus = doc.activeElement;
     if (focus && focus !== view.host && (focus.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(focus.tagName))) return;

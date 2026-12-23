@@ -26,6 +26,8 @@ const SOURCE: &str = "whatsapp";
 /// Written as the author of a mark, so a later mobile app can tell them apart.
 const DEVICE: &str = "desktop";
 const MAX_BATCH: usize = 500;
+/// Tagging brings in every unread message at once, so it can be larger.
+const MAX_TAGGED: usize = 5_000;
 const MAX_PAGE: usize = 100;
 const MAX_TEXT: usize = 70_000;
 /// Older read stories are dropped beyond this many per chat. Saved and unread
@@ -328,8 +330,8 @@ fn cut(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-fn check_items(items: &[NewItem], chat: &str) -> Result<(), String> {
-    let valid = items.len() <= MAX_BATCH
+fn check_items(items: &[NewItem], chat: &str, max: usize) -> Result<(), String> {
+    let valid = items.len() <= max
         && items.iter().all(|item| {
             valid_id(&item.id, chat)
                 && valid_kind(&item.kind)
@@ -616,7 +618,7 @@ fn apply(
                 unread,
                 items,
             } => {
-                check_items(&items, chat)?;
+                check_items(&items, chat, MAX_TAGGED)?;
                 // Tagging twice must not turn read stories unread again.
                 if read_before.is_none() {
                     tag(c, chat, &name, unread, &items, now)?;
@@ -631,7 +633,7 @@ fn apply(
                 .map_err(fail)?;
             }
             Action::Ingest { items } => {
-                check_items(&items, chat)?;
+                check_items(&items, chat, MAX_BATCH)?;
                 let limit = read_before.unwrap_or(0);
                 upsert(c, chat, &items, now, |item| item.sent_at < limit)?;
                 prune(c, chat)?;
