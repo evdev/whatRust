@@ -106,7 +106,9 @@ Type in the regular chat search box and choose **Transcripts** below it to searc
 
 ### Catch up on a chat
 
-Open the chat header menu and choose **Create summary**. Enter a number of **Hours** or **Days** (both start at 1), then select that unit. The result appears under the newest message it covers. It includes existing voice note and video transcripts where available. If the available history or the selected model's context limit shortens the range, the summary shows the period actually covered.
+To catch up on a chat, click **Summarize** beside WhatsApp’s unread messages marker. It appears when you missed two or more messages. The chat scrolls to the end, where the summary shows up.
+
+For any other period, open the chat header menu and choose **Create summary**. Enter a number of **Hours** or **Days** (both start at 1), then select that unit. The result appears under the newest message it covers. It includes existing voice note and video transcripts where available. If the available history or the selected model's context limit shortens the range, the summary shows the period actually covered. Every summary has the time it covers at the top.
 
 The summary is a local card you can copy, refresh, or delete. Cancelling a refresh keeps the previous summary. whatRust asks before sending chat text to the provider the first time. You can revoke access in **Settings → Transcription → Chat summaries**.
 

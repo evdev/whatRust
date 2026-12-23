@@ -3,6 +3,9 @@
  * The companion sits to the left or right of WhatsApp's menu, never on its
  * rows and never inside it. The summary is a block under the newest message
  * it covers. It is stored on this computer and is not sent into the chat.
+ *
+ * A Summarize button beside WhatsApp's "N unread messages" marker covers what
+ * was missed. Its progress and its card appear at the end of the chat.
  */
 (function () {
   "use strict";
@@ -50,11 +53,12 @@
     return Math.max(0, shifted - ((shifted % DAY) + DAY) % DAY - offset);
   }
 
-  function windowBounds(range, now, offsetMin) {
+  function windowBounds(range, now, offsetMin, from) {
     var end = now;
     var start = now - HOUR;
     var duration = /^(\d+)([hd])$/.exec(range);
     if (duration) start = now - Number(duration[1]) * (duration[2] === "h" ? HOUR : DAY);
+    else if (range === "unread" && from) start = from;
     else if (range === "today") start = dayStart(now, offsetMin);
     if (start < 1) start = 1;
     if (start >= end) start = Math.max(0, end - 1);
@@ -65,6 +69,27 @@
     if (unit !== "h" && unit !== "d") return "";
     if (!/^[1-9]\d*$/.test(value || "") || Number(value) > 100000000) return "";
     return value + unit;
+  }
+
+  // WhatsApp's own marker above the first unread message. It is plain text in
+  // the interface language, with no stable attribute to look for.
+  var UNREAD_TEXT = /unread|n[ãa]o lid|sin leer|no le[ií]d|non lu|ungelesen|non lett|ongelezen|непрочитан|okunmam|belum dibaca|غير مقروء|לא נקרא|未读|未讀|未読|읽지 않은/i;
+  function unreadMarkerText(text) {
+    text = String(text || "").replace(/\s+/g, " ").trim();
+    return text.length > 0 && text.length <= 60 && UNREAD_TEXT.test(text);
+  }
+
+  // Where the missed stretch starts, or 0 when there is nothing worth a
+  // summary. `rowAt` is the time of the message under the marker; without it,
+  // the marker's own count is walked back through the loaded messages.
+  function missedStart(text, rowAt, incoming) {
+    var times = (incoming || []).slice().sort(function (a, b) { return b - a; });
+    var digits = /\d+/.exec(text || "");
+    var count = digits ? Number(digits[0]) : 0;
+    var at = rowAt || (count && times.length >= count ? times[count - 1] : 0);
+    if (!at) return 0;
+    if (!count) count = times.filter(function (time) { return time >= at; }).length;
+    return count > 1 ? at : 0;
   }
 
   function localParts(at, offsetMin) {
@@ -595,6 +620,9 @@
       normalizeChatId: normalizeChatId,
       describeChat: describeChat,
       rangeTitle: rangeTitle,
+      spanLabel: spanLabel,
+      unreadMarkerText: unreadMarkerText,
+      missedStart: missedStart,
       summaryColors: summaryColors,
       summarySlot: summarySlot,
       atChatBottom: atChatBottom,
@@ -1140,12 +1168,33 @@
     document.documentElement.appendChild(card);
   }
 
-  function paintCard(text, actions) {
+  // `inline` asks for the end of the chat instead of the floating card, which
+  // stays the fallback while the end of the chat is not on screen.
+  function paintCard(text, actions, inline) {
+    clearLive();
+    if (inline && openId) {
+      live = { chat: openId, box: document.createElement("div") };
+      live.box.setAttribute("data-wr-summary-block", "live");
+      live.box.setAttribute("data-wr-chat-summary", "live");
+      live.box.setAttribute("role", "status");
+      live.box.setAttribute("dir", "auto");
+      colors();
+      live.box.style.cssText = blockStyle(summaryColors(theme === "dark"));
+      fillCard(live.box, text, actions);
+      if (placeLive()) {
+        if (card) card.style.display = "none";
+        return;
+      }
+    }
     ensureCard();
     var paint = colors();
     card.style.display = "block";
     card.style.background = paint.bg;
     card.style.color = paint.fg;
+    fillCard(card, text, actions);
+  }
+
+  function fillCard(card, text, actions) {
     card.replaceChildren();
     var body = document.createElement("div");
     body.style.whiteSpace = "pre-wrap";
@@ -1171,7 +1220,35 @@
     }
   }
 
+  var live = null;
+  function clearLive() {
+    if (live && live.box.parentNode) live.box.parentNode.removeChild(live.box);
+    live = null;
+  }
+
+  function chatTail() {
+    var main = document.getElementById("main");
+    if (!main || !main.querySelectorAll) return null;
+    var rows = mountedMessages(main);
+    var row = rows[rows.length - 1];
+    return row ? { row: row, main: main, scroller: chatScroller(row, main), bottom: atChatBottom(row, main) } : null;
+  }
+
+  // Keeps the progress under the newest message, following it when another one
+  // arrives. False when the end of the chat is not on screen.
+  function placeLive() {
+    if (!live || live.chat !== openId) return false;
+    var tail = chatTail();
+    if (!tail || !tail.bottom) return !!live.box.isConnected;
+    if (live.box.parentNode !== tail.row) {
+      tail.row.appendChild(live.box);
+      if (tail.scroller) tail.scroller.scrollTop = tail.scroller.scrollHeight;
+    }
+    return true;
+  }
+
   function hideCard() {
+    clearLive();
     if (card) card.style.display = "none";
   }
 
@@ -1215,6 +1292,7 @@
 
   function rangeTitle(range) {
     if (range === "today") return L("Hoje", "Today");
+    if (range === "unread") return L("O que você perdeu", "What you missed");
     var match = /^(\d+)([hd])$/.exec(range);
     if (match) {
       var n = Number(match[1]);
@@ -1224,19 +1302,40 @@
     return L("Última hora", "Last hour");
   }
 
+  // The period a summary covers. The date is written once when both ends fall
+  // on the same day, and the year only when it is not this year.
   function spanLabel(entry) {
     var lang = root.__WR_LANG === "en" ? "en" : "pt";
-    var options = { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
-    return new Date(entry.covered_from_ms || entry.window_start_ms).toLocaleString(lang, options) + " – " + new Date(entry.window_end_ms).toLocaleString(lang, options);
+    var from = new Date(entry.sampled && entry.covered_from_ms || entry.window_start_ms || entry.covered_from_ms);
+    var to = new Date(entry.window_end_ms);
+    var year = new Date().getFullYear();
+    function text(at, withDay) {
+      var options = { hour: "numeric", minute: "2-digit" };
+      if (withDay) {
+        options.month = "short";
+        options.day = "numeric";
+        if (from.getFullYear() !== year || to.getFullYear() !== year) options.year = "numeric";
+      }
+      return at.toLocaleString(lang, options);
+    }
+    return text(from, true) + " – " + text(to, from.toDateString() !== to.toDateString());
   }
 
-  function coverageLabel(entry) {
-    if (!entry.sampled) return spanLabel(entry);
-    var note = L("Cobertura parcial", "Partial coverage");
-    if (entry.partial_reason === "context") note = L("Limite do modelo: mensagens mais recentes", "Model limit: newest messages only");
-    else if (entry.partial_reason === "history") note = L("Histórico anterior indisponível", "Earlier history unavailable");
-    else if (entry.partial_reason === "both") note = L("Histórico limitado e limite do modelo", "History and model limits reached");
-    return spanLabel(entry) + " · " + note;
+  function detailLabel(entry) {
+    var parts = [rangeTitle(entry.range)];
+    var count = Number(entry.message_count) || 0;
+    parts.push(count + " " + (count === 1 ? L("mensagem", "message") : L("mensagens", "messages")));
+    if (entry.sampled) {
+      if (entry.partial_reason === "context") parts.push(L("Limite do modelo: mensagens mais recentes", "Model limit: newest messages only"));
+      else if (entry.partial_reason === "history") parts.push(L("Histórico anterior indisponível", "Earlier history unavailable"));
+      else if (entry.partial_reason === "both") parts.push(L("Histórico limitado e limite do modelo", "History and model limits reached"));
+      else parts.push(L("Cobertura parcial", "Partial coverage"));
+    }
+    return parts.join(" · ");
+  }
+
+  function plainSummary(entry) {
+    return [spanLabel(entry), detailLabel(entry), bulletLines(entry.points)].join("\n");
   }
 
   function bulletLines(points) {
@@ -1244,8 +1343,7 @@
   }
 
   function copyText(entry) {
-    var lines = [rangeTitle(entry.range) + " · " + coverageLabel(entry), bulletLines(entry.points)];
-    var text = lines.join("\n");
+    var text = plainSummary(entry);
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).catch(function () {});
       return;
@@ -1281,6 +1379,10 @@
     return null;
   }
 
+  function blockStyle(paint) {
+    return "margin:6px 8px;padding:8px 10px;border-radius:8px;background:" + paint.bg + ";color:" + paint.fg + ";font:13px/1.4 system-ui;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:inset 0 0 0 1px " + paint.line;
+  }
+
   function paintBlock(row, entry) {
     var id = String(entry.id);
     var box = findBlock(row, id);
@@ -1304,16 +1406,15 @@
       row.appendChild(box);
     }
     box.setAttribute("data-sig", sig);
-    box.style.cssText = "margin:6px 8px;padding:8px 10px;border-radius:8px;background:" + paint.bg + ";color:" + paint.fg + ";font:13px/1.4 system-ui;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:inset 0 0 0 1px " + paint.line;
+    box.style.cssText = blockStyle(paint);
     box.replaceChildren();
     var title = document.createElement("div");
     title.style.fontWeight = "700";
-    title.textContent = rangeTitle(entry.range);
+    title.textContent = spanLabel(entry);
     box.appendChild(title);
     var meta = document.createElement("div");
     meta.style.cssText = "font-size:12px;margin:2px 0 6px;color:" + paint.muted;
-    var metaText = coverageLabel(entry) + " · " + (entry.message_count || 0) + " " + L("mensagens", "messages");
-    meta.textContent = metaText;
+    meta.textContent = detailLabel(entry);
     box.appendChild(meta);
     var list = document.createElement("ul");
     list.style.cssText = "margin:0;padding:0;list-style:none";
@@ -1340,7 +1441,10 @@
       actions.appendChild(button);
     }
     link(L("Copiar", "Copy"), function () { copyText(entry); });
-    link(L("Atualizar", "Refresh"), function () { begin(entry.range); });
+    link(L("Atualizar", "Refresh"), function () {
+      if (entry.range === "unread") summarizeMissed(entry.window_start_ms, true);
+      else begin(entry.range);
+    });
     link(L("Apagar", "Delete"), function () {
       var session = sessionContext();
       Object.keys(runs).forEach(function (id) {
@@ -1433,6 +1537,157 @@
     return !!(tail && tail.at && latest && end && atBottom && tail.at <= end && latest <= end);
   }
 
+  function missedMarker(main) {
+    if (!document.createTreeWalker) return null;
+    // Message rows are skipped whole, so only the few nodes between them are
+    // read and a message that says "unread" is never taken for the marker.
+    var walker = document.createTreeWalker(main, 5, { acceptNode: function (node) {
+      if (node.nodeType === 3) return unreadMarkerText(node.nodeValue) ? 1 : 3;
+      var tag = node.tagName.toLowerCase();
+      return tag === "header" || tag === "footer" || node.hasAttribute("data-id") || node.hasAttribute("data-wr-chat-summary") ? 2 : 3;
+    } });
+    var found = null;
+    while (walker.nextNode()) found = walker.currentNode;
+    return found;
+  }
+
+  var lastMarkerLog = "";
+  function markerLog(detail) {
+    detail = openId + detail;
+    if (detail === lastMarkerLog) return;
+    lastMarkerLog = detail;
+    crumb("summary: unread marker " + detail.slice(openId.length));
+  }
+
+  // The button lives inside the marker's own text element, so it stays beside
+  // the count however WhatsApp lays the marker out. If WhatsApp rewrites that
+  // text the button goes with it and the next paint adds it back.
+  function paintMissed(main) {
+    var marker = root.__whatrustLocked ? null : missedMarker(main);
+    var host = marker && marker.parentElement;
+    var start = 0;
+    if (host) {
+      var next = null;
+      var rows = mountedMessages(main);
+      for (var i = 0; i < rows.length && !next; i++) {
+        if (marker.compareDocumentPosition(rows[i]) & 4) next = rows[i];
+      }
+      if (next) {
+        var times = messageTimes();
+        var ids = [attr(next, "data-id")];
+        next.querySelectorAll("[data-id]").forEach(function (child) { ids.push(attr(child, "data-id")); });
+        var known = ids.map(function (id) { return times[id] || times[messageToken(id)] || 0; }).filter(Boolean);
+        var incoming = [];
+        if (!known.length || !/\d/.test(marker.nodeValue)) {
+          var chat = rawChat(openId);
+          modelList(chat && chat.msgs).forEach(function (msg) {
+            if (msg && !(msg.id && msg.id.fromMe) && stampOf(msg)) incoming.push(stampOf(msg));
+          });
+        }
+        start = missedStart(marker.nodeValue, known.length ? Math.min.apply(null, known) : 0, incoming);
+        markerLog("found timed=" + !!known.length + " button=" + !!start);
+      }
+    }
+    var buttons = main.querySelectorAll('[data-wr-chat-summary="missed"]');
+    var kept = null;
+    for (var b = 0; b < buttons.length; b++) {
+      if (start && !kept && buttons[b].parentNode === host) kept = buttons[b];
+      else buttons[b].remove();
+    }
+    if (!start) return;
+    colors();
+    var accent = theme === "dark" ? "#21c063" : "#00704f";
+    if (!kept) {
+      kept = document.createElement("button");
+      kept.type = "button";
+      kept.setAttribute("data-wr-chat-summary", "missed");
+      kept.setAttribute("aria-label", L("Resumir as mensagens perdidas", "Summarize missed messages"));
+      kept.textContent = "✦ " + L("Resumir", "Summarize");
+      ["pointerdown", "mousedown"].forEach(function (type) {
+        kept.addEventListener(type, function (event) { event.stopPropagation(); });
+      });
+      kept.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        summarizeMissed(Number(attr(event.currentTarget, "data-start")));
+      });
+      host.appendChild(kept);
+    }
+    if (attr(kept, "data-start") !== String(start)) kept.setAttribute("data-start", String(start));
+    if (attr(kept, "data-theme") !== theme) {
+      kept.setAttribute("data-theme", theme);
+      kept.style.cssText = "display:inline-block;margin:0 0 0 8px;margin-inline:8px 0;padding:1px 9px;border:1px solid " + accent + ";border-radius:999px;background:transparent;color:" + accent + ";font:600 12px/1.5 system-ui;text-transform:none;letter-spacing:normal;white-space:nowrap;vertical-align:baseline;cursor:pointer;pointer-events:auto";
+    }
+  }
+
+  // Scrolls to the newest message. WhatsApp may have loaded only the stretch
+  // around the first unread one, so it is asked to open the end if scrolling
+  // alone does not get there.
+  function toChatEnd(chatId) {
+    var tries = 0;
+    return new Promise(function (resolve) {
+      (function step() {
+        if (openId !== chatId || !sameChat({ id: chatId })) { resolve(false); return; }
+        var tail = chatTail();
+        if (tail && tail.scroller) tail.scroller.scrollTop = tail.scroller.scrollHeight;
+        var newest = stampOf(rawChat(chatId));
+        var times = messageTimes();
+        var id = tail ? attr(tail.row, "data-id") : "";
+        var at = times[id] || times[messageToken(id)] || 0;
+        if (tail && tries && at && at >= Math.max(newest, times.__latest || 0)) { resolve(true); return; }
+        if (tries === 5) {
+          var open = root.WPP && root.WPP.chat && root.WPP.chat.openChatBottom;
+          if (typeof open === "function") Promise.resolve().then(function () { return open(chatId); }).catch(function () { crumb("summary: could not open the end of the chat"); });
+        }
+        // A newest entry that draws no row, such as a reaction, never matches.
+        if (++tries > 20) { resolve(!!tail); return; }
+        setTimeout(step, 100);
+      })();
+    });
+  }
+
+  function reveal(entry) {
+    toChatEnd(entry.chat_id).then(function () {
+      var tries = 0;
+      (function step() {
+        if (openId !== entry.chat_id || !sameChat({ id: entry.chat_id })) return;
+        paintAll();
+        var box = document.querySelector("[data-wr-summary-block='" + cssEscape(entry.id) + "']");
+        if (!box) {
+          if (++tries < 15) setTimeout(step, 100);
+          else showWhole(entry);
+          return;
+        }
+        var tail = chatTail();
+        var scroller = tail && tail.scroller;
+        if (!scroller) return;
+        var place = box.getBoundingClientRect();
+        var view = scroller.getBoundingClientRect();
+        // Start a long summary at its top instead of its last lines.
+        if (place.height > view.height - 24) scroller.scrollTop += place.top - view.top - 12;
+        else if (tail.row.contains(box)) scroller.scrollTop = scroller.scrollHeight;
+        else scroller.scrollTop += place.top - view.top - (view.height - place.height) / 2;
+      })();
+    });
+  }
+
+  function showWhole(entry) {
+    paintCard(plainSummary(entry), [{ label: L("Fechar", "Close"), fn: hideCard }]);
+  }
+
+  function summarizeMissed(from, again) {
+    var chat = activeChat();
+    if (!chat || !from) return;
+    var saved = entries.filter(function (entry) {
+      return entry.chat_id === chat.id && entry.range === "unread" && entry.window_start_ms === from;
+    })[0];
+    var newest = Math.max(stampOf(rawChat(chat.id)), messageTimes().__latest || 0);
+    if (saved && !again && !inflight && newest && newest <= saved.window_end_ms) { reveal(saved); return; }
+    toChatEnd(chat.id).then(function () {
+      if (sameChat(chat)) begin("unread", { start: from, inline: true });
+    });
+  }
+
   var lastPaintDiagnostic = "";
   function paintDiagnostic(detail) {
     if (detail === lastPaintDiagnostic) return;
@@ -1448,6 +1703,8 @@
       if (entries.length) paintDiagnostic("page busy");
       return;
     }
+    paintMissed(main);
+    if (live && placeLive() && card) card.style.display = "none";
     var mine = [];
     for (var e = 0; e < entries.length; e++) {
       if (entries[e] && entries[e].chat_id === openId) mine.push(entries[e]);
@@ -1455,7 +1712,7 @@
     if (!mine.length) {
       var stale = main.querySelectorAll("[data-wr-summary-block]");
       for (var s = 0; s < stale.length; s++) {
-        if (stale[s].parentNode) stale[s].parentNode.removeChild(stale[s]);
+        if (stale[s].getAttribute("data-wr-summary-block") !== "live" && stale[s].parentNode) stale[s].parentNode.removeChild(stale[s]);
       }
       return;
     }
@@ -1502,7 +1759,7 @@
     var boxes = main.querySelectorAll("[data-wr-summary-block]");
     for (var n = 0; n < boxes.length; n++) {
       var id = boxes[n].getAttribute("data-wr-summary-block");
-      if (!keep[id] && boxes[n].parentNode) boxes[n].parentNode.removeChild(boxes[n]);
+      if (id !== "live" && !keep[id] && boxes[n].parentNode) boxes[n].parentNode.removeChild(boxes[n]);
     }
   }
 
@@ -1767,11 +2024,18 @@
     loadEntries(entry.chat_id);
     paintAll();
     if (!current) return;
+    var tail = run.inline ? chatTail() : null;
     hideCard();
-    if (!document.querySelector("[data-wr-summary-block='" + cssEscape(entry.id) + "']")) {
-      paintCard(rangeTitle(entry.range) + " · " + coverageLabel(entry) + "\n" + bulletLines(entry.points), [
+    if (run.inline) {
+      if (tail && tail.bottom) reveal(entry);
+      else paintCard(L("O resumo está pronto.", "Your summary is ready."), [
+        { label: L("Mostrar", "Show"), fn: function () { hideCard(); reveal(entry); } },
         { label: L("Fechar", "Close"), fn: hideCard },
       ]);
+      return;
+    }
+    if (!document.querySelector("[data-wr-summary-block='" + cssEscape(entry.id) + "']")) {
+      showWhole(entry);
     }
   }
 
@@ -1783,17 +2047,17 @@
     if (!sameChat({ id: run.chat })) return;
     paintCard(text, canCancel ? [
       { label: L("Cancelar", "Cancel"), fn: function () { dropRun(runId); inflight = false; currentRun = 0; hideCard(); } },
-    ] : []);
+    ] : [], run.inline);
   }
 
-  function start(chat, range, transcriptBytes, tokenBudget) {
+  function start(chat, range, transcriptBytes, tokenBudget, options) {
     if (inflight) return;
     inflight = true;
     var runId = ++runSeq;
     currentRun = runId;
-    runs[runId] = { drop: false, chat: chat.id, range: range, session: sessionContext() };
+    runs[runId] = { drop: false, chat: chat.id, range: range, inline: !!(options && options.inline), session: sessionContext() };
     var offset = tzOffset();
-    var bounds = windowBounds(range, Date.now(), offset);
+    var bounds = windowBounds(range, Date.now(), offset, options && options.start);
     showRun(runId, L("Lendo as mensagens…", "Reading messages…"), true);
     collect(chat.id, bounds.start, bounds.end, runId).then(function (result) {
       var messages = result && result.messages || [];
@@ -1817,7 +2081,7 @@
             inflight = false;
             if (sameChat(chat)) paintCard(L("Não há mensagens nesse intervalo.", "No messages in that range."), [
               { label: L("Fechar", "Close"), fn: hideCard },
-            ]);
+            ], options && options.inline);
           }
           return;
         }
@@ -1862,7 +2126,7 @@
         if (String(error && error.message || error).indexOf("summary_storage_corrupt") !== -1) {
           summaryStorageCorrupt = true;
           showStorageError(chat.id);
-        } else paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
+        } else paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }], options && options.inline);
       }
     });
   }
@@ -1872,7 +2136,8 @@
     return !!(chat && now && now.id === chat.id);
   }
 
-  function begin(range) {
+  function begin(range, options) {
+    var inline = !!(options && options.inline);
     if (inflight) {
       var active = runs[currentRun];
       if (active && sameChat({ id: active.chat })) showRun(currentRun, active.text, active.canCancel);
@@ -1895,12 +2160,12 @@
     var session = sessionContext();
     paintCard(L("Verificando o modelo…", "Checking the model…"), [
       { label: L("Cancelar", "Cancel"), fn: function () { setupSeq++; hideCard(); } },
-    ]);
+    ], inline);
     invoke("chat_summary_consent").then(function (view) {
       if (setup !== setupSeq || !sameChat(chat)) return;
       if (!sameSession(session)) { hideCard(); return; }
       if (view && view.consented) {
-        start(chat, range, view.transcript_bytes, view.token_budget);
+        start(chat, range, view.transcript_bytes, view.token_budget, options);
         return;
       }
       var provider = view && view.provider ? view.provider : "OpenRouter API";
@@ -1914,7 +2179,7 @@
             label: L("Criar resumo", "Create summary"),
             fn: function () {
               if (!sameChat(chat) || !sameSession(session)) { hideCard(); return; }
-              start(chat, range, view && view.transcript_bytes, view && view.token_budget);
+              start(chat, range, view && view.transcript_bytes, view && view.token_budget, options);
             },
           },
           {
@@ -1924,12 +2189,13 @@
               if (pin && sameChat(chat)) showRanges(pin);
             },
           },
-        ]
+        ],
+        inline
       );
     }).catch(function (error) {
       if (setup !== setupSeq || !sameChat(chat)) return;
       if (!sameSession(session)) { hideCard(); return; }
-      paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
+      paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }], inline);
     });
   }
 

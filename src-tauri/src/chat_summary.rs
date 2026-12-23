@@ -606,7 +606,8 @@ fn valid_chat_id(id: &str) -> bool {
 }
 
 fn valid_range(range: &str) -> bool {
-    if range == "today" {
+    // "unread" starts at the first message the reader missed.
+    if matches!(range, "today" | "unread") {
         return true;
     }
     let Some(number) = range.strip_suffix('h').or_else(|| range.strip_suffix('d')) else {
@@ -1611,6 +1612,7 @@ mod tests {
         assert!(valid_chat_id("1555@g.us"));
         assert!(valid_chat_id("1555@lid"));
         assert!(valid_range("3d"));
+        assert!(valid_range("unread"));
         assert!(!valid_range("week"));
     }
 }

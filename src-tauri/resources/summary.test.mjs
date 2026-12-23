@@ -249,6 +249,24 @@ assert(api.nearViewport(fakeRow(100, 200)), "a message on screen is close enough
 assert(api.nearViewport(fakeRow(-700, -100)), "a message just above the screen is shown before you reach it");
 assert(!api.nearViewport(fakeRow(-5000, -4000)), "a message far above the screen waits until you scroll there");
 assert(!api.nearViewport(fakeRow(3000, 3200)), "a message far below the screen waits until you scroll there");
+for (const text of ["5 unread messages", "1 UNREAD MESSAGE", "3 mensagens não lidas", "2 mensajes no leídos", "4 הודעות שלא נקראו"]) {
+  assert(api.unreadMarkerText(text), "the unread marker is recognized: " + text);
+}
+assert(!api.unreadMarkerText("Today") && !api.unreadMarkerText("12/20/2026") && !api.unreadMarkerText("unread " + "x".repeat(80)), "dates and long text are not the unread marker");
+assert(api.missedStart("5 unread messages", 7000, []) === 7000, "missed messages start at the row under the marker");
+assert(api.missedStart("1 unread message", 7000, []) === 0, "a single missed message has no button");
+assert(api.missedStart("3 unread messages", 0, [1000, 4000, 2000, 3000]) === 2000, "without a row time the count is walked back");
+assert(api.missedStart("9 unread messages", 0, [1000, 2000]) === 0, "an unloaded start is not guessed");
+assert(api.missedStart("unread messages", 2000, [1000, 2000, 3000]) === 2000, "a marker without a number counts the messages after it");
+assert(api.windowBounds("unread", now, 0, now - 5 * hour).start === now - 5 * hour, "a missed range starts where it was told to");
+const thisYear = new Date().getFullYear();
+const at = (...parts) => new Date(...parts).getTime();
+const span = (from, to, more) => api.spanLabel({ window_start_ms: from, window_end_ms: to, ...more }).replace(/\s/g, " ");
+assert(span(at(thisYear, 5, 3, 13, 5), at(thisYear, 5, 3, 16, 57)) === "Jun 3, 1:05 PM – 4:57 PM", "a one-day summary writes its date once");
+assert(span(at(thisYear, 5, 2, 21, 10), at(thisYear, 5, 3, 16, 57)) === "Jun 2, 9:10 PM – Jun 3, 4:57 PM", "a summary across days dates both ends");
+assert(span(at(2020, 5, 3, 13, 5), at(2020, 5, 3, 16, 57)).includes("2020"), "an older year is shown");
+assert(span(at(thisYear, 5, 3, 9), at(thisYear, 5, 3, 16), { covered_from_ms: at(thisYear, 5, 3, 12) }).startsWith("Jun 3, 9:00 AM"), "a complete summary covers its whole range");
+assert(span(at(thisYear, 5, 3, 9), at(thisYear, 5, 3, 16), { covered_from_ms: at(thisYear, 5, 3, 12), sampled: true }).startsWith("Jun 3, 12:00 PM"), "a partial summary shows only what was covered");
 assert(source.includes('item.textContent = "• " + point'), "each summary point is drawn with a bullet");
 assert(api.summaryColors(false).bg === "rgba(244,229,249,.90)", "light summary cards use a translucent violet tint");
 assert(api.summaryColors(true).bg === "rgba(63,42,72,.90)", "dark summary cards use a translucent violet tint");
