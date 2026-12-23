@@ -179,11 +179,15 @@
     }
     if (!before || error) log("read " + kindOf(chat) + " messages=" + rows.length + " from=" + source + (error ? " error=" + String(error).replace(/[^\w.-]/g, "").slice(0, 40) : ""));
     rows = [...rows];
+    reach(chat, rows);
     rows.complete = !error && source === "history";
     return rows;
   }
   const oldestOf = rows => rows.reduce((min, raw) => { const at = stamp(field(raw, "t")); return at && at < min.at ? { at, id: wid(field(raw, "id")) } : min; }, { at: Infinity, id: "" });
   const newestOf = rows => rows.reduce((max, raw) => Math.max(max, stamp(field(raw, "t"))), 0);
+  // The time of the newest message read from each chat, story or not.
+  const reached = new Map();
+  const reach = (chat, rows) => reached.set(chat, Math.max(reached.get(chat) || 0, newestOf(rows)));
   const plain = items => items.map(({ chat, ...item }) => item);
   async function save(chat, rows) {
     const found = rows.map(toItem).filter(item => item && item.chat === chat);
@@ -273,9 +277,56 @@
       if (!chats.has(chat)) continue;
       try {
         const items = await save(chat, rows);
+        reach(chat, rows);
         if (items.length) { log("live " + kindOf(chat) + " saved=" + items.length); await refreshOpen(chat); if (view && view.chat === chat && !doc.hidden) clearCount(chat); }
       } catch (_) { /* The next fill reads the same messages from history. */ }
     }
+  }
+
+  /* WhatsApp does not announce every new message: a channel's posts can turn up
+   * only in its chat. So watch what the chat itself says is newest, and read
+   * the history when that moves ahead of what was announced. */
+  const noticed = new Map(), checking = new Map();
+  function chatSigns(chat) {
+    const raw = model(chat);
+    if (!raw) return null;
+    const last = loadedMessages(chat).pop();
+    return { key: wid(field(raw, "lastReceivedKey")), at: Math.max(stamp(field(raw, "t")), last ? stamp(field(last, "t")) : 0), unread: unreadCount(chat) };
+  }
+  let openCheck = 0;
+  function notice() {
+    chats.forEach((_, chat) => {
+      const now = chatSigns(chat), old = noticed.get(chat);
+      if (!now) return;
+      noticed.set(chat, now);
+      if (old && (now.key !== old.key || now.at > old.at || now.unread > old.unread)) readNew(chat, now.at > old.at ? now.at : 0);
+    });
+    // A channel being read is also looked at every minute, whatever its chat says.
+    if (view && !doc.hidden && isChannel(view.chat) && Date.now() - openCheck > 60000) { openCheck = Date.now(); fill(view.chat); }
+  }
+  // `at` is the time of the message to look for, or 0 when that is not known.
+  async function readNew(chat, at) {
+    // What comes in during a check is looked for right after it.
+    if (checking.has(chat)) { checking.get(chat).push(at); return; }
+    const later = [], started = epoch;
+    checking.set(chat, later);
+    try {
+      // The chat can change a moment before its message can be read.
+      for (const pause of [1000, 3000, 8000]) {
+        await new Promise(done => setTimeout(done, pause));
+        if (epoch !== started || !chats.has(chat)) return;
+        if (at && reached.get(chat) >= at) break;
+        const had = chats.get(chat).unread;
+        await fill(chat);
+        if (epoch !== started || !chats.has(chat)) return;
+        if (chats.get(chat).unread > had) {
+          log("noticed " + kindOf(chat) + " stories=" + (chats.get(chat).unread - had));
+          if (view && view.chat === chat && !doc.hidden) clearCount(chat);
+        }
+        if (!at || reached.get(chat) >= at) break;
+      }
+    } finally { if (checking.get(chat) === later) checking.delete(chat); }
+    if (later.length) readNew(chat, later.includes(0) ? 0 : Math.max(...later));
   }
 
   const listening = new WeakSet();
@@ -324,6 +375,9 @@
     countBeforeOpen = null;
     queue.clear();
     filling.clear();
+    noticed.clear();
+    checking.clear();
+    reached.clear();
     pictures.forEach(url => URL.revokeObjectURL(url));
     pictures.clear();
     paintRows();
@@ -348,6 +402,7 @@
     }
     if (!chats.size) return;
     if (Date.now() - channelCheck > CHANNEL_CHECK_MS) { channelCheck = Date.now(); fillAll(isChannel); }
+    notice();
     if (!doc.hidden) { onActive(activeChat()); if (view) place(); }
   }
   root.__wrNewsLockChanged = () => { if (root.__whatrustLocked) reset(); else tick(); };
@@ -615,6 +670,7 @@ header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:
 .seg{height:32px;width:36px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--dim)}.seg:hover{background:var(--hov)}.seg[aria-pressed=true]{background:var(--up);color:var(--fg)}
 .find{flex:1 0 100%;display:flex;align-items:center;gap:10px;height:40px;border-radius:20px;background:var(--up);color:var(--dim);padding:0 6px 0 14px}.find input{flex:1;min-width:0;font:inherit;font-size:14px;color:var(--fg);background:none;border:0;outline:0}.find .ib{width:32px;height:32px}
 .scroll{overflow-anchor:none;flex:1;min-height:0;overflow:auto;padding:0 16px 32px;overscroll-behavior:contain}
+.over{position:relative;height:0;z-index:2;display:flex;justify-content:center;flex:none}.fresh{position:absolute;top:8px;height:36px;padding:0 16px 0 12px;border-radius:18px;background:var(--ac);color:var(--pane);display:flex;align-items:center;gap:8px;font-size:14px;font-weight:600;white-space:nowrap;box-shadow:0 2px 10px #0005}
 h2{margin:18px 12px 6px;font-size:14px;font-weight:600;color:var(--dim)}
 .row{position:relative;border-radius:12px}.row:hover{background:var(--hov)}.tools{display:flex;opacity:0}.row:hover .tools,.row:focus-within .tools{opacity:1}@media(hover:none){.tools{opacity:1}}
 .dot{width:8px;height:8px;border-radius:50%;background:var(--ac);flex:none}.read .dot{background:transparent}
@@ -946,7 +1002,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       if (!view || !view.clip) event.stopPropagation();
     }));
     const now = view = { chat, host, frame, column: column(row), filter: "unread", query: "", items: [], more: false, busy: false, story: null,
-      under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "", cards: new WeakMap(), stories: new WeakMap() };
+      under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "", cards: new WeakMap(), stories: new WeakMap(), fresh: new Set() };
     // An open group behind the reader could take what is typed. The channel
     // being read has no message box, and can stay.
     const active = activeChat();
@@ -1037,7 +1093,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       now.items.push(...reply.items.filter(item => !known.has(item.id)));
       now.more = reply.more || (!now.olderDone && !now.query && /^(?:all|read)$/.test(now.filter) && now.items.length > 0);
     } catch (error) {
-      if (view !== now || now.ask !== ask || /context_changed/.test(String(error && error.message))) return;
+      if (view !== now || now.ask !== ask) return;
       now.failed = true;
       now.more = false;
     }
@@ -1067,10 +1123,13 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const known = new Map(now.items.map(item => [item.id, item]));
     const oldest = now.items.length && now.more ? now.items[now.items.length - 1].sent_at : 0;
     let changed = false;
+    // A story past this one was not there before. While there are more pages,
+    // the end of an oldest first list is not known.
+    const edge = upward ? !now.more && end : now.items[0];
     if (upward) now.more = reply.more;
     found.forEach(item => {
       const have = known.get(item.id);
-      if (!have) { if (upward || item.sent_at >= oldest) { now.items.push(item); changed = true; } return; }
+      if (!have) { if (upward || item.sent_at >= oldest) { now.items.push(item); changed = true; if (edge && compare(item, edge) > 0) now.fresh.add(item.id); } return; }
       // A mark saved or still being saved here can be newer than this reply.
       const names = ["text", "kind", "link", "link_title"].concat(have.saving || have.marked > reply.revision ? [] : ["saved", "read"]);
       names.forEach(name => { if (have[name] !== item[name]) { have[name] = item[name]; changed = true; if (name !== "saved" && name !== "read") now.cards.delete(have); else if (have.paint) have.paint(); } });
@@ -1139,7 +1198,35 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     fillList(now);
     paintCounts();
     restore(now, keep);
+    paintFresh(now);
     nearEnd();
+  }
+  // New stories can go in out of sight, above the place being read or at the
+  // end of an oldest first list. Say so until they have been on screen.
+  function paintFresh(now) {
+    if (now.fresh.size) {
+      const box = now.scroll.getBoundingClientRect(), there = new Set();
+      now.scroll.querySelectorAll(".row").forEach(row => {
+        const id = row.dataset.story;
+        if (!now.fresh.has(id)) return;
+        const at = row.getBoundingClientRect();
+        if (at.bottom <= box.top || at.top >= box.bottom) there.add(id);
+      });
+      now.fresh = !oldestFirst(now) && now.scroll.scrollTop < 4 ? new Set() : there;
+    }
+    const count = now.fresh.size;
+    now.pill.hidden = !count;
+    now.pill.lastChild.textContent = count === 1 ? L("1 notícia nova", "1 new story") : L(count + " notícias novas", count + " new stories");
+  }
+  // Jumping past stories is not reading them.
+  function showFresh(now) {
+    const first = [...now.scroll.querySelectorAll(".row")].find(row => now.fresh.has(row.dataset.story));
+    if (!oldestFirst(now)) now.scroll.scrollTop = 0;
+    else if (first) now.scroll.scrollTop += first.getBoundingClientRect().top - now.scroll.getBoundingClientRect().top;
+    settle();
+    now.fresh.clear();
+    paintFresh(now);
+    now.scroll.focus({ preventScroll: true });
   }
 
   // ---- Reading by scrolling ----------------------------------------------
@@ -1229,6 +1316,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     if (now.story) { now.scroll.focus({ preventScroll: true }); return; }
     now.scroll.scrollTop = now.scrollTop;
     restore(now, keep);
+    paintFresh(now);
     if (veil) { now.focused = true; nearEnd(); return; }
     if (typing && now.search) { now.search.focus(); now.search.setSelectionRange(caret, caret); }
     else if (focus || !now.focused) now.scroll.focus({ preventScroll: true });
@@ -1238,7 +1326,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   doc.addEventListener("visibilitychange", () => { if (!doc.hidden) { if (view && view.dirty) render(); if (view) clearCount(view.chat); if (chats.size) paintRows(); } });
 
   function setFilter(filter) {
-    Object.assign(view, { filter, story: null, scrollTop: 0, items: [], more: false });
+    Object.assign(view, { filter, story: null, scrollTop: 0, items: [], more: false, fresh: new Set() });
     load(true);
     render(true);
   }
@@ -1271,8 +1359,10 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     now.shape = shape(now);
     now.cards = new WeakMap();
     fillList(now);
-    now.scroll = el("div", { class: "scroll", tabindex: "-1", on: { scroll: () => { passed(now); nearEnd(); } } }, now.list);
-    return [bar, now.scroll];
+    now.scroll = el("div", { class: "scroll", tabindex: "-1", on: { scroll: () => { passed(now); paintFresh(now); nearEnd(); } } }, now.list);
+    now.pill = button("fresh", "", () => showFresh(now), icon(oldestFirst(now) ? "newest" : "oldest", 16), el("span", { role: "status" }));
+    now.pill.hidden = true;
+    return [bar, el("div", { class: "over" }, now.pill), now.scroll];
   }
   // What the list page was drawn for, other than its stories.
   const shape = now => [now.filter, layoutOf(now), oldestFirst(now), now.finding, scrollReads(now)].join();

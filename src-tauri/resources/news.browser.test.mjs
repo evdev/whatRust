@@ -329,3 +329,33 @@ test("a backlog only WhatsApp knows of comes in before its count goes", options,
 test("Mark all read is labelled in a narrow window", options, () => run(`${tagged}
   const label = byLabel("Mark all read").querySelector("span"); ui().querySelector(".wr").style.width = "440px"; await wait(); check(label.offsetWidth > 60, "label hidden"); const box = byLabel("Mark all read").getBoundingClientRect(); check(box.right <= ui().querySelector(".wr").getBoundingClientRect().right, "cut off");
 `));
+
+test("channel posts WhatsApp does not announce still reach the open reader", options, () => run(`${tagged}
+  await wait(3000); const post = (n, text, at) => { const fresh = message(NEWS, n, text, { t: at }); models[NEWS].history.push(fresh); return fresh; }, now = Math.floor(NOW / 1000);
+  post(99, "Unannounced", now); models[NEWS].t = now; await until(() => titles()[0] === "Unannounced", "by its time", 8000); check(logs.some(line => line.includes("noticed channel stories=1")), "log");
+  models[NEWS].t = now + 10; await wait(4000); post(98, "Slow to arrive", now + 10); await until(() => titles()[0] === "Slow to arrive", "after a wait", 12000);
+  post(97, "Only counted", now + 20); models[NEWS].unreadCount = 1; await until(() => titles()[0] === "Only counted" && !models[NEWS].unreadCount, "by its count", 8000);
+  post(96, "Silent", now + 30); const clock = Date.now; Date.now = () => clock() + 61000; await until(() => titles()[0] === "Silent", "once a minute", 8000);
+`));
+
+test("announced messages do not make the history be read again", options, () => run(`${tagged}
+  await wait(3000); const reads = () => logs.filter(line => line.includes("read channel")).length, before = reads(), t = Math.floor(NOW / 1000);
+  const fresh = message(NEWS, 99, "Live", { t }); models[NEWS].history.push(fresh); models[NEWS].t = t; emit("chat.new_message", fresh); await until(() => titles()[0] === "Live", "story"); await wait(6000); check(reads() === before, "read again");
+`));
+
+test("losing the account for a moment while a page loads does not stop new stories", options, () => run(`${tagged}
+  await wait(3000); delayReply = request => request.action === "list" ? 800 : 0; byText("All").click(); await wait(100); const old = who; who = ""; await wait(1000); who = old; delayReply = () => 0;
+  const fresh = message(NEWS, 99, "After the gap", { t: Math.floor(NOW / 1000) }); models[NEWS].history.push(fresh); emit("chat.new_message", fresh); await until(() => titles()[0] === "After the gap", "story", 8000);
+`));
+
+test("new stories out of sight are announced, and one click shows them unread", options, () => run(`${expanded}
+  await wait(3000); const pill = () => ui().querySelector(".fresh"), at = text => [...ui().querySelectorAll(".row")].find(item => item.querySelector(".t").textContent === text);
+  const seen = text => { const row = at(text).getBoundingClientRect(), box = list().getBoundingClientRect(); return row.bottom > box.top && row.top < box.bottom; };
+  const arrive = (n, text) => { const fresh = message(NEWS, n, text, { t: Math.floor(NOW / 1000) + n }); models[NEWS].history.push(fresh); emit("chat.new_message", fresh); };
+  check(pill().hidden, "shown early"); arrive(90, "At the top"); await until(() => at("At the top"), "first"); check(pill().hidden && seen("At the top"), "not simply shown at the top");
+  await past(9); await wait(900); arrive(91, "One"); arrive(92, "Two"); await until(() => !pill().hidden && pill().textContent === "2 new stories", "pill: " + pill().textContent);
+  pill().click(); await wait(900); check(list().scrollTop === 0 && pill().hidden && seen("Two"), "not at the top"); check(!at("One").matches(".read") && !at("Two").matches(".read"), "marked read by the jump");
+  byText("Newest first").click(); await until(() => byText("Oldest first") && ui().querySelector(".row .t").textContent !== "Two", "oldest first"); await wait(900); check(pill().hidden, "kept after sorting"); const before = count();
+  arrive(93, "Three"); await until(() => !pill().hidden && pill().textContent === "1 new story", "pill at the end"); check(!seen("Three"), "already in sight");
+  pill().click(); await wait(900); check(seen("Three") && pill().hidden && !at("Three").matches(".read"), "not shown"); check(parseInt(count()) === parseInt(before) + 1, "marked read by the jump " + before + " " + count());
+`));
