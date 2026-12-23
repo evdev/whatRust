@@ -16,7 +16,7 @@ These **0.7.19** installers are built from this fork. Pick the one for your comp
 | --- | --- |
 | Windows 10 or 11, Intel or AMD | [Windows x64 installer](https://github.com/evdev/whatRust/raw/refs/heads/master/installers/whatRust_0.7.19_x64-setup.exe) |
 | Windows 10 or 11, ARM64 | [Windows ARM64 installer](https://github.com/evdev/whatRust/raw/refs/heads/master/installers/whatRust_0.7.19_arm64-setup.exe) |
-| Mac with Apple Silicon | [macOS disk image](https://github.com/evdev/whatRust/releases/download/v0.7.20/whatRust_0.7.20_aarch64.dmg) (0.7.20) |
+| Mac with Apple Silicon | [macOS disk image](https://github.com/evdev/whatRust/releases/download/v0.7.20/whatRust_0.7.20_aarch64.dmg) |
 
 [SHA-256 checksums](installers/SHA256SUMS)
 
