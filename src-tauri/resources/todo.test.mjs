@@ -141,7 +141,7 @@ const railContext = {
 };
 railContext.window = railContext;
 runInNewContext(source.replace(/  if \(document\.readyState === "loading"\) document\.addEventListener\("DOMContentLoaded", arm\);\r?\n  else arm\(\);/,
-  '  root.railTest = { mountRail: mountRail, sync: syncScheduleAvailability, paint: paintBadge, fit: fitRailButtons };'), railContext);
+  '  root.railTest = { mountRail: mountRail, sync: syncScheduleAvailability, paint: paintBadge, fit: fitRailButtons, schedule: schedule };'), railContext);
 const mountTestRail = () => railContext.railTest.mountRail();
 const compactStack = new RailEl("div");
 const fiveControls = Array.from({ length: 5 }, () => new RailEl("button"));
@@ -232,6 +232,36 @@ assert(scheduledCalls.length === 5 && scheduledCalls.at(-1).container === schedu
 railBody.appendChild(railStack);
 mountTestRail();
 assert(scheduledFallback.style.display === "none" && railStack.children.length === 4, "a recovered rail hides the fallback and restores the entry after Replies");
+
+// A menu that never closes must not leave the fallback labels on screen.
+const RealDate = Date;
+let railNow = RealDate.now();
+railContext.Date = class extends RealDate { static now() { return railNow; } };
+const railLog = [];
+railContext.__TAURI__ = { core: { invoke: (cmd, args) => { if (cmd === "dlog") railLog.push(args.msg); return Promise.resolve(); } } };
+railStack.parentNode.removeChild(railStack);
+for (let attempt = 0; attempt < 10; attempt++) mountTestRail();
+assert(scheduledFallback.style.display === "inline-flex", "the fallback is on screen before the switcher arrives");
+railContext.__whatrustPageBusy = () => true;
+railContext.__whatrustPageBusyReason = () => "menu div role=menu";
+railTimers.length = 0;
+railContext.railTest.schedule();
+railBody.appendChild(railStack);
+const tick = (ms) => { railNow += ms; railTimers.shift()(); };
+tick(200);
+assert(scheduledFallback.style.display === "inline-flex", "an open menu can still delay the rail for a moment");
+for (let step = 0; step < 11; step++) tick(200);
+assert(scheduledFallback.style.display === "none" && railStack.children.length === 4, "a page that stays busy still gets its rail back");
+const mountedChildren = railStack.children.slice();
+for (let step = 0; step < 200; step++) tick(200);
+assert(railStack.children.every((node, i) => node === mountedChildren[i]), "a mounted rail is left alone while the page is busy");
+assert(railLog.filter((line) => line === "todo: page work blocked by menu div role=menu").length === 1, "a long block is logged once with its cause");
+delete railContext.__whatrustPageBusy;
+delete railContext.__whatrustPageBusyReason;
+delete railContext.__TAURI__;
+railContext.Date = RealDate;
+railTimers.length = 0;
+
 delete railContext.__wrMountScheduledPage;
 mountTestRail();
 assert(!railDoc.getElementById("__whatrust_todo_scheduled") && scheduledFallback.style.display === "none", "removing scheduler availability removes its controls without changing the existing rail entries");

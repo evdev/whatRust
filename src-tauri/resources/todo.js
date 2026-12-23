@@ -2082,6 +2082,7 @@
   }
 
   function mountRail() {
+    railStale = true;
     ensureFallback();
     var attentionReady = !!root.__wrAttention;
     if (attentionReady && !attentionFallback) {
@@ -2125,6 +2126,7 @@
       }
       return;
     }
+    railStale = false;
     railWarned = false;
     fallback.style.display = "none";
     if (replyFallback) replyFallback.style.display = "none";
@@ -5389,6 +5391,30 @@
     closePanel();
   }, true);
 
+  // Set until the rail is in place, and again when the window size changes. The
+  // rail is outside the conversation, so an open menu may delay it but must not
+  // hold it back for as long as the page looks busy.
+  var railStale = true;
+  var railRetryAt = 0;
+  var blockedSince = 0;
+  var blockedLogged = false;
+
+  function whileBlocked(now) {
+    if (!blockedSince) {
+      blockedSince = now;
+      railRetryAt = now + 2000;
+    }
+    if ((railStale || (tabButton && !tabButton.isConnected)) && now >= railRetryAt) {
+      railRetryAt = now + 2000;
+      mountRail();
+    }
+    if (!blockedLogged && now - blockedSince > 40000) {
+      blockedLogged = true;
+      crumb("todo: page work blocked by " + (pending ? "message menu"
+        : typeof root.__whatrustPageBusyReason === "function" ? root.__whatrustPageBusyReason() : "unknown"));
+    }
+  }
+
   var scheduled = false;
   function schedule() {
     if (scheduled) return;
@@ -5397,8 +5423,11 @@
       scheduled = false;
       if (pending || (typeof root.__whatrustPageBusy === "function" && root.__whatrustPageBusy())) {
         schedule();
+        whileBlocked(Date.now());
         return;
       }
+      blockedSince = 0;
+      blockedLogged = false;
       bindThemeApp();
       mountRail();
       paintMarkers();
@@ -5473,7 +5502,7 @@
       var main = document.getElementById("main"), target = event.target;
       if (main && target && (target === main || (main.contains(target) && target.querySelector && target.querySelector('[data-id],[data-testid="msg-container"]')))) schedule();
     }, true);
-    root.addEventListener("resize", function () { closeTranslationPopover(); schedule(); });
+    root.addEventListener("resize", function () { closeTranslationPopover(); railStale = true; schedule(); });
     schedule();
     armThemeWatch();
     refresh();
