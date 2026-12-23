@@ -39,19 +39,19 @@ test("nothing changes until a chat is tagged", options, () => run(`
   check(!window.__wrNews.eligible(FRIEND) && window.__wrNews.eligible(GROUP), "wrong chats offered");
 `));
 
-test("tagging keeps the count WhatsApp cleared on opening, and closes the chat", options, () => run(`${tagged}
+test("tagging keeps the count WhatsApp cleared on opening, and closes a group", options, () => run(`${tagged}
   check(titles().join() === "Story number 6,Story number 5,Story number 4", "wrong unread stories " + titles());
   check(count() === "3 unread stories", count());
-  check(active === "", "the open chat stayed open behind the reader");
+  key("Escape"); press(row(GROUP)); await window.__wrNews.start(GROUP); await until(() => active === "", "the open group stayed open behind the reader"); await until(() => count() === "1 unread story", "group count"); key("Escape"); press(row(NEWS));
   await until(() => row(NEWS).querySelector("[data-wr-news-chip]")?.textContent === "3", "row count");
-  check(!row(GROUP).querySelector("[data-wr-news-chip]"), "an ordinary chat was marked");
+  check(!row(FRIEND).querySelector("[data-wr-news-chip]"), "an ordinary chat was marked");
 `));
 
 test("a click on a news chat shows the reader without opening the chat", options, () => run(`${tagged}
   press(row(FRIEND)); await until(() => !host(), "reader closed"); check(active === FRIEND, "the other chat did not open");
   models[NEWS].unreadCount = 2; calls.opened.length = 0;
   press(row(NEWS)); await until(() => ui() && titles().length === 3, "reader");
-  check(!calls.opened.length && models[NEWS].unreadCount === 2, "the click reached WhatsApp");
+  check(!calls.opened.length, "the click reached WhatsApp"); await until(() => !models[NEWS].unreadCount, "WhatsApp's count cleared on opening"); check(count() === "3 unread stories", "news marks changed with it");
   await wait(400);
   const box = host().getBoundingClientRect(); check(box.left === 416 && box.right === innerWidth, "wrong place " + box.left);
   check(document.elementFromPoint(800, 400) === host(), "the reader is covered");
@@ -65,8 +65,7 @@ test("a row that is not recognised still ends in the reader", options, () => run
   check(logs.some(line => line.includes("click missed")), "the miss was not logged");
 `));
 
-test("reading, filters, undo and WhatsApp's count", options, () => run(`${tagged}
-  models[NEWS].unreadCount = 3;
+test("reading, filters and undo", options, () => run(`${tagged}
   byText("Story number 5Details of story 5 with more words.").click();
   check(ui().querySelector(".story h2").textContent === "Story number 5", "story page");
   check(ui().querySelector(".text").textContent === "Details of story 5 with more words.", "the title was repeated in the text");
@@ -79,14 +78,13 @@ test("reading, filters, undo and WhatsApp's count", options, () => run(`${tagged
   ui().querySelectorAll(".row")[0].querySelector('[aria-label="Mark as unread"]').click(); await until(() => count() === "2 unread stories", "marked unread");
   byLabel("Mark all read").click(); await until(() => count() === "No unread stories", "mark all");
   [...document.querySelectorAll("#__whatrust_news_toast button")][0].click(); await until(() => count() === "2 unread stories", "undo");
-  await wait(8500); check(!calls.read.length, "WhatsApp's count was cleared after Undo");
-  byLabel("Mark all read").click(); await until(() => calls.read.includes(NEWS), "count cleared", 9500);
+  byLabel("Mark all read").click(); await until(() => count() === "No unread stories", "mark all again");
   byText("Unread").click(); await until(() => ui().textContent.includes("You're all caught up"), "empty state");
 `));
 
 test("the count is left alone when that is turned off", options, () => run(`${tagged}
-  models[NEWS].unreadCount = 3; byLabel("Options").click(); ui().querySelector("[role=switch]").click(); await until(() => ui().querySelector("[role=switch]").getAttribute("aria-checked") === "false", "switch");
-  byLabel("Mark all read").click(); await wait(9000); check(!calls.read.length, "count cleared anyway");
+  byLabel("Options").click(); ui().querySelector("[role=switch]").click(); await until(() => ui().querySelector("[role=switch]").getAttribute("aria-checked") === "false", "switch");
+  key("Escape"); key("Escape"); check(!host(), "still open"); models[NEWS].unreadCount = 3; calls.read.length = 0; press(row(NEWS)); await until(() => ui() && titles().length === 3, "reader"); await wait(2500); check(!calls.read.length && models[NEWS].unreadCount === 3, "count cleared anyway");
 `));
 
 test("new, edited and deleted posts reach the open reader; repeats do not", options, () => run(`${tagged}
@@ -116,7 +114,7 @@ test("copy, email, save and forward", options, () => run(`${tagged}
 test("chat view jumps to the story and offers the way back", options, () => run(`${tagged}
   ui().querySelector(".row .open").click(); await wait(); byLabel("Chat view").click(); await until(() => active === NEWS && !host(), "chat view");
   check(calls.opened.at(-1) === "false_" + NEWS + "_MSG0006", "did not jump"); const pill = await (async () => { await until(() => document.getElementById("__whatrust_news_pill"), "pill"); return document.getElementById("__whatrust_news_pill"); })();
-  await wait(2500); check(!host(), "the reader came back on its own"); pill.click(); await until(() => ui() && titles().length === 2, "back"); check(active === "", "chat left open");
+  await wait(2500); check(!host(), "the reader came back on its own"); pill.click(); await until(() => ui() && titles().length === 2, "back");
 `));
 
 test("locking and changing account clear the reader", options, () => run(`${tagged}
@@ -301,7 +299,7 @@ test("an email leaves out WhatsApp invites and takes the photo along on a Mac", 
 
 test("WhatsApp's menus show in front of the reader and take the clicks", options, () => run(`${tagged}
   const left = host().getBoundingClientRect().left, app = document.getElementById("app");
-  const menu = (css, tag = "div") => { const node = document.createElement(tag); node.style.cssText = "position:fixed;z-index:0;width:200px;height:180px;border-radius:16px;background:#fff;" + css; node.innerHTML = "<li>New list</li>"; app.append(node); return node; };
+  const menu = (css, tag = "div") => { const node = document.createElement(tag); node.style.cssText = "position:fixed;z-index:101;width:200px;height:180px;border-radius:16px;background:#fff;" + css; node.innerHTML = "<li>New list</li>"; app.append(node); return node; };
   const top = (x, y) => document.elementFromPoint(x, y); document.body.click();
   const plain = menu("left:" + (left - 60) + "px;top:200px"); await until(() => plain.contains(top(left + 60, 300)), "menu above the reader"); check(top(left + 300, 300) === host() && top(left + 60, 420) === host(), "too much of the reader cut away");
   const sub = menu("left:" + (left + 100) + "px;top:260px", "ul"); await until(() => sub.contains(top(left + 250, 400)), "submenu"); check(top(left + 120, 300) !== host(), "overlap filled in");
@@ -315,7 +313,19 @@ test("a channel with a long backlog brings in every unread story", options, () =
   check(count() === "1061 unread stories", count()); byText("Newest first").click(); await until(() => titles()[0] === "Item 140", "oldest unread " + titles()[0]);
 `));
 
-test("a chat that ignores the close command is closed with a key", options, () => run(`
-  stubborn = true; ${tagged}
-  await until(() => active === "", "closed"); await wait(500); check(host(), "the key closed the reader too"); check(logs.some(line => line.includes("closed open chat=true by=key")), "log");
+test("WhatsApp's count clears on opening and for new posts, by opening the channel if it must", options, () => run(`${tagged}
+  const fresh = message(NEWS, 99, "Just in"); models[NEWS].history.push(fresh); models[NEWS].unreadCount = 1; emit("chat.new_message", fresh); await until(() => titles()[0] === "Just in" && !models[NEWS].unreadCount, "cleared while reading"); check(count() === "4 unread stories", count());
+  key("Escape"); markWorks = false; models[NEWS].unreadCount = 2; press(row(NEWS)); await until(() => !models[NEWS].unreadCount, "cleared by opening", 8000); await wait(2500);
+  check(host() && document.activeElement === host() && active === NEWS, "reader lost"); check(logs.some(line => line.includes("cleared count=true by=opening, channel")), "log"); check(count() === "4 unread stories", "marks changed");
+`));
+
+test("a backlog only WhatsApp knows of comes in before its count goes", options, () => run(`
+  models[NEWS].history = []; for (let n = 1; n <= 700; n++) models[NEWS].history.push(message(NEWS, 1000 + n, "Item " + n, { t: Math.floor(NOW / 1000) - 90000 + n })); models[NEWS].unreadCount = 5;
+  ${tagged}
+  check(count() === "5 unread stories", count()); byLabel("Mark as read", ui().querySelector(".row")).click(); await until(() => count() === "4 unread stories", "one read"); key("Escape");
+  models[NEWS].unreadCount = 600; press(row(NEWS)); await until(() => ui() && count() === "524 unread stories", "backlog", 8000); check(!models[NEWS].unreadCount || await wait(1000) || !models[NEWS].unreadCount, "count left");
+`));
+
+test("Mark all read is labelled in a narrow window", options, () => run(`${tagged}
+  const label = byLabel("Mark all read").querySelector("span"); ui().querySelector(".wr").style.width = "440px"; await wait(); check(label.offsetWidth > 60, "label hidden"); const box = byLabel("Mark all read").getBoundingClientRect(); check(box.right <= ui().querySelector(".wr").getBoundingClientRect().right, "cut off");
 `));

@@ -205,6 +205,22 @@
     render();
   }
 
+  // The newest stories, reaching back past every unread one. A busy channel can
+  // have over a thousand, and reading from the oldest one needs them all.
+  async function collect(chat, unread) {
+    const at = epoch, want = Math.min(4000, Math.max(80, unread + 30)), found = new Map();
+    for (let before = "", oldest = Infinity; ;) {
+      const rows = await history(chat, Math.min(450, want), before);
+      if (at !== epoch) return null;
+      rows.map(toItem).forEach(item => { if (item && !item.removed && item.chat === chat) found.set(item.id, item); });
+      const first = oldestOf(rows);
+      if (!first.id || first.at >= oldest || found.size >= want) break;
+      oldest = first.at;
+      before = first.id;
+    }
+    return [...found.values()].sort((a, b) => b.sent_at - a.sent_at).slice(0, 5000);
+  }
+
   /* Fill what arrived while the app was closed or offline. `filled_to` is how
    * far history is known to be complete. A live message can be saved before
    * the older ones it follows, so the newest story cannot tell that. */
@@ -257,7 +273,7 @@
       if (!chats.has(chat)) continue;
       try {
         const items = await save(chat, rows);
-        if (items.length) { log("live " + kindOf(chat) + " saved=" + items.length); await refreshOpen(chat); }
+        if (items.length) { log("live " + kindOf(chat) + " saved=" + items.length); await refreshOpen(chat); if (view && view.chat === chat && !doc.hidden) clearCount(chat); }
       } catch (_) { /* The next fill reads the same messages from history. */ }
     }
   }
@@ -349,19 +365,8 @@
     const unread = countBeforeOpen && countBeforeOpen.chat === chat ? countBeforeOpen.count : unreadCount(chat);
     try {
       const at = epoch;
-      // A busy channel can have over a thousand unread, and reading from the
-      // oldest one needs them all.
-      const want = Math.min(4000, Math.max(80, unread + 30)), found = new Map();
-      for (let before = "", oldest = Infinity; ;) {
-        const rows = await history(chat, Math.min(450, want), before);
-        if (at !== epoch) return;
-        rows.map(toItem).forEach(item => { if (item && !item.removed && item.chat === chat) found.set(item.id, item); });
-        const first = oldestOf(rows);
-        if (!first.id || first.at >= oldest || found.size >= want) break;
-        oldest = first.at;
-        before = first.id;
-      }
-      const items = [...found.values()].sort((a, b) => b.sent_at - a.sent_at).slice(0, 5000);
+      const items = await collect(chat, unread);
+      if (!items || at !== epoch) return;
       await call("tag", chat, { name: chatName(chat), unread, items: plain(items) });
       log("tagged " + kindOf(chat) + " stories=" + items.length + " unread=" + unread);
       hideToast();
@@ -606,7 +611,7 @@ header{display:flex;align-items:center;gap:12px;padding:12px 20px;border-bottom:
 .who{flex:1;min-width:0}h1{margin:0;font-size:16px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.count{font-size:13px;color:var(--dim)}
 .bar{padding:14px 16px 6px;flex:none}.bar>div,.list{max-width:900px;margin:0 auto}.bar>div{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:0 12px}
 .chip{height:34px;padding:0 13px;border-radius:17px;border:1px solid var(--line);color:var(--dim);font-size:14px;font-weight:500;white-space:nowrap}.chip:hover{background:var(--hov)}.chip[aria-pressed=true]{background:var(--on);color:var(--onfg);border-color:transparent}
-.right{margin-inline-start:auto;display:flex;align-items:center;gap:4px}.segs{display:flex;gap:2px;margin-inline-end:8px}
+.right{margin-inline-start:auto;display:flex;flex-wrap:wrap;justify-content:flex-end;align-items:center;gap:4px}.segs{display:flex;gap:2px;margin-inline-end:8px}
 .seg{height:32px;width:36px;border-radius:8px;display:flex;align-items:center;justify-content:center;color:var(--dim)}.seg:hover{background:var(--hov)}.seg[aria-pressed=true]{background:var(--up);color:var(--fg)}
 .find{flex:1 0 100%;display:flex;align-items:center;gap:10px;height:40px;border-radius:20px;background:var(--up);color:var(--dim);padding:0 6px 0 14px}.find input{flex:1;min-width:0;font:inherit;font-size:14px;color:var(--fg);background:none;border:0;outline:0}.find .ib{width:32px;height:32px}
 .scroll{overflow-anchor:none;flex:1;min-height:0;overflow:auto;padding:0 16px 32px;overscroll-behavior:contain}
@@ -942,11 +947,14 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     }));
     const now = view = { chat, host, frame, column: column(row), filter: "unread", query: "", items: [], more: false, busy: false, story: null,
       under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "", cards: new WeakMap(), stories: new WeakMap() };
-    // An open chat behind the reader would keep marking its messages read.
+    // An open group behind the reader could take what is typed. The channel
+    // being read has no message box, and can stay.
     const active = activeChat();
     if (active) {
       view.under = active;
-      closeBehind(now, active);
+      if (active !== chat || !isChannel(chat)) {
+        try { Promise.resolve(root.WPP.chat.closeChat()).then(() => { log("closed open chat=" + (activeChat() !== active) + ", " + kindOf(active)); if (view === now) place(); }, () => {}); } catch (_) {}
+      }
     }
     if (typeof root.IntersectionObserver === "function") {
       view.seen = new root.IntersectionObserver(entries => {
@@ -965,25 +973,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     place();
     paintRows();
     setTimeout(() => { if (view === now) place(); }, 300);
-    load(true).then(() => fill(chat));
-  }
-  // Channels do not always close the way groups do, so check that it worked.
-  let escaping = false;
-  async function closeBehind(now, chat) {
-    const open = () => activeChat() === chat, pause = () => new Promise(done => setTimeout(done, 400));
-    let by = "command";
-    try { await root.WPP.chat.closeChat(); } catch (_) {}
-    if (open()) await pause();
-    if (view !== now) return;
-    if (open()) {
-      by = "key";
-      escaping = true;
-      try { (doc.getElementById("main") || doc.body).dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true, cancelable: true })); }
-      finally { escaping = false; }
-      await pause();
-    }
-    log("closed open chat=" + !open() + " by=" + by + ", " + kindOf(chat));
-    if (view === now) place();
+    load(true).then(() => fill(chat)).then(() => clearCount(chat));
   }
   function closeReader(gone) {
     if (!view) return;
@@ -1120,7 +1110,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     };
     view.menu = el("div", { class: "menu" },
       chat.layout === "expanded" && !now.story && choice("scroll_read", L("Marcar como lidas ao rolar a página", "Mark stories read as I scroll past them"), () => redraw()),
-      choice("clear_count", L("Zerar a contagem do WhatsApp quando eu terminar", "Clear WhatsApp's count when I finish")),
+      choice("clear_count", L("Zerar a contagem do WhatsApp ao abrir", "Clear WhatsApp's count when I open this chat")),
       button("", "", () => { const id = now.chat; call("untag", id).then(() => { closeReader(); toast(L("Este chat voltou ao normal", "This chat is back to normal")); }, failed); }, icon("bubble", 19), el("span", { text: L("Parar de ler como notícias", "Stop reading as news") })));
     view.frame.append(view.menu);
   }
@@ -1194,7 +1184,6 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const chat = batch[0].chat;
     call("mark", chat, { ids: batch.map(({ item }) => item.id), read: true }).then(reply => {
       batch.forEach(({ item }) => { item.saving--; item.marked = reply.revision; });
-      finished(chat);
     }, error => {
       batch.forEach(({ item }) => { item.saving--; item.read = false; if (item.paint) item.paint(); });
       failed(error);
@@ -1246,7 +1235,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     now.focused = true;
     nearEnd();
   }
-  doc.addEventListener("visibilitychange", () => { if (!doc.hidden) { if (view && view.dirty) render(); if (chats.size) paintRows(); } });
+  doc.addEventListener("visibilitychange", () => { if (!doc.hidden) { if (view && view.dirty) render(); if (view) clearCount(view.chat); if (chats.size) paintRows(); } });
 
   function setFilter(filter) {
     Object.assign(view, { filter, story: null, scrollTop: 0, items: [], more: false });
@@ -1256,7 +1245,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   function listPage() {
     const now = view, chat = chats.get(now.chat) || { layout: "magazine" };
     const layouts = [["titles", L("Só títulos", "Titles only")], ["magazine", L("Revista", "Magazine")], ["cards", L("Cartões", "Cards")], ["expanded", L("Notícias completas", "Expanded")]];
-    now.markAll = button("act small fold", L("Marcar todas como lidas", "Mark all read"), markAll, icon("checks", 18), el("span", { text: L("Marcar todas", "Mark all read") }));
+    now.markAll = button("act small", L("Marcar todas como lidas", "Mark all read"), markAll, icon("checks", 18), el("span", { text: L("Marcar todas como lidas", "Mark all read") }));
     const tools = el("div", { class: "right" }, iconButton("search", L("Buscar nas notícias", "Search stories"), () => { now.finding = !now.finding; now.typed = ""; if (!now.finding && now.query) { now.query = ""; setFilter(now.filter); } else render(); if (now.search) now.search.focus(); }),
       el("div", { class: "segs", role: "group", "aria-label": L("Visual", "Layout") }, ...layouts.map(([name, label]) => {
         const node = button("seg", label, () => { call("settings", now.chat, { layout: name }).then(() => { if (view === now) render(); }, failed); }, icon(name, 19));
@@ -1468,7 +1457,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     item.read = read;
     item.kept = !read;
     if (item.paint) item.paint();
-    saving(item, call("mark", now.chat, { ids: [item.id], read })).then(() => { if (!quiet) toast(read ? L("Marcada como lida", "Marked as read") : L("Marcada como não lida", "Marked as unread")); finished(now.chat); },
+    saving(item, call("mark", now.chat, { ids: [item.id], read })).then(() => { if (!quiet) toast(read ? L("Marcada como lida", "Marked as read") : L("Marcada como não lida", "Marked as unread")); },
       error => { item.read = before; if (item.paint) item.paint(); failed(error); });
   }
   function markAll() {
@@ -1488,24 +1477,48 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
           await refreshOpen(chat);
         } catch (error) { failed(error); }
       });
-      finished(chat);
     }, failed);
   }
-  // Every story is read, so WhatsApp's own count can go too. It waits until
-  // Undo has gone, and does nothing if a story is unread again by then.
-  const finishing = new Map();
-  function finished(chat) {
-    clearTimeout(finishing.get(chat));
-    const at = epoch;
-    finishing.set(chat, setTimeout(() => {
-      finishing.delete(chat);
-      const now = chats.get(chat);
-      if (at !== epoch || !now || now.unread || !now.clear_count || !ready()) return;
-      const raw = model(chat);
-      if (!raw || !Number(field(raw, "unreadCount"))) return;
-      bounded(Promise.resolve(root.WPP.chat.markIsRead(chat)), 15000).then(() => new Promise(done => setTimeout(done, 1500)))
-        .then(() => log("cleared count=" + !unreadCount(chat) + ", " + kindOf(chat)), () => log("clearing the count failed, " + kindOf(chat)));
-    }, 7500));
+  /* Opening a news chat clears WhatsApp's own count at once, as opening any
+   * chat does. The marks here are separate and stay. */
+  const clearing = new Map();
+  // A chat marked unread by hand has a count below zero.
+  const hasCount = chat => !!Number(field(model(chat), "unreadCount"));
+  function clearCount(chat) {
+    if (clearing.has(chat)) return clearing.get(chat);
+    const now = chats.get(chat), count = unreadCount(chat), at = epoch;
+    if (!now || !now.clear_count || !hasCount(chat) || !ready()) return Promise.resolve();
+    const work = (async () => {
+      // WhatsApp knows of more unread than is saved here. Its count is the only
+      // record of which ones, so bring them in before it goes.
+      if (count > now.unread) await catchUp(chat, count);
+      if (at !== epoch || !chats.has(chat)) return;
+      let by = "command";
+      try { await bounded(Promise.resolve(root.WPP.chat.markIsRead(chat)), 15000); } catch (_) {}
+      if (!await waitFor(() => !hasCount(chat), 1500) && at === epoch && isChannel(chat) && view && view.chat === chat) {
+        // Otherwise let WhatsApp open it behind the reader, which clears it.
+        // A channel has no message box there that could take what is typed.
+        by = "opening";
+        view.under = chat;
+        listClick = null;
+        nativeWanted = chat;
+        if (await openInWhatsApp(chat)) await waitFor(() => !hasCount(chat), 4000);
+        if (view && view.chat === chat && !view.picker && !view.finding) view.scroll.focus({ preventScroll: true });
+      }
+      if (at === epoch) log("cleared count=" + !hasCount(chat) + " by=" + by + ", " + kindOf(chat));
+    })().catch(() => {}).finally(() => { if (clearing.get(chat) === work) clearing.delete(chat); });
+    clearing.set(chat, work);
+    return work;
+  }
+  async function catchUp(chat, count) {
+    const items = await collect(chat, count);
+    if (!items || !chats.has(chat)) return;
+    const incoming = items.filter(item => !item.id.startsWith("true_")).slice(0, count), last = incoming[incoming.length - 1];
+    if (!last) return;
+    const before = chats.get(chat).unread;
+    for (let i = 0; i < items.length; i += 400) await call("ingest", chat, { items: plain(items.slice(i, i + 400)), unread_from: last.sent_at });
+    if (chats.get(chat).unread > before) log("caught up stories=" + (chats.get(chat).unread - before) + ", " + kindOf(chat));
+    await refreshOpen(chat);
   }
 
   // Saved stories are also starred in WhatsApp, so the phone has them. A star
@@ -1680,9 +1693,8 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   // ---- Chat view ---------------------------------------------------------
 
   const waitFor = async (test, ms) => { for (let spent = 0; spent < ms; spent += 100) { if (test()) return true; await new Promise(done => setTimeout(done, 100)); } return test(); };
-  async function openNative(chat, message) {
-    closeReader();
-    nativeWanted = chat;
+  // The way that opened the chat, or nothing.
+  async function openInWhatsApp(chat, message) {
     const wpp = root.WPP, raw = model(chat), here = () => activeChat() === chat;
     const row = [...doc.querySelectorAll(ROW)].find(node => !node.closest("#main") && rowChat(node) === chat);
     const ways = [];
@@ -1690,8 +1702,15 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     ways.push(["chat", () => wpp.chat.openChatBottom(chat)], ["direct", () => wpp.whatsapp.Cmd.openChatBottom({ chat: raw })], ["row", () => pressRow(row)]);
     for (const [name, open] of ways) {
       try { await bounded(Promise.resolve(open()), 8000); } catch (_) { continue; }
-      if (await waitFor(here, 1500)) { log("chat view by=" + name + ", " + kindOf(chat)); showPill(chat); return; }
+      if (await waitFor(here, 1500)) return name;
     }
+    return "";
+  }
+  async function openNative(chat, message) {
+    closeReader();
+    nativeWanted = chat;
+    const by = await openInWhatsApp(chat, message);
+    if (by) { log("chat view by=" + by + ", " + kindOf(chat)); showPill(chat); return; }
     log("chat view failed, " + kindOf(chat));
     nativeWanted = "";
     toast(L("Não foi possível abrir a conversa.", "Could not open the chat view."));
@@ -1737,7 +1756,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   }
 
   root.addEventListener("keydown", event => {
-    if (!view || escaping || view.host.hidden || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
+    if (!view || view.host.hidden || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
     if (view.picker || view.clip) return;
     const focus = doc.activeElement;
     if (focus && focus !== view.host && (focus.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(focus.tagName))) return;

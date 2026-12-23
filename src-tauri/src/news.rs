@@ -120,6 +120,9 @@ enum Action {
     Untag,
     Ingest {
         items: Vec<NewItem>,
+        /// New stories sent at or after this start unread, however old.
+        #[serde(default)]
+        unread_from: Option<i64>,
     },
     List {
         filter: Filter,
@@ -632,9 +635,11 @@ fn apply(
                 )
                 .map_err(fail)?;
             }
-            Action::Ingest { items } => {
+            Action::Ingest { items, unread_from } => {
                 check_items(&items, chat, MAX_BATCH)?;
-                let limit = read_before.unwrap_or(0);
+                let limit = read_before
+                    .unwrap_or(0)
+                    .min(unread_from.unwrap_or(i64::MAX));
                 upsert(c, chat, &items, now, |item| item.sent_at < limit)?;
                 prune(c, chat)?;
             }
@@ -854,6 +859,7 @@ mod tests {
             &mut c,
             Action::Ingest {
                 items: vec![item(0), item(4)],
+                unread_from: None,
             },
         );
         assert_eq!(
@@ -881,6 +887,7 @@ mod tests {
             &mut c,
             Action::Ingest {
                 items: vec![item(2), edited, item(2)],
+                unread_from: None,
             },
         );
         assert_eq!(texts(&mut c, Filter::Read), ["Corrected"]);
@@ -925,6 +932,7 @@ mod tests {
             &mut c,
             Action::Ingest {
                 items: vec![item(1)],
+                unread_from: None,
             },
         );
         assert_eq!(texts(&mut c, Filter::Saved), ["Story 1"]);
@@ -936,6 +944,7 @@ mod tests {
             &mut c,
             Action::Ingest {
                 items: vec![item(1), other],
+                unread_from: None,
             },
         );
         assert_eq!(texts(&mut c, Filter::Saved), ["Story 2"]);
@@ -945,6 +954,7 @@ mod tests {
             &mut c,
             Action::Ingest {
                 items: vec![unknown],
+                unread_from: None,
             },
         );
         assert_eq!(texts(&mut c, Filter::Saved), ["Story 2"]);
@@ -971,6 +981,7 @@ mod tests {
             &mut c,
             Action::Ingest {
                 items: vec![signed],
+                unread_from: None,
             },
         );
         run(
@@ -1089,6 +1100,24 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_backlog_comes_in_unread_without_touching_known_marks() {
+        let mut c = db();
+        start(&mut c, 1, vec![item(4), item(5)]);
+        run(
+            &mut c,
+            Action::Ingest {
+                items: (1..6).map(item).collect(),
+                unread_from: Some(item(2).sent_at),
+            },
+        );
+        assert_eq!(
+            texts(&mut c, Filter::Unread),
+            ["Story 5", "Story 3", "Story 2"]
+        );
+        assert_eq!(texts(&mut c, Filter::Read), ["Story 4", "Story 1"]);
+    }
+
+    #[test]
     fn search_treats_wildcards_as_text() {
         let mut c = db();
         let mut percent = item(2);
@@ -1116,7 +1145,16 @@ mod tests {
         start(&mut c, 1, vec![item(1), item(2)]);
         assert!(run(&mut c, Action::Untag).chats.is_empty());
         assert_eq!(
-            apply(&mut c, Some(CHAT), Action::Ingest { items: vec![] }, NOW).unwrap_err(),
+            apply(
+                &mut c,
+                Some(CHAT),
+                Action::Ingest {
+                    items: vec![],
+                    unread_from: None
+                },
+                NOW
+            )
+            .unwrap_err(),
             "not_tagged"
         );
         let reply = start(&mut c, 0, vec![item(1), item(2), item(3)]);
@@ -1214,7 +1252,13 @@ mod tests {
                 saved: true,
             },
         );
-        run(&mut c, Action::Ingest { items: vec![] });
+        run(
+            &mut c,
+            Action::Ingest {
+                items: vec![],
+                unread_from: None,
+            },
+        );
         assert_eq!(texts(&mut c, Filter::Unread), ["Story 1"]);
         assert_eq!(texts(&mut c, Filter::Saved), ["Story 2"]);
         let total: i64 = c

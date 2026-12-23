@@ -35,8 +35,7 @@ function openChat(id) {
   document.getElementById("area").innerHTML = '<div id="main"><header><span dir="auto">' + models[id].name + '</span></header><div>bubbles</div></div>';
   drawRows(); emit("chat.active_chat", models[id]);
 }
-let stubborn = false;
-document.addEventListener("keydown", event => { if (event.key === "Escape" && stubborn) closeChat(); });
+let markWorks = true;
 function closeChat() { active = ""; document.getElementById("area").innerHTML = ""; emit("chat.active_chat", null); }
 function drawRows() {
   const pane = document.getElementById("pane-side"); pane.replaceChildren();
@@ -51,9 +50,9 @@ function drawRows() {
 }
 window.__wrMediaAccountIdentity = () => who;
 window.WPP = { isReady: true, on: (name, run) => (listeners[name] ||= []).push(run), chat: {
-  get: id => models[id], getActiveChat: () => models[active], closeChat: async () => { if (!stubborn) closeChat(); return true; },
+  get: id => models[id], getActiveChat: () => models[active], closeChat: async () => { closeChat(); return true; },
   getMessages: async (id, options) => { const all = models[id].history.slice().sort((a, b) => a.t - b.t); const end = options.id ? all.findIndex(item => item.id._serialized === options.id) : all.length; return all.slice(Math.max(0, end - options.count), end); },
-  getMessageById: async id => find(id), markIsRead: async id => { calls.read.push(id); models[id].unreadCount = 0; drawRows(); },
+  getMessageById: async id => find(id), markIsRead: async id => { calls.read.push(id); if (markWorks) { models[id].unreadCount = 0; drawRows(); } },
   starMessage: async (id, on) => { calls.star.push([id, on]); if (starsWork) find(id).star = on; }, openChatBottom: async id => openChat(id),
   openChatAt: async (id, msg) => { openChat(id); calls.opened.push(msg); }, forwardMessages: async (to, ids) => { calls.forward.push([to, ids[0]]); },
   downloadMedia: async id => fetch(find(id).picture).then(reply => reply.blob()),
@@ -86,7 +85,7 @@ window.__TAURI__ = { core: { invoke: async (command, args) => {
     items.forEach((item, at) => put(item, at >= request.unread));
   } else if (request.action !== "chats" && !(feed && feed.tagged)) throw "not_tagged";
   if (request.action === "untag") feed.tagged = false;
-  if (request.action === "ingest") request.items.forEach(item => put(item, item.sent_at < feed.before));
+  if (request.action === "ingest") request.items.forEach(item => put(item, item.sent_at < Math.min(feed.before, request.unread_from || Infinity)));
   if (request.action === "filled") feed.filled_to = Math.max(feed.filled_to, request.at);
   if (request.action === "mark") feed.items.forEach(item => { if (request.ids.includes(item.id)) item.read = request.read; });
   if (request.action === "mark_all") feed.items.forEach(item => { if (!item.read) { item.read = true; reply.changed.push(item.id); } });
