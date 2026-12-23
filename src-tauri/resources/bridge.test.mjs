@@ -1144,35 +1144,7 @@ function testReconnectIgnoresMessagesAndChatRows() {
   }
 }
 
-// A closed WhatsApp menu can stay in the page at full size. It must not count
-// as open, or every script that waits for menus to close waits forever.
-function testHiddenMenusAreNotOpen() {
-  const start = bridgeSrc.indexOf("  function openWaMenu() {");
-  const end = bridgeSrc.indexOf("  var headerHoldTimer", start);
-  assert(start > 0 && end > start, "the page-busy guard was found");
-  const menu = {
-    tagName: "DIV", id: "", parentElement: null, visibility: "visible", hiddenBy: false,
-    getAttribute: (name) => (name === "role" ? "menu" : null), hasAttribute: () => false,
-    closest: (selector) => (menu.hiddenBy && selector.includes("aria-hidden") ? menu : null),
-    querySelector: () => null,
-    getBoundingClientRect: () => ({ top: 100, left: 100, right: 300, bottom: 400, width: 200, height: 300 }),
-  };
-  const win = { innerWidth: 1000, innerHeight: 800 };
-  new Function("window", "document", "getComputedStyle", bridgeSrc.slice(start, end))(
-    win, { querySelectorAll: () => [menu] }, (el) => ({ visibility: el.visibility }));
-  assert(win.__whatrustPageBusy(), "a visible menu holds page work");
-  assert(win.__whatrustPageBusyReason() === "menu div role=menu popover=no size=200x300", "the log reason describes the menu without its text");
-  menu.visibility = "hidden";
-  assert(!win.__whatrustPageBusy() && win.__whatrustPageBusyReason() === "none", "a visibility:hidden menu does not");
-  menu.visibility = "visible";
-  menu.hiddenBy = true;
-  assert(!win.__whatrustPageBusy(), "a menu inside an aria-hidden or inert part of the page does not");
-  win.__whatrustMenuHold("todo", true);
-  assert(win.__whatrustPageBusyReason() === "hold todo", "a script's own hold is named");
-}
-
 const tests = [
-  testHiddenMenusAreNotOpen,
   testReconnectIgnoresMessagesAndChatRows,
   testReconnectUnregistersBeforeReload,
   testHiddenAccountCanRetryReconnect,

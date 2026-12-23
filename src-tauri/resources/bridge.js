@@ -7,9 +7,9 @@
 
   // True while a WhatsApp menu is on screen. The chat header menu and the
   // message menu both close if the page is rewritten underneath them.
-  function openWaMenu() {
+  window.__whatrustWaMenuOpen = function () {
     var doc = document;
-    if (!doc || !doc.querySelectorAll) return null;
+    if (!doc || !doc.querySelectorAll) return false;
     function ours(el) {
       var node = el;
       for (var i = 0; node && i < 8; i++) {
@@ -23,29 +23,25 @@
     function shown(el) {
       if (!el || !el.getBoundingClientRect || ours(el)) return false;
       if (el.closest && el.closest("#pane-side, #side")) return false;
-      // A closed menu can stay in the page, keeping its size while hidden.
-      if (el.closest && el.closest("[aria-hidden='true'], [inert]")) return false;
       var rect = el.getBoundingClientRect();
       if (rect.width < 60 || rect.height < 14 || rect.width > 560 || rect.height > 680) return false;
       if (el.querySelector && el.querySelector("[data-id]")) return false;
       var viewW = window.innerWidth || 800;
       var viewH = window.innerHeight || 800;
-      if (!(rect.bottom > 0 && rect.right > 0 && rect.top < viewH && rect.left < viewW)) return false;
-      return typeof getComputedStyle !== "function" || getComputedStyle(el).visibility !== "hidden";
+      return rect.bottom > 0 && rect.right > 0 && rect.top < viewH && rect.left < viewW;
     }
     var nodes = [];
     try {
       nodes = doc.querySelectorAll("[role='menu'], [role='listbox'], [role='menuitem'], [data-animate-dropdown-item], :popover-open");
     } catch (e) {
       try { nodes = doc.querySelectorAll("[role='menu'], [role='listbox'], [role='menuitem'], [data-animate-dropdown-item]"); }
-      catch (e2) { return null; }
+      catch (e2) { return false; }
     }
     for (var i = 0; i < nodes.length; i++) {
-      if (shown(nodes[i])) return nodes[i];
+      if (shown(nodes[i])) return true;
     }
-    return null;
-  }
-  window.__whatrustWaMenuOpen = function () { return !!openWaMenu(); };
+    return false;
+  };
 
   // Several scripts pause page rewrites while a menu is open. A single shared
   // boolean lets whichever script finishes first release the other's hold.
@@ -66,19 +62,6 @@
     if (menuHeld() || window.__whatrustHeaderHold) return true;
     if (Date.now() < (window.__whatrustHeaderQuietUntil || 0)) return true;
     return window.__whatrustWaMenuOpen();
-  };
-
-  // What is holding page work back, for the log. Never includes page text.
-  window.__whatrustPageBusyReason = function () {
-    for (var key in menuHolds) if (menuHolds[key]) return "hold " + key;
-    if (window.__whatrustHeaderHold) return "header hold";
-    var menu = openWaMenu();
-    if (!menu) return "none";
-    var rect = menu.getBoundingClientRect();
-    return "menu " + String(menu.tagName || "").toLowerCase()
-      + " role=" + (menu.getAttribute("role") || "none")
-      + " popover=" + (menu.hasAttribute("popover") ? "yes" : "no")
-      + " size=" + Math.round(rect.width) + "x" + Math.round(rect.height);
   };
 
   var headerHoldTimer = 0;

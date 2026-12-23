@@ -233,7 +233,8 @@ railBody.appendChild(railStack);
 mountTestRail();
 assert(scheduledFallback.style.display === "none" && railStack.children.length === 4, "a recovered rail hides the fallback and restores the entry after Replies");
 
-// A menu that never closes must not leave the fallback labels on screen.
+// The page can drop a queued timer while it loads. A later change must still
+// bring the rail back instead of leaving the fallback labels on screen.
 const RealDate = Date;
 let railNow = RealDate.now();
 railContext.Date = class extends RealDate { static now() { return railNow; } };
@@ -242,22 +243,18 @@ railContext.__TAURI__ = { core: { invoke: (cmd, args) => { if (cmd === "dlog") r
 railStack.parentNode.removeChild(railStack);
 for (let attempt = 0; attempt < 10; attempt++) mountTestRail();
 assert(scheduledFallback.style.display === "inline-flex", "the fallback is on screen before the switcher arrives");
-railContext.__whatrustPageBusy = () => true;
-railContext.__whatrustPageBusyReason = () => "menu div role=menu";
 railTimers.length = 0;
 railContext.railTest.schedule();
+railTimers.length = 0; // the page dropped it
 railBody.appendChild(railStack);
-const tick = (ms) => { railNow += ms; railTimers.shift()(); };
-tick(200);
-assert(scheduledFallback.style.display === "inline-flex", "an open menu can still delay the rail for a moment");
-for (let step = 0; step < 11; step++) tick(200);
-assert(scheduledFallback.style.display === "none" && railStack.children.length === 4, "a page that stays busy still gets its rail back");
-const mountedChildren = railStack.children.slice();
-for (let step = 0; step < 200; step++) tick(200);
-assert(railStack.children.every((node, i) => node === mountedChildren[i]), "a mounted rail is left alone while the page is busy");
-assert(railLog.filter((line) => line === "todo: page work blocked by menu div role=menu").length === 1, "a long block is logged once with its cause");
-delete railContext.__whatrustPageBusy;
-delete railContext.__whatrustPageBusyReason;
+railNow += 500;
+railContext.railTest.schedule();
+assert(railTimers.length === 0, "a refresh that is still queued is not queued twice");
+railNow += 2000;
+railContext.railTest.schedule();
+assert(railTimers.length === 1 && railLog.some((line) => line.startsWith("todo: queued refresh never ran")), "a lost refresh is queued again and logged");
+railTimers.shift()();
+assert(scheduledFallback.style.display === "none" && railStack.children.length === 4, "the rail replaces the fallback after a lost refresh");
 delete railContext.__TAURI__;
 railContext.Date = RealDate;
 railTimers.length = 0;
