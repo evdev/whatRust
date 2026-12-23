@@ -914,6 +914,59 @@ for (let n = 0; n < 10 && retryResult === undefined && retryTimers.length; n++) 
 }
 assert(retryResult === "recovered" && retryLookups === 2, "a transient synchronous lookup failure is retried and summarized");
 
+// A note sent from this computer is announced before its audio can be read back.
+const sendTimers = [], sendListeners = {}, sendDownloads = {};
+let sendUploaded = false;
+const sending = {
+  location: { origin: "https://web.whatsapp.com" },
+  __WHATRUST_AUDIO_SMOKE: true,
+  WPP: { isReady: true, on: (event, fn) => { sendListeners[event] = fn; }, chat: {
+    getMessageById: async () => null,
+    downloadMedia: async (id) => {
+      sendDownloads[id] = (sendDownloads[id] || 0) + 1;
+      // The object WA-JS throws, which is not an Error.
+      if (!sendUploaded) throw { error: true, code: "media_not_found", message: "Media not found" };
+      return new Blob(["audio"]);
+    },
+  } },
+  __TAURI__: { core: { invoke: async (cmd, args) => {
+    if (cmd === "voice_prefs") return { enabled: true };
+    if (cmd === "voice_lookup") return { status: "missing" };
+    if (cmd === "transcribe_voice") {
+      const length = args[0] * 256 + args[1];
+      return { id: new TextDecoder().decode(args.slice(2, 2 + length)), status: "ready", text: "sent words" };
+    }
+  } } },
+  setInterval: () => 1, clearInterval() {},
+  setTimeout: (fn, ms) => { sendTimers.push({ fn, ms }); return sendTimers.length; }, clearTimeout() {},
+  Blob, Uint8Array, TextEncoder, Promise,
+};
+sending.window = sending;
+const settle = async () => { for (let n = 0; n < 12; n++) await new Promise(resolve => setImmediate(resolve)); };
+runInNewContext(source, sending);
+await settle();
+const sentNow = "true_456@c.us_JUSTSENT", sentLongAgo = "true_456@c.us_LONGAGO", neverUploads = "true_456@c.us_NEVERUPLOADS";
+const sendNow = Math.floor(Date.now() / 1000);
+sendTimers.length = 0;
+sendListeners["chat.new_message"]({ id: sentNow, type: "ptt", t: sendNow });
+await settle();
+assert(sendDownloads[sentNow] === 1 && sending.__whatrustAudioSmoke.view(sentNow).status === "loading", "a note that is still being sent keeps showing progress instead of an error");
+sendUploaded = true;
+const sendRetry = sendTimers.find(timer => timer.ms === 1000);
+sendRetry?.fn();
+await settle();
+assert(sending.__whatrustAudioSmoke.view(sentNow).text === "sent words", "a sent note is transcribed once its audio can be read, without pressing retry");
+sendUploaded = false;
+sendTimers.length = 0;
+sendListeners["chat.new_message"]({ id: sentLongAgo, type: "ptt", t: sendNow - 3600 });
+await settle();
+assert(sending.__whatrustAudioSmoke.view(sentLongAgo).status === "error" && sendDownloads[sentLongAgo] === 1, "an old note whose audio is gone shows the error at once");
+assert(sending.__whatrustAudioSmoke.view(sentLongAgo).notice === "download_media_not_found", "a failed download keeps the code that explains it");
+sendListeners["chat.new_message"]({ id: neverUploads, type: "ptt", t: sendNow });
+await settle();
+for (let n = 0; n < 20 && sendTimers.length; n++) { sendTimers.shift().fn(); await settle(); }
+assert(sending.__whatrustAudioSmoke.view(neverUploads).status === "error" && sendDownloads[neverUploads] === 8, "a note that never becomes readable stops retrying and shows the error");
+
 if (failures) {
   console.error(`\n${failures} failed`);
   process.exit(1);

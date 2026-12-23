@@ -645,6 +645,24 @@
     return Math.min(8000, attempt * 1000);
   }
 
+  // WhatsApp announces a note sent from this computer before its audio can be
+  // read back, so the first download fails and the same call works moments
+  // later. An older note whose audio is gone would fail every time, so only a
+  // note from the last few minutes is tried again.
+  var DOWNLOAD_RETRY_MS = [1000, 2000, 4000, 8000, 15000, 30000, 60000];
+  var DOWNLOAD_FRESH_MS = 10 * 60 * 1000;
+  function downloadRetryDelay(notice, attempt, sentAt, now) {
+    if (String(notice || "").indexOf("download_") !== 0) return 0;
+    if (!(sentAt > 0) || now - sentAt > DOWNLOAD_FRESH_MS) return 0;
+    return DOWNLOAD_RETRY_MS[attempt - 1] || 0;
+  }
+
+  // Keep WA-JS's own short code for the log. Its message may quote the chat.
+  function downloadError(error) {
+    var code = error && error.code;
+    return new Error("download_" + (typeof code === "string" && /^[a-z_]{1,30}$/.test(code) ? code : "failed"));
+  }
+
   function stopEvent(event) {
     event.stopPropagation();
   }
@@ -1106,6 +1124,8 @@
     paint(id);
     return Promise.resolve().then(function () {
       return current() ? work.wpp.chat.downloadMedia(id) : null;
+    }).catch(function (error) {
+      throw downloadError(error);
     }).then(function (blob) {
       if (!current()) return null;
       if (!blob || typeof blob.arrayBuffer !== "function") throw new Error("bad_audio");
@@ -1253,7 +1273,7 @@
   function settleFailure(id, error, media) {
     var notice = String(error && error.message ? error.message : error);
     var attempt = (retryCount[id] || 0) + 1;
-    var wait = audioRetryDelay(notice, attempt);
+    var wait = audioRetryDelay(notice, attempt) || downloadRetryDelay(notice, attempt, times[id], Date.now());
     if (wait) {
       retryCount[id] = attempt;
       var token = {};
