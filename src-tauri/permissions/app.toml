@@ -5,7 +5,7 @@
 identifier = "allow-whatsapp-bridge"
 description = "Forward notifications, unread titles and diagnostics from WhatsApp account windows."
 commands.allow = [
-  "notify", "notification_icon", "set_notification_privacy", "set_unread", "dlog", "switcher_accounts", "switch_account", "reload_account_page", "report_sync_status", "gap_recovery_report", "zoom_step",
+  "notify", "notification_icon", "set_notification_privacy", "set_unread", "dlog", "switcher_accounts", "switch_account", "reload_account_page", "whatsapp_reachable", "report_sync_status", "gap_recovery_report", "zoom_step",
   "voice_prefs", "voice_lookup", "voice_transcript_text", "voice_saved_view", "message_lifetimes", "transcribe_voice", "transcribe_video", "summarize_voice", "summarize_message", "translate_message", "message_translations", "matching_translation", "message_summaries", "voice_transcripts",
   "search_transcripts",
   "auto_translate_state", "auto_translate_chats", "auto_translate_cursor", "auto_translate_set", "auto_translate_message",

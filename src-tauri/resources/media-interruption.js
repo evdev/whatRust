@@ -132,6 +132,7 @@
     popoutOpened() { popoutOpen = true; clearTimeout(videoCloseTimer); videoCloseTimer = 0; },
     popoutPlaying() { startVideo(true); },
     popoutClosed() { popoutOpen = false; checkVideoClosed(); },
+    voicePlaying: () => voiceIsPlaying() || !!(currentVoiceAudio && !currentVoiceAudio.paused && !currentVoiceAudio.ended),
   };
   new MutationObserver(checkVideoClosed).observe(document, { childList: true, subtree: true });
   window.addEventListener("pagehide", () => {

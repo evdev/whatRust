@@ -313,6 +313,7 @@ pub fn run() {
             commands::switcher_accounts,
             commands::switch_account,
             commands::reload_account_page,
+            commands::whatsapp_reachable,
             sync_status::report_sync_status,
             sync_status::gap_recovery_report,
             window::close_video_popout,

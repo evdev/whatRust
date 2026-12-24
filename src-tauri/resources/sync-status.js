@@ -38,6 +38,13 @@
     // How long a proved burst of sync traffic keeps a doubtful reading quiet.
     recoveryMs: 3 * 60 * 1000,
   };
+  // How long a session may stay down before the page reloads itself. Each reload
+  // that did not help waits longer; the last wait repeats.
+  var RECONNECT_WAITS_MS = [5, 15, 30, 60].map(function (minutes) { return minutes * 60 * 1000; });
+  var RECONNECT_KEY = "whatrust.autoReconnects";
+  var RECONNECT_CURED_MS = 10 * 60 * 1000;
+  // Someone typing, recording or watching gets this long after their last input.
+  var RECONNECT_QUIET_MS = 2 * 60 * 1000;
   var PENDING = { OPENING: 1, PAIRING: 1, SYNCING: 1, RESUMING: 1, CONNECTING: 1 };
   var DEAD_CONNECTION = { DISCONNECTED: 1, DISCONNECTING: 1, OFFLINE: 1, TIMEOUT: 1 };
   // Phrases WhatsApp shows when the linked computer is down. Kept off the
@@ -623,9 +630,109 @@
       if (typeof target.setTimeout === "function") target.setTimeout(fire, left + 50);
       else setTimeout(fire, left + 50);
     }
+    var downSince = null, upSince = null, lastInput = 0, asking = false, heldBy = "";
+    var streams = [];
+    // Calls and recordings, wherever WhatsApp shows them.
+    try {
+      var devices = target.navigator.mediaDevices, openMedia = devices.getUserMedia;
+      devices.getUserMedia = function () {
+        var opened = openMedia.apply(devices, arguments);
+        Promise.resolve(opened).then(function (stream) { streams.push(stream); }, function () {});
+        return opened;
+      };
+    } catch (mediaErr) {}
+    ["keydown", "pointerdown"].forEach(function (type) {
+      if (target.addEventListener) target.addEventListener(type, function () { lastInput = Date.now(); }, true);
+    });
+    function reloadsTried(value) {
+      try {
+        if (value === undefined) return Number(target.sessionStorage.getItem(RECONNECT_KEY)) || 0;
+        if (value) target.sessionStorage.setItem(RECONNECT_KEY, String(value));
+        else target.sessionStorage.removeItem(RECONNECT_KEY);
+        return value;
+      } catch (e) { return null; }
+    }
+    // What a reload would interrupt, as a fixed word for the log.
+    function busyWith(now) {
+      if (target.__whatrustLocked) return "lock";
+      if (now - lastInput < RECONNECT_QUIET_MS) return "input";
+      streams = streams.filter(function (stream) {
+        return stream && stream.getTracks && stream.getTracks().some(function (track) { return track.readyState === "live"; });
+      });
+      if (streams.length) return "microphone";
+      try { if (target.WPP.whatsapp.CallStore.activeCall) return "call"; } catch (e) {}
+      if (typeof target.__wrVideoPopoutOpen === "function" && target.__wrVideoPopoutOpen()) return "video";
+      // WhatsApp plays voice notes from an audio element outside the document.
+      if (doc.querySelector('[data-icon="audio-pause"], [data-testid="audio-pause"]')) return "playback";
+      if (target.__wrMediaInterruption && target.__wrMediaInterruption.voicePlaying()) return "playback";
+      var nodes = doc.querySelectorAll("audio, video, textarea, #main footer [contenteditable='true']");
+      for (var i = 0; i < nodes.length; i++) {
+        var node = nodes[i];
+        if (node.paused === false && !node.muted) return "playback";
+        if (node.paused === undefined && String(node.value || node.textContent || "").trim()) return "draft";
+      }
+      return "";
+    }
+    // WhatsApp normally reconnects by itself. When it has not for several
+    // minutes, do what the Reconnect button does, so a hidden account does not
+    // stay offline until someone looks at it.
+    function reconnectIfStuck(now, gap) {
+      var reading = state.reading;
+      if (reading && reading.live) {
+        downSince = null;
+        heldBy = "";
+        if (upSince == null) upSince = now;
+        // A connection that drops again soon does not start over at the shortest wait.
+        if (elapsed(upSince, now) >= RECONNECT_CURED_MS && reloadsTried()) reloadsTried(0);
+        return;
+      }
+      upSince = null;
+      if (!reading || !state.loggedIn || state.browserOfflineSince != null) {
+        downSince = null;
+        return;
+      }
+      if (downSince == null) downSince = now;
+      var tried = reloadsTried();
+      if (tried === null) return;
+      var wait = RECONNECT_WAITS_MS[Math.min(tried, RECONNECT_WAITS_MS.length - 1)];
+      // After a sleep or a frozen page, WhatsApp gets a minute of its own.
+      if (gap >= LIMITS.stallMs) downSince = Math.max(downSince, now - wait + 60 * 1000);
+      // A handshake, or WhatsApp open somewhere else, reads as pending.
+      if (reading.pending || asking) return;
+      if (state.trafficAt != null && elapsed(state.trafficAt, now) < LIMITS.recoveryMs) return;
+      if (elapsed(downSince, now) < wait) return;
+      var busy = busyWith(now);
+      if (busy) {
+        if (busy !== heldBy) invoke("dlog", { msg: "sync: automatic reconnect waits for " + busy });
+        heldBy = busy;
+        return;
+      }
+      asking = true;
+      var since = downSince;
+      askReachable().then(function (reachable) {
+        asking = false;
+        if (downSince !== since || !state.reading || state.reading.live || state.reading.pending) return;
+        if (!reachable) {
+          // Ask again in a minute instead of on every check.
+          downSince = Math.max(downSince, Date.now() - wait + 60 * 1000);
+          return;
+        }
+        if (busyWith(Date.now()) || typeof target.__whatrustRecoverConnection !== "function") return;
+        if (reloadsTried(tried + 1) === null) return;
+        invoke("dlog", { msg: "sync: reconnecting after " + Math.floor(elapsed(since, Date.now()) / 1000) + "s offline, attempt " + (tried + 1) });
+        // Counts the next wait from here, should the page survive this.
+        downSince = Date.now();
+        target.__whatrustRecoverConnection();
+      });
+    }
+    async function askReachable() {
+      try { return (await target.__TAURI__.core.invoke("whatsapp_reachable")) === true; }
+      catch (e) { return false; }
+    }
     function check() {
       bindWpp();
       var now = Date.now();
+      var gap = state.lastTick == null ? 0 : now - state.lastTick;
       state = noteTick(state, now, LIMITS.stallMs);
       state = noteLoggedIn(state, chatsOpen(doc));
       state = noteDom(state, pageSaysOffline(doc));
@@ -636,6 +743,7 @@
       state = noteBrowser(state, online, now);
       state = noteReading(state, connectionReading(target.WPP), now);
       publish();
+      reconnectIfStuck(now, gap);
       // A message queued at the wake instant is not proof (it has to arrive
       // after the settle time). Still arm the prove timer, or the button waits
       // on the slow poll.

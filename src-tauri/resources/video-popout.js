@@ -19,6 +19,8 @@
     return true;
   }
 
+  window.__wrVideoPopoutOpen = () => !!active;
+
   function closeWindow(id) {
     window.__TAURI__?.core?.invoke("close_video_popout", { id }).catch(() => {});
   }
