@@ -187,24 +187,29 @@ test("a short chat keeps its button, and a real marker replaces the copy", { ski
 
 const quiet = { business: true, marker: false };
 
-test("a business chat without WhatsApp's marker gets its own line at the end", { skip: !chrome }, () => run(`
+test("a business chat without WhatsApp's marker gets its own line in view", { skip: !chrome }, () => run(`
   await wait(500); check(!button(), "a line without unread messages"); openChat(OTHER); await wait(900);
-  openUnread(FRIEND, UNREAD); await until(button, "button"); await wait(400);
-  check(ours().textContent.startsWith(UNREAD + " unread messages"), ours().textContent);
-  check(ours().closest("[data-id]") === [...document.querySelectorAll("[data-id]")].at(-1) && gap() < 4, "the line is not in view at the end: " + gap());
-  addRow({ ...message(FRIEND, 98) }); scroll().scrollTop = 1e9; await until(() => ours() && ours().closest("[data-id]").getAttribute("data-id").endsWith("98"), "the line to follow a new message");
+  openUnread(FRIEND, UNREAD); scroll().scrollTop = 500; await until(button, "button"); await wait(400);
+  const seen = () => { const place = ours().getBoundingClientRect(), view = scroll().getBoundingClientRect(); return place.top >= view.top && place.bottom < view.top + 120 && Math.abs(place.left + place.right - view.left - scroll().clientWidth) < 24; };
+  check(ours().textContent.startsWith(UNREAD + " unread messages"), ours().textContent); check(seen(), "the line is not at the top of the chat");
+  scroll().scrollTop = 1e9; await wait(500); check(seen() && button(), "the line scrolled away");
   button().click(); await until(() => requests().length, "request");
   check(requests()[0].args.message_count === UNREAD && requests()[0].args.window_start_ms === chats[FRIEND].all[TOTAL - UNREAD].t * 1000, "covered " + requests()[0].args.message_count);
-  await wait(500); check(live() && !ours(), "the line stayed beside the progress");
+  await wait(500); check(live() && !ours() && gap() < 4, "the line stayed beside the progress");
   finishModel(); await until(saved, "card"); await wait(700); check(!ours() && !button(), "the line stayed beside the card");
   press(saved(), "Delete"); await until(button, "the line after deleting the card");
+  press(ours(), "✕"); await wait(700); check(!ours(), "the line did not close");
   openChat(OTHER); await wait(1000); check(!ours() && !button(), "the line followed into another chat");
   openChat(FRIEND); await wait(2500); check(!button(), "a chat already read has a line");
 `, quiet));
 
-test("the line waits for late history and sits above messages on screen", { skip: !chrome }, () => {
-  run(`await wait(500); openChat(OTHER); await wait(900); known = 1; openUnread(FRIEND, UNREAD); await wait(3000); check(!button(), "a line from one message"); known = Infinity;
-    await until(button, "button"); check(ours().textContent.startsWith(UNREAD + " "), ours().textContent);`, quiet);
+test("the line does not wait for history, and sits above messages on screen", { skip: !chrome }, () => {
+  run(`await wait(500); openChat(OTHER); await wait(900); known = 1; const before = Date.now(); openUnread(FRIEND, UNREAD); await until(button, "button"); check(Date.now() - before < 3000, "the line was late");
+    check(ours().textContent.startsWith(UNREAD + " "), ours().textContent); button().click(); await until(() => live() && live().textContent.includes("Reading"), "progress"); check(!requests().length, "sent too little");
+    known = Infinity; await until(() => requests().length, "request"); check(requests()[0].args.message_count === UNREAD, "covered " + requests()[0].args.message_count);`, quiet);
+  run(`await wait(500); openChat(OTHER); await wait(900); known = 1; openUnread(FRIEND, UNREAD); (await until(button, "button")).click(); await until(live, "progress"); press(live(), "Cancel"); known = Infinity;
+    await wait(5000); check(!requests().length && !live(), "a cancelled summary went on"); check(button(), "no way to ask again");`, quiet);
+  run(`await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, TOTAL + 20); (await until(button, "button")).click(); await until(() => requests().length, "request"); check(requests()[0].args.message_count === TOTAL, "covered " + requests()[0].args.message_count);`, quiet);
   run(`await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, 3); await until(button, "button"); await wait(400);
     const first = document.querySelector('[data-id$="MSG000038"]').parentElement; check(ours().nextElementSibling === first, "not above the first missed message");
     button().click(); await until(() => requests().length, "request"); check(requests()[0].args.message_count === 3, "covered " + requests()[0].args.message_count);`, quiet);
