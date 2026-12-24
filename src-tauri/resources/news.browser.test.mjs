@@ -182,10 +182,10 @@ test("new stories keep the reading place, the open menu and the search text", op
   for (let n = 1; n <= 60; n++) models[NEWS].history.push(message(NEWS, 1000 + n, "Item " + n + "\\nText", { t: Math.floor(NOW / 1000) - 5000 + n })); models[NEWS].unreadCount = 60;
   ${tagged}
   await wait(2500); const list = () => ui().querySelector(".scroll"); list().scrollTop = 900; await wait();
-  const top = () => { const edge = list().getBoundingClientRect().top; const node = [...ui().querySelectorAll(".row")].find(item => item.getBoundingClientRect().bottom > edge); return node.dataset.story + Math.round(node.getBoundingClientRect().top); };
+  const top = () => { const edge = list().getBoundingClientRect().top; const node = [...ui().querySelectorAll(".row")].find(item => item.getBoundingClientRect().bottom > edge); return { story: node.dataset.story, at: node.getBoundingClientRect().top }; };
   const before = top(); byLabel("Options").click(); check(ui().querySelector(".menu"), "menu");
   const fresh = message(NEWS, 99, "On top", { t: Math.floor(NOW / 1000) }); models[NEWS].history.push(fresh); emit("chat.new_message", fresh); await until(() => titles()[0] === "On top", "story");
-  check(top() === before, "the page moved " + before + " " + top()); check(ui().querySelector(".menu"), "menu closed"); ui().querySelector("h1").click(); check(!ui().querySelector(".menu"), "menu stayed");
+  const after = top(); check(after.story === before.story && Math.abs(after.at - before.at) <= 1, "the page moved " + JSON.stringify([before, after])); check(ui().querySelector(".menu"), "menu closed"); ui().querySelector("h1").click(); check(!ui().querySelector(".menu"), "menu stayed");
   byLabel("Search stories").click(); const box = ui().querySelector("input"); box.value = "on "; box.dispatchEvent(new Event("input"));
   const other = message(NEWS, 98, "Again", { t: Math.floor(NOW / 1000) + 5 }); emit("chat.new_message", other); await wait(1500); check(ui().querySelector("input").value === "on ", "typed text lost");
 `));
