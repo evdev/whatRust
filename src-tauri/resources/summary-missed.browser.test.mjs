@@ -215,6 +215,14 @@ test("the line does not wait for history, and sits above messages on screen", { 
     button().click(); await until(() => requests().length, "request"); check(requests()[0].args.message_count === 3, "covered " + requests()[0].args.message_count);`, quiet);
 });
 
+test("messages that arrived late do not cut a long history short", { skip: !chrome }, () => {
+  const late = `const all = chats[FRIEND].all; for (const n of [295, 280, 150]) { all[n].t = now - 90 * 86400; all[n].body = "Late " + n; } all[290].type = "gp2"; all[290].t = now - 200 * 86400;`;
+  run(`${late} await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, UNREAD); (await until(button, "button")).click(); await until(() => requests().length, "request");
+    const sent = requests()[0].args; check(sent.window_start_ms === all[TOTAL - UNREAD - 1].t * 1000, "wrong start"); check(sent.message_count === UNREAD - 3 && !sent.sampled, "covered " + sent.message_count + " " + sent.sampled);`, { ...quiet, unread: 250, total: 300 });
+  run(`await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, 900); (await until(button, "button")).click(); for (let i = 0; i < 5 && !requests().length; i++) await wait(2000); await until(() => requests().length, "request");
+    const sent = requests()[0].args; check(sent.message_count === TOTAL && sent.partial_reason === "history", "covered " + sent.message_count + " " + sent.partial_reason);`, { ...quiet, unread: 250, total: 300 });
+});
+
 test("no own line in personal accounts, for one message, or beside WhatsApp's marker", { skip: !chrome }, () => {
   run(`await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, UNREAD); await wait(5000); check(!button(), "a personal account got a line");`, { marker: false });
   run(`await wait(500); openChat(OTHER); await wait(900); openUnread(FRIEND, 1); await wait(5000); check(!button(), "one message got a line");`, quiet);

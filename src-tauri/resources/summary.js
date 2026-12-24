@@ -607,6 +607,7 @@
       utf8Bytes: utf8Bytes,
       newestNotes: newestNotes,
       historyStep: historyStep,
+      oldestEnd: oldestEnd,
       controlKind: controlKind,
       inChatHeader: inChatHeader,
       messageToken: messageToken,
@@ -655,9 +656,30 @@
     });
   }
 
-  function historyStep(cursor, cursorAt, oldestId, oldestAt, reached) {
+  function rawId(raw) {
+    return raw && (typeof raw.id === "string" ? raw.id : widText(raw.id)) || "";
+  }
+
+  function middle(stamps) {
+    return stamps.slice().sort(function (a, b) { return a - b; })[Math.floor(stamps.length / 2)] || 0;
+  }
+
+  // The older end of a history page. WhatsApp keeps messages in the order they
+  // arrived, so one that came late sits among newer ones with an old time.
+  // The time of the end is therefore taken from a few messages, not from one.
+  function oldestEnd(batch) {
+    var rows = (batch || []).filter(function (raw) { return rawId(raw) && stampOf(raw); });
+    if (!rows.length) return { id: "", at: 0, rows: rows };
+    var size = Math.min(5, Math.ceil(rows.length / 2));
+    var head = middle(rows.slice(0, size).map(stampOf));
+    var tail = middle(rows.slice(-size).map(stampOf));
+    if (tail < head) rows.reverse();
+    return { id: rawId(rows[0]), at: Math.min(head, tail), rows: rows };
+  }
+
+  function historyStep(cursor, visited, oldestId, reached) {
     if (!oldestId || oldestId === cursor || reached) return "done";
-    if (cursor && oldestAt > cursorAt) return "stall";
+    if (visited[oldestId]) return "stall";
     return "next";
   }
 
@@ -1435,7 +1457,7 @@
     }
     link(L("Copiar", "Copy"), function () { copyText(entry); });
     link(L("Atualizar", "Refresh"), function () {
-      if (entry.range === "unread") summarizeMissed(entry.window_start_ms, true);
+      if (entry.range === "unread") summarizeMissed(entry.window_start_ms, true, /^(history|both)$/.test(entry.partial_reason || ""));
       else begin(entry.range);
     });
     link(L("Apagar", "Delete"), function () {
@@ -1642,33 +1664,37 @@
     var last = 0;
     function attempt() {
       var seen = Object.create(null);
+      var visited = Object.create(null);
       var list = [];
       var cursor = "";
       var pages = 0;
       function take(raw) {
-        var id = raw && (typeof raw.id === "string" ? raw.id : widText(raw.id));
+        var id = rawId(raw);
         if (!id || seen[id] || !countsAsUnread(raw) || stampOf(raw) > until) return;
         seen[id] = true;
         list.push({ id: id, at: stampOf(raw) });
       }
       function pick() {
-        list.sort(function (a, b) { return b.at - a.at; });
-        var row = list[Math.min(count, list.length) - 1];
-        return row ? { id: row.id, at: row.at, count: Math.min(count, list.length) } : null;
+        var found = list.slice(0, count);
+        if (!found.length) return null;
+        // Leaves out the old time of a message that arrived late.
+        var before = list.slice(count, count + 9).map(function (row) { return row.at; });
+        var ends = found.slice(-Math.min(5, Math.ceil(found.length / 2))).map(function (row) { return row.at; });
+        var limit = before.length > 2 ? middle(before) : middle(ends) - 86400000;
+        var times = found.map(function (row) { return row.at; }).filter(function (at) { return at >= limit; });
+        var last = found[found.length - 1];
+        return { id: last.id, at: times.length ? Math.min.apply(null, times) : last.at, count: found.length };
       }
       function page() {
         if (openId !== chatId || root.__whatrustLocked) return Promise.resolve(null);
         var args = { count: 100 };
         if (cursor) { args.direction = "before"; args.id = cursor; }
         return withTimeout(Promise.resolve().then(function () { return root.WPP.chat.getMessages(chatId, args); }), PAGE_WAIT_MS).then(function (result) {
-          var oldest = null;
-          (result.value || []).forEach(function (raw) {
-            take(raw);
-            if (stampOf(raw) && (!oldest || stampOf(raw) < stampOf(oldest))) oldest = raw;
-          });
-          var next = oldest && (typeof oldest.id === "string" ? oldest.id : widText(oldest.id));
-          if (list.length >= count || !next || next === cursor || ++pages >= 40) return pick();
-          cursor = next;
+          var end = oldestEnd(result.value);
+          end.rows.slice().reverse().forEach(take);
+          if (list.length >= count || historyStep(cursor, visited, end.id, false) !== "next" || ++pages >= 40) return pick();
+          cursor = end.id;
+          visited[cursor] = true;
           return page();
         });
       }
@@ -1724,6 +1750,9 @@
       if (!first) return;
       line.start = first.at;
       line.first = first.id;
+      // WhatsApp counts a few entries it keeps no message for. A larger gap
+      // means the rest of the history is not on this computer.
+      line.short = first.count < drop.count * 0.8;
       if (missed === line) paintAll();
     });
     // Leaves WhatsApp a moment to draw its own first.
@@ -1734,13 +1763,13 @@
   }
 
   function summarizeOwnLine(line) {
-    if (line.start) { summarizeMissed(line.start); return; }
+    if (line.start) { summarizeMissed(line.start, false, line.short); return; }
     paintCard(L("Lendo as mensagens…", "Reading messages…"), [{ label: L("Cancelar", "Cancel"), fn: hideCard }], true);
     var shown = live;
     line.ready.then(function () {
       // Cancelled, or another summary was started meanwhile.
       if (missed !== line || shown !== live || !shown && (!card || card.style.display === "none")) return;
-      if (line.start) summarizeMissed(line.start);
+      if (line.start) summarizeMissed(line.start, false, line.short);
       else paintCard(explain("empty"), [{ label: L("Fechar", "Close"), fn: hideCard }], true);
     });
   }
@@ -1894,7 +1923,7 @@
     paintCard(plainSummary(entry), [{ label: L("Fechar", "Close"), fn: hideCard }]);
   }
 
-  function summarizeMissed(from, again) {
+  function summarizeMissed(from, again, short) {
     var chat = activeChat();
     if (!chat || !from) return;
     var saved = entries.filter(function (entry) {
@@ -1903,7 +1932,7 @@
     var newest = Math.max(stampOf(rawChat(chat.id)), messageTimes().__latest || 0);
     if (saved && !again && !inflight && newest && newest <= saved.window_end_ms) { reveal(saved); return; }
     toChatEnd(chat.id).then(function () {
-      if (sameChat(chat)) begin("unread", { start: from, inline: true });
+      if (sameChat(chat)) begin("unread", { start: from, inline: true, short: short });
     });
   }
 
@@ -2056,7 +2085,7 @@
     var seen = Object.create(null);
     var all = [];
     var cursor = "";
-    var cursorAt = Infinity;
+    var visited = Object.create(null);
     var pages = 0;
     var chars = 0;
     var reached = false;
@@ -2065,9 +2094,7 @@
     function take(raw) {
       noteSender(raw);
       var at = stampOf(raw);
-      if (at && at < start) reached = true;
-      var rawId = raw && (typeof raw.id === "string" ? raw.id : widText(raw.id));
-      var token = messageToken(rawId || "");
+      var token = messageToken(rawId(raw));
       if (token && at >= start && at <= end && at > latestAt) {
         latestAt = at;
         latestToken = token;
@@ -2095,7 +2122,7 @@
         oldest = all.reduce(function (min, msg) { return Math.min(min, msg.at); }, Infinity);
       }
       addLoaded(oldest);
-      return { messages: all, partial: incomplete, anchor: latestToken };
+      return { messages: all, partial: incomplete, anchor: latestToken, pages: pages };
     }
     function step() {
       if (!currentRunValid(runId)) return Promise.resolve({ messages: [], partial: true });
@@ -2115,26 +2142,18 @@
           crumb("summary: history timed out");
           return pack(true);
         }
-        var batch = (result.value || []).slice().sort(function (a, b) { return stampOf(b) - stampOf(a); });
-        if (!batch.length) return pack(false);
-        var oldestId = "";
-        var oldestAt = Infinity;
-        for (var i = 0; i < batch.length; i++) {
-          var raw = batch[i];
-          var at = stampOf(raw);
-          var id = typeof raw.id === "string" ? raw.id : widText(raw.id);
-          if (id && at && at < oldestAt) {
-            oldestAt = at;
-            oldestId = id;
-          }
-          take(raw);
+        var end = oldestEnd(result.value);
+        if (!end.rows.length) return pack(false);
+        reached = end.at < start;
+        for (var i = end.rows.length - 1; i >= 0; i--) {
+          take(end.rows[i]);
           if (all.length >= MAX_MESSAGES || chars >= MAX_CHARS) break;
         }
-        var move = historyStep(cursor, cursorAt, oldestId, oldestAt, reached);
+        var move = historyStep(cursor, visited, end.id, reached);
         if (move === "stall") { crumb("summary: history pagination stalled"); return pack(true); }
         if (move !== "next") return pack(false);
-        cursor = oldestId;
-        cursorAt = oldestAt;
+        cursor = end.id;
+        visited[cursor] = true;
         return step();
       });
     }
@@ -2288,8 +2307,8 @@
         var preparing = tokenBudget ? fitTokenTranscript(messages, bounds.start, bounds.end, offset) : Promise.resolve(buildTranscript(messages, bounds.start, bounds.end, Math.min(MAX_CHARS, Number(transcriptBytes) || 20480), offset));
         return preparing.then(function (built) {
         if (!currentRunValid(runId)) return finish(runId, null);
-        crumb("summary: messages=" + messages.length + " kept=" + built.count + " bytes=" + utf8Bytes(built.text) + (tokenBudget ? " token_budget=" + Number(tokenBudget) : " byte_budget=" + (Number(transcriptBytes) || 20480)) + " trimmed=" + built.sampled + " history_partial=" + !!(result && result.partial));
-        var historyPartial = !!(result && result.partial);
+        crumb("summary: messages=" + messages.length + " kept=" + built.count + " bytes=" + utf8Bytes(built.text) + (tokenBudget ? " token_budget=" + Number(tokenBudget) : " byte_budget=" + (Number(transcriptBytes) || 20480)) + " trimmed=" + built.sampled + " history_partial=" + !!(result && result.partial) + " pages=" + (result && result.pages || 0));
+        var historyPartial = !!(result && result.partial) || !!(options && options.short);
         var contextPartial = built.sampled;
         var partialReason = historyPartial && contextPartial ? "both" : historyPartial ? "history" : contextPartial ? "context" : null;
         if (historyPartial) built.sampled = true;

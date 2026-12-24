@@ -192,13 +192,18 @@ for (let n = 0; n < 501; n++) onlyVideos.push({ id: "v" + n, at: n, kind: "video
 const keptVideos = api.newestNotes(onlyVideos);
 assert(keptVideos.length === 500 && keptVideos[0].id === "v1" && keptVideos[499].id === "v500", "videos alone still keep the newest 500");
 
-assert(api.historyStep("", Infinity, "m2", 50, false) === "next", "the first history page moves backward");
-assert(api.historyStep("m2", 50, "m1", 40, false) === "next", "an older page is progress");
-assert(api.historyStep("m2", 50, "m1", 50, false) === "next", "the same second still moves when the id does");
-assert(api.historyStep("m2", 50, "m2", 40, false) === "done", "the same page is the end of the history");
-assert(api.historyStep("m2", 50, "", 40, false) === "done", "a page with no id is the end of the history");
-assert(api.historyStep("m2", 50, "m1", 10, true) === "done", "a message before the window ends the scan");
-assert(api.historyStep("m2", 50, "m9", 80, false) === "stall", "a page that jumps forward is not progress");
+assert(api.historyStep("", {}, "m2", false) === "next", "the first history page moves backward");
+assert(api.historyStep("m2", { m2: true }, "m1", false) === "next", "an older page is progress");
+assert(api.historyStep("m2", { m2: true }, "m2", false) === "done", "the same page is the end of the history");
+assert(api.historyStep("m2", { m2: true }, "", false) === "done", "a page with no id is the end of the history");
+assert(api.historyStep("m2", { m2: true }, "m1", true) === "done", "a page before the window ends the scan");
+assert(api.historyStep("m1", { m2: true, m1: true }, "m2", false) === "stall", "a page seen before is not progress");
+const paged = Array.from({ length: 20 }, (_, n) => ({ id: "m" + n, t: 1000 + n }));
+paged[12].t = 1;
+assert(api.oldestEnd(paged).id === "m0" && api.oldestEnd(paged).at === 1002000, "a late message does not become the older end");
+assert(api.oldestEnd(paged.slice().reverse()).id === "m0", "a page listed newest first has the same older end");
+assert(api.oldestEnd([{ id: "new", t: 5 }, { id: "old", t: 4 }]).id === "old", "two messages are ordered by time");
+assert(api.oldestEnd([]).id === "", "an empty page has no end");
 assert(api.normalizeChatId("false_1555@c.us_ABCDEF") === "1555@c.us", "a message row still names its chat");
 assert(api.describeChat({ id: { toString() { return "1555@c.us"; } }, formattedTitle: "Ada" }).id === "1555@c.us", "a chat id that only prints as text is kept");
 const throwing = { id: "1555@g.us" };
