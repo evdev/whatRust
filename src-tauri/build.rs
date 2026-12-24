@@ -88,6 +88,7 @@ fn main() {
             "switcher_accounts",
             "switch_account",
             "reload_account_page",
+            "whatsapp_reachable",
             "report_sync_status",
             "gap_recovery_report",
             "close_video_popout",

@@ -1,6 +1,7 @@
 //! Connection status reported by each open WhatsApp account.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tauri::{AppHandle, Manager};
@@ -293,15 +294,58 @@ pub fn report_sync_status(
         });
         refresh_tray(&app);
     }
+    if status == SyncStatus::Offline {
+        keep_offline_pages_awake(app);
+    }
     Ok(())
+}
+
+/// The web engine can freeze the timers of a hidden page for an hour or more,
+/// and with them the page's own wait before it reconnects. Run its check once a
+/// minute for as long as an account is offline.
+fn keep_offline_pages_awake(app: AppHandle) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    tauri::async_runtime::spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+            let labels = {
+                let state = app.state::<SyncHealth>();
+                let mut accounts = crate::lock::guard(&state.0);
+                accounts.retain(|label, _| app.get_webview(label).is_some());
+                let labels = offline_labels(&accounts);
+                if labels.is_empty() {
+                    // Under the lock, so a report that arrives now starts a new loop.
+                    RUNNING.store(false, Ordering::SeqCst);
+                    return;
+                }
+                labels
+            };
+            for label in labels {
+                if let Some(view) = app.get_webview(&label) {
+                    let _ = view.eval("window.__wrSyncRefresh?.()");
+                }
+            }
+        }
+    });
+}
+
+fn offline_labels(accounts: &HashMap<String, SyncStatus>) -> Vec<String> {
+    accounts
+        .iter()
+        .filter(|(_, status)| **status == SyncStatus::Offline)
+        .map(|(label, _)| label.clone())
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::SyncStatus::*;
     use super::{
-        apply_report, forget_label, highest_status, prepare_report, wait_for_submission,
-        RecoveredChat,
+        apply_report, forget_label, highest_status, offline_labels, prepare_report,
+        wait_for_submission, RecoveredChat,
     };
     use std::collections::HashMap;
 
@@ -314,6 +358,15 @@ mod tests {
             latest_at: at,
             count_only: false,
         }
+    }
+
+    #[test]
+    fn only_offline_accounts_are_kept_awake() {
+        let accounts = HashMap::from([
+            ("wa-one".to_string(), Stale),
+            ("wa-two".to_string(), Offline),
+        ]);
+        assert_eq!(offline_labels(&accounts), ["wa-two"]);
     }
 
     #[test]

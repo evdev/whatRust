@@ -563,3 +563,97 @@ test("a momentary socket dip hours after a pause raises no warning in the page",
   clock += 13_000; check();
   assert.match(lines[0], /shown \(offline\)/, "a lasting drop still warns");
 });
+
+// A mounted page with a clock, whose socket can be taken down.
+function reconnectPage(session = {}) {
+  let clock = 1_000_000;
+  const lines = [], listeners = {}, wpp = liveSocket(), page = { reachable: true, reloads: 0, nodes: [], asked: 0 };
+  const node = () => ({ style: {}, setAttribute() {}, addEventListener() {}, appendChild() {} });
+  const target = {
+    Object, String, Promise, Number, WeakMap, WeakSet, Set, Math, Reflect, Proxy, Date: { now: () => clock },
+    location: { origin: "https://web.whatsapp.com" }, WPP: wpp, setTimeout: () => 1, setInterval: () => 1,
+    addEventListener(type, fn) { (listeners[type] ||= []).push(fn); },
+    navigator: { onLine: true, mediaDevices: { getUserMedia: async () => page.stream } },
+    sessionStorage: { getItem: (key) => session[key] ?? null, setItem: (key, value) => { session[key] = value; }, removeItem: (key) => { delete session[key]; } },
+    document: { visibilityState: "hidden", documentElement: node(), createElement: node, addEventListener() {},
+      getElementById: (id) => (id === "pane-side" ? {} : null), querySelector: () => null,
+      querySelectorAll: (selector) => (selector.startsWith("audio") ? page.nodes : []) },
+    __whatrustRecoverConnection: () => { page.reloads++; },
+    __TAURI__: { core: { invoke: async (name, args) => {
+      if (name === "whatsapp_reachable") { page.asked++; return page.reachable; }
+      if (args?.msg) lines.push(args.msg);
+    } } },
+  };
+  target.window = target;
+  vm.runInNewContext(source, target, { filename: "sync-status.js" });
+  return Object.assign(page, { target, lines, session, listeners, socket: wpp.whatsapp.Socket, wpp,
+    async run(minutes, step = 30_000) {
+      for (let left = minutes * 60_000; left > 0; left -= step) { clock += step; target.__wrSyncRefresh(); await setImmediate(); }
+    } });
+}
+
+test("a session that stays down reconnects by itself, and waits longer each time", async () => {
+  const page = reconnectPage();
+  await page.run(60);
+  assert.equal(page.reloads, 0, "a live session is left alone");
+  page.socket.state = 2;
+  await page.run(5); assert.equal(page.reloads, 0);
+  await page.run(1); assert.equal(page.reloads, 1);
+  assert.match(page.lines.at(-1), /reconnecting after 300s offline, attempt 1/);
+  const next = reconnectPage(page.session);
+  next.socket.state = 2;
+  await next.run(14); assert.equal(next.reloads, 0);
+  await next.run(2); assert.equal(next.reloads, 1);
+  const cured = reconnectPage(page.session);
+  await cured.run(5);
+  assert.equal(cured.session["whatrust.autoReconnects"], "2", "a brief connection does not count");
+  await cured.run(6);
+  assert.deepEqual(cured.session, {}, "a working session forgets the attempts");
+});
+
+test("a frozen page still reconnects once it is checked again", async () => {
+  const page = reconnectPage();
+  page.socket.state = 2;
+  await page.run(1);
+  await page.run(100, 100 * 60_000); assert.equal(page.reloads, 0, "WhatsApp gets a minute first");
+  await page.run(1.5); assert.equal(page.reloads, 1);
+});
+
+test("no reload without a network, during a handshake, or when WhatsApp is open elsewhere", async () => {
+  const cut = reconnectPage(); cut.reachable = false; cut.socket.state = 2;
+  await cut.run(30); assert.equal(cut.reloads, 0);
+  assert.ok(cut.asked > 5 && cut.asked < 30, `asked about once a minute, not ${cut.asked} times`);
+  cut.reachable = true; await cut.run(2); assert.equal(cut.reloads, 1);
+  for (const state of [3, 4]) {
+    const page = reconnectPage(); page.socket.state = state;
+    await page.run(120); assert.equal(page.reloads, 0);
+  }
+  const offline = reconnectPage(); offline.socket.state = 2; offline.target.navigator.onLine = false;
+  await offline.run(120); assert.equal(offline.reloads, 0);
+});
+
+test("a reload never interrupts what the user is doing", async () => {
+  const live = { getTracks: () => [{ readyState: "live" }] };
+  const cases = {
+    lock: (page) => { page.target.__whatrustLocked = true; return () => { page.target.__whatrustLocked = false; }; },
+    call: (page) => { page.wpp.whatsapp.CallStore = { activeCall: {} }; return () => { page.wpp.whatsapp.CallStore = {}; }; },
+    video: (page) => { page.target.__wrVideoPopoutOpen = () => true; return () => { page.target.__wrVideoPopoutOpen = () => false; }; },
+    draft: (page) => { page.nodes = [{ textContent: "half a reply" }]; return () => { page.nodes = [{ textContent: "" }]; }; },
+    voice: (page) => { page.target.document.querySelector = (selector) => (/audio-pause/.test(selector) ? {} : null);
+      return () => { page.target.document.querySelector = () => null; }; },
+    detached: (page) => { let on = true; page.target.__wrMediaInterruption = { voicePlaying: () => on }; return () => { on = false; }; },
+    playback: (page) => { page.nodes = [{ paused: false }]; return () => { page.nodes = [{ paused: true }]; }; },
+    microphone: (page) => { page.stream = live; page.target.navigator.mediaDevices.getUserMedia(); return () => { live.getTracks = () => [{ readyState: "ended" }]; }; },
+  };
+  for (const [name, start] of Object.entries(cases)) {
+    const page = reconnectPage(), stop = start(page);
+    page.socket.state = 2;
+    await page.run(60); assert.equal(page.reloads, 0, name);
+    stop();
+    await page.run(2); assert.equal(page.reloads, 1, `${name} ended`);
+  }
+  const typing = reconnectPage(); typing.socket.state = 2;
+  for (let i = 0; i < 20; i++) { await typing.run(1); typing.listeners.keydown.forEach((fn) => fn()); }
+  assert.equal(typing.reloads, 0);
+  await typing.run(3); assert.equal(typing.reloads, 1);
+});

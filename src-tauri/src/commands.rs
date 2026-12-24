@@ -1269,6 +1269,25 @@ pub fn reload_account_page(window: tauri::Webview, app: tauri::AppHandle) -> Res
     window.reload().map_err(|e| e.to_string())
 }
 
+/// Whether WhatsApp's site answers. The page asks before it reloads itself after
+/// a long disconnection: its own requests can hang when the web engine's network
+/// process is what broke, and a reload without a network leaves a blank page.
+#[tauri::command]
+pub async fn whatsapp_reachable(window: tauri::Webview) -> Result<bool, String> {
+    crate::integration::remote(&window)?;
+    tauri::async_runtime::spawn_blocking(|| site_answers("https://web.whatsapp.com/"))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+fn site_answers(url: &str) -> bool {
+    let Ok(client) = crate::llm::client_for(url, std::time::Duration::from_secs(10)) else {
+        return false;
+    };
+    // Any status is an answer; only a failed connection is not.
+    !matches!(client.head(url).call(), Err(ureq::Error::Transport(_)))
+}
+
 /// Zoom shortcuts from the WhatsApp page (Ctrl/Cmd +/-/0, Ctrl+wheel): step the
 /// shared display zoom, persist it and apply it to every account webview. The
 /// page only names the action; the new level is computed from the saved value,
@@ -1944,6 +1963,21 @@ pub fn reset_app_lock(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_site_answers_with_any_status_but_not_without_a_server() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");
+        });
+        assert!(super::site_answers(&url));
+        server.join().unwrap();
+        assert!(!super::site_answers(&url));
+    }
+
     #[test]
     fn failed_backup_settings_save_restores_accounts_without_reusing_ids() {
         let dir = tempfile::tempdir().unwrap();

@@ -19,6 +19,7 @@
     "allow-switcher-accounts",
     "allow-switch-account",
     "allow-reload-account-page",
+    "allow-whatsapp-reachable",
     "allow-report-sync-status",
     "allow-gap-recovery-report",
     "allow-close-video-popout",
