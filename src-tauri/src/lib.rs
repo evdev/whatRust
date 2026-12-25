@@ -318,6 +318,7 @@ pub fn run() {
             sync_status::report_sync_status,
             sync_status::gap_recovery_report,
             window::close_video_popout,
+            window::open_video_popout,
             window::load_pdf_preview,
             media_interruption::media_interruption_event,
             commands::zoom_step,

@@ -1,4 +1,5 @@
-// Render WhatsApp's message-video floater in a separate whatRust window.
+// Render WhatsApp's message-video floater in a separate whatRust window. The
+// news reader plays its videos in the same window.
 (() => {
   "use strict";
   if (location.origin !== "https://web.whatsapp.com") return;
@@ -16,7 +17,78 @@
     window.__wrMediaInterruption?.popoutClosed();
     entry.observer.disconnect();
     clearTimeout(entry.mountTimer);
+    dropOwn(entry);
     return true;
+  }
+
+  // A video of the news reader, which WhatsApp's player knows nothing about.
+  function dropOwn(entry) {
+    const own = entry.own;
+    if (!own) return;
+    entry.own = null;
+    try { own.video.pause(); own.video.remove(); } catch (_) { /* the window is gone */ }
+    URL.revokeObjectURL(own.url);
+  }
+
+  const ownController = { closePiP() {} };
+
+  /* Play a video file in the pop-out window, replacing the one that is there.
+   * Resolves to false when no window could be opened. */
+  let retry;
+  window.__wrVideoPopoutPlay = async (blob, state) => {
+    if (playOwn(blob, state)) return true;
+    if (window.__whatrustLocked) return false;
+    // The engine blocks a window that no click asked for, and its own picture
+    // in picture button doesn't count as one. Rust can run the script instead.
+    return new Promise((resolve) => {
+      const finish = (opened) => { clearTimeout(timer); retry = undefined; resolve(opened); };
+      const timer = setTimeout(finish, 3_000, false);
+      retry?.(false);
+      retry = (run) => finish(run && playOwn(blob, state));
+      window.__TAURI__?.core?.invoke("open_video_popout").catch(() => finish(false));
+    });
+  };
+  window.__wrVideoPopoutRetry = () => retry?.(true);
+
+  function playOwn(blob, { time = 0, rate = 1, volume = 1, muted = false, paused = false } = {}) {
+    if (window.__whatrustLocked) return false;
+    if (active?.window.closed) window.__wrVideoPopoutClosed(active.id);
+    const entry = active || openWindow(ownController);
+    if (!entry) return false;
+    active = entry;
+    const previous = entry.accepted && !entry.own ? entry.controller : null;
+    dropOwn(entry);
+    const url = URL.createObjectURL(blob);
+    const video = entry.window.document.createElement("video");
+    Object.assign(entry, { controller: ownController, accepted: true, playback: null, handoff: null, own: { url, video } });
+    video.controls = true;
+    video.disablePictureInPicture = true;
+    video.playsInline = true;
+    // Above WhatsApp's player until React has removed that one.
+    video.style.zIndex = "1";
+    video.addEventListener("loadedmetadata", () => {
+      if (time > 0) video.currentTime = time;
+      video.playbackRate = rate;
+      if (!paused) video.play()?.catch?.(() => {});
+    }, { once: true });
+    video.volume = volume;
+    video.muted = muted;
+    video.src = url;
+    entry.host.prepend(video);
+    try { previous?.closePiP(); } catch (_) { /* its player is already gone */ }
+    entry.window.focus();
+    return true;
+  }
+
+  // WhatsApp's player takes over a window that shows a news reader video.
+  function handOver(entry, controller) {
+    entry.mounted = false;
+    entry.accepted = false;
+    entry.controller = controller;
+    dropOwn(entry);
+    clearTimeout(entry.mountTimer);
+    entry.mountTimer = setTimeout(() => entry.abandon(true), 15_000);
+    return entry;
   }
 
   window.__wrVideoPopoutOpen = () => !!active;
@@ -123,6 +195,7 @@
         try { if (stopPlayback && entry.accepted) entry.controller.closePiP(); }
         finally { closeWindow(id); }
       };
+      entry.abandon = abandon;
       entry.observer = new MutationObserver(() => {
         applyPrivacy();
         if (host.childElementCount) {
@@ -174,7 +247,7 @@
       controller.openPiP = function (...args) {
         if (window.__whatrustLocked) return false;
         if (active?.window.closed) window.__wrVideoPopoutClosed(active.id);
-        const entry = active ? undefined : openWindow(controller);
+        const entry = !active ? openWindow(controller) : active.own ? handOver(active, controller) : undefined;
         if (entry) active = entry;
         const destination = active;
         const previousHandoff = destination?.handoff;
@@ -216,7 +289,7 @@
         const entry = active;
         const originalRef = props.onRefSet;
         const onRefSet = useCallback((player) => {
-          if (entry && active === entry) {
+          if (entry && active === entry && !entry.own) {
             entry.playback = typeof player?.play === "function" && typeof player?.pause === "function" ? player : null;
           }
           originalRef?.(player);

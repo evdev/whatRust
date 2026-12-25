@@ -379,6 +379,24 @@ test("a video WhatsApp already has shows its first frame, and nothing is downloa
   [...ui().querySelectorAll(".row")][0].querySelector(".open").click(); await until(() => ui().querySelector("article .pic img") && ui().querySelector("article .pic img").naturalWidth === 320, "story page"); check(ui().querySelector("article .pic button.badge"), "play button"); clearInterval(slow);
 `));
 
+test("a playing video pops out into the app's own window, also from the engine's button", options, () => run(`
+  const popped = []; let opens = true; window.__wrVideoPopoutPlay = async (blob, state) => { popped.push({ blob, ...state }); return opens; };
+  WPP.chat.downloadMedia = async () => new Blob(["film"], { type: "video/webm" });
+  models[NEWS].history = [message(NEWS, 5, "", { type: "video", caption: "Film" })]; models[NEWS].unreadCount = 1;
+  ${tagged}
+  ui().querySelector(".row .open").click(); await until(() => ui().querySelector("article .pic button.badge"), "story page");
+  check(!byLabel("Open in separate window"), "pop-out offered before playing");
+  ui().querySelector("article .pic button.badge").click(); await until(() => ui().querySelector("article video"), "player");
+  const player = ui().querySelector("article video"); let playing = true;
+  Object.defineProperty(player, "paused", { get: () => !playing }); player.pause = () => { playing = false; }; player.volume = 0.4; player.playbackRate = 1.5;
+  byLabel("Open in separate window").click(); await wait();
+  check(popped.length === 1 && popped[0].blob.size === 4 && popped[0].volume === 0.4 && popped[0].rate === 1.5 && popped[0].paused === false && !playing, "button: " + JSON.stringify(popped));
+  playing = true; player.dispatchEvent(new Event("enterpictureinpicture")); await wait(); check(popped.length === 2 && popped[1].paused === false && !playing, "engine button");
+  playing = true; const modes = []; player.webkitSetPresentationMode = mode => { modes.push(mode); player.webkitPresentationMode = mode; player.dispatchEvent(new Event("webkitpresentationmodechanged")); };
+  player.webkitSetPresentationMode("picture-in-picture"); await wait(); check(popped.length === 3 && modes.join() === "picture-in-picture,inline" && !playing, "Safari button: " + modes);
+  playing = true; opens = false; byLabel("Open in separate window").click(); await wait(); check(playing, "stopped although no window opened");
+`));
+
 test("with the setting on, videos of a modest size are downloaded for their first frame", options, () => run(`
   const tiny = document.createElement("canvas"); tiny.width = tiny.height = 24; const small = tiny.toDataURL("image/jpeg").split(",")[1], bytes = Uint8Array.from(atob("GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAALDEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHYTbuMU6uEElTDZ1OsggEfTbuMU6uEHFO7a1OsggKt7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjAuMTYuMTAwV0GNTGF2ZjYwLjE2LjEwMESJiEB5AAAAAAAAFlSua8KuAQAAAAAAADnXgQFzxYiRc3YLPKTMY5yBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhAX14QDgirCCAUC6gbSagQISVMNn/HNzoGPAgGfImkWjh0VOQ09ERVJEh41MYXZmNjAuMTYuMTAwc3PWY8CLY8WIkXN2CzykzGNnyKFFo4dFTkNPREVSRIeUTGF2YzYwLjMxLjEwMiBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjQwMDAwMDAwMAAfQ7Z1QQfngQCjQKSBAACA0A8AnQEqQAG0AABHCIWFiIWEiAICAnWqA/gD+gIGtqT3BoFkn2vbmyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eycuAP79bvP/45k3MMT/jm3/8WE8DijI//FRAKOdgQBkALECAAEQEAAYABhYL/QACIAEM1+tck+VgACjnYEAyACxAgABEBAAGAAYWC/0AAiABDNfrXJPlYAAo52BASwAsQIAARAQABgAGFgv9AAIgAQzX61yT5WAABxTu2uRu4+zgQC3iveBAfGCAaDwgQM="), letter => letter.charCodeAt(0));
   const film = (n, name, size, more = {}) => message(NEWS, n, small, { type: "video", caption: name, size, mediaData: { mimetype: "video/webm", filehash: name }, ...more }), downloaded = [];

@@ -622,7 +622,8 @@
     newest: "M7 4v16M3 16l4 4 4-4M14 6h7M14 12h5M14 18h3", oldest: "M7 20V4M3 8l4-4 4 4M14 6h3M14 12h5M14 18h7",
     expanded: "M4 4h16v8H4zM4 16h16M4 20h11", titles: "M4 6h16M4 12h16M4 18h16", magazine: "M4 5h5v5H4zM13 6h7M13 9h5M4 14h5v5H4zM13 15h7M13 18h5", cards: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
     bubble: "M5 5h14v10H10l-5 4z", news: "M4 5h13v14H6a2 2 0 0 1-2-2zM17 9h3v8a2 2 0 0 1-2 2M7 9h7M7 12h7M7 15h4", more: "M12 5v.01M12 12v.01M12 19v.01",
-    search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20", play: "M8 5l11 7-11 7z", close: "M6 6l12 12M18 6L6 18"
+    search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20", play: "M8 5l11 7-11 7z", close: "M6 6l12 12M18 6L6 18",
+    pop: "M14 4h6v6M20 4l-8 8M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"
   };
   function icon(name, size) {
     const ns = "http://www.w3.org/2000/svg", svg = doc.createElementNS(ns, "svg"), path = doc.createElementNS(ns, "path");
@@ -692,6 +693,8 @@ h2{margin:18px 12px 6px;font-size:14px;font-weight:600;color:var(--dim)}
 article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{margin:8px 0 10px;font-size:29px;line-height:1.2;font-weight:700;letter-spacing:-.01em;color:var(--fg);text-wrap:balance;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
 .meta{font-size:14px;color:var(--dim);margin-bottom:16px}.acts{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px}
 .story .pic,.expanded .pic{width:100%;min-height:180px;border-radius:12px;margin-bottom:22px}.story .pic img,.expanded .pic img{position:static;height:auto;max-height:70vh;object-fit:contain}.story .pic .badge,.expanded .pic .badge{position:absolute;width:60px;height:60px;inset:0;margin:auto}.story .pic video,.story .pic audio,.expanded .pic video,.expanded .pic audio{width:100%;max-height:70vh}.story .pic.sound,.expanded .pic.sound{min-height:72px}
+/* Clear of the engines' own buttons in the corners. */
+.pic .pop{position:absolute;z-index:1;top:8px;inset-inline-end:60px;width:36px;height:36px;border-radius:50%;background:#0009;color:#fff;display:flex;align-items:center;justify-content:center;opacity:0;transition:opacity .15s}.pic:hover .pop,.pic .pop:focus-visible{opacity:1}
 .text p{margin:0 0 16px;font-size:17px;line-height:1.6;color:var(--body);overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}.text a,.linkcard small{color:var(--link)}.text code{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.92em}
 .linkcard{display:block;width:100%;border-radius:12px;background:var(--up);padding:14px 16px;margin:4px 0 20px}.linkcard b{display:block;font-weight:600;overflow-wrap:anywhere}.linkcard small{font-size:14px;overflow-wrap:anywhere}
 .menu{position:absolute;top:58px;right:16px;width:300px;padding:8px;border-radius:14px;background:var(--pane);border:1px solid var(--line);box-shadow:0 8px 28px #0006;z-index:3}.menu button{display:flex;align-items:center;gap:12px;width:100%;min-height:44px;padding:8px 14px;border-radius:8px;font-size:14px}.menu button:hover{background:var(--hov)}.menu span{flex:1}.sw{width:36px;height:20px;border-radius:10px;background:var(--dim);position:relative;flex:none}.sw::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff}.sw.on{background:var(--ac)}.sw.on::after{left:18px}
@@ -1644,9 +1647,36 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
         keepPicture("play " + item.id, url);
         const player = el(tag, { controls: true, src: url });
         box.replaceChildren(player);
+        if (tag === "video") poppable(box, player, blob);
         player.play().catch(() => {});
       } catch (_) { play.disabled = false; toast(L("Este arquivo não está mais disponível. Tente na conversa.", "This file is not available here. Try it in chat view.")); }
     });
+  }
+
+  /* The app's own pop-out window can go anywhere on any screen, and opens where
+   * the last one was left. The engine's picture in picture snaps to a corner,
+   * so its button in the video controls opens our window too. */
+  function poppable(box, player, blob) {
+    const state = () => ({ time: player.currentTime || 0, rate: player.playbackRate, volume: player.volume, muted: player.muted, paused: player.paused });
+    const popOut = async now => {
+      let opened = false;
+      try { opened = !!root.__wrVideoPopoutPlay && await root.__wrVideoPopoutPlay(blob, now); } catch (_) {}
+      log("video popout ok=" + opened);
+      if (opened) player.pause();
+      else toast(L("Não foi possível abrir a janela do vídeo.", "Could not open the video window."));
+    };
+    player.addEventListener("webkitpresentationmodechanged", () => {
+      if (player.webkitPresentationMode !== "picture-in-picture") return;
+      const now = state();
+      player.webkitSetPresentationMode("inline");
+      popOut(now);
+    });
+    player.addEventListener("enterpictureinpicture", () => {
+      const now = state();
+      if (doc.pictureInPictureElement) doc.exitPictureInPicture().catch(() => {});
+      popOut(now);
+    });
+    box.append(button("pop", L("Abrir em outra janela", "Open in separate window"), () => popOut(state()), icon("pop", 18)));
   }
 
   // ---- Actions -----------------------------------------------------------
