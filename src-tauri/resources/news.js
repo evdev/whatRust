@@ -901,14 +901,32 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   }
   // One video at a time, since each is read into memory whole.
   let frames = Promise.resolve(), frameLogged = false;
+  // Safari's engine loads no video in a hidden page, so those wait for it to show.
+  let framesWaiting = [], hiddenAt = 0;
+  doc.addEventListener("visibilitychange", () => {
+    if (doc.hidden) { hiddenAt = Date.now(); return; }
+    const boxes = framesWaiting;
+    framesWaiting = [];
+    if (view && view.seen) boxes.forEach(box => { if (box.isConnected && view.boxes.has(box)) view.seen.observe(box); });
+  });
   function still(raw, item, box) {
     const at = epoch;
     const work = frames.then(async () => {
+      if (doc.hidden) { framesWaiting.push(box); return ""; }
       if (at !== epoch || !box.isConnected || passedBy(box)) return "";
       if (pictures.has(item.id)) return pictures.get(item.id);
-      const video = await savedVideo(raw) || (mayDownload(raw) && !doc.hidden ? await download(item) : null);
+      const video = await savedVideo(raw) || (mayDownload(raw) ? await download(item) : null);
       if (!video || at !== epoch) return "";
-      const frame = await firstFrame(video);
+      if (doc.hidden) { framesWaiting.push(box); return ""; }
+      const started = Date.now();
+      let frame = null;
+      try { frame = await firstFrame(video); }
+      catch (error) {
+        if (!doc.hidden && hiddenAt < started) throw error;
+        // Hidden partway. If the page is back already, nothing else will ask again.
+        if (doc.hidden) framesWaiting.push(box); else if (view && view.seen && view.boxes.has(box)) view.seen.observe(box);
+        return "";
+      }
       if (!frame || at !== epoch) return "";
       const url = URL.createObjectURL(frame);
       keepPicture(item.id, url);
