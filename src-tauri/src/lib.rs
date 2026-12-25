@@ -77,6 +77,7 @@ mod ui_health;
 mod unread;
 mod update_service;
 mod updater;
+mod video_placement;
 #[cfg_attr(windows, allow(dead_code))]
 mod voice;
 mod voice_ogg;
@@ -745,6 +746,8 @@ pub fn run() {
                 tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit
             ) {
                 media_interruption::shutdown();
+                // A video that is still open is not always closed first.
+                video_placement::save(_app_handle);
             }
             #[cfg(windows)]
             if let tauri::RunEvent::Exit = &_event {

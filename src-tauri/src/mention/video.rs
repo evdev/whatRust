@@ -376,21 +376,22 @@ pub async fn mention_video_popout(
         .run_on_main_thread(move || {
             let result = (|| {
                 lock::require_unlocked(&handle)?;
-                let win = WebviewWindowBuilder::new(
+                let builder = WebviewWindowBuilder::new(
                     &handle,
                     &label,
                     WebviewUrl::App("notification-video.html".into()),
                 )
                 .initialization_script(crate::i18n::init_script())
                 .title(crate::i18n::tr("Vídeo do WhatsApp"))
-                .inner_size(720.0, 480.0)
                 .min_inner_size(300.0, 200.0)
                 .decorations(true)
                 .resizable(true)
+                .visible(false)
                 .on_navigation(integration::local_url)
-                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-                .build()
-                .map_err(|_| ERROR.to_string())?;
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
+                let (builder, opening) = crate::video_placement::restore(&handle, builder);
+                let win = builder.build().map_err(|_| ERROR.to_string())?;
+                crate::video_placement::track(&handle, &win, opening);
                 let closed_app = handle.clone();
                 let closed_label = label.clone();
                 win.on_window_event(move |event| {
@@ -399,7 +400,7 @@ pub async fn mention_video_popout(
                         lock::guard(&popups(&closed_app).video_windows).remove(&closed_label);
                     }
                 });
-                if !lock::is_unlocked(&handle) {
+                if !lock::is_unlocked(&handle) || win.show().is_err() {
                     let _ = win.destroy();
                     return Err(ERROR.into());
                 }
