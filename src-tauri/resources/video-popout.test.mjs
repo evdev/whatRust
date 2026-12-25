@@ -8,7 +8,7 @@ const upsell = readFileSync(new URL("./upsell.js", import.meta.url), "utf8");
 const controllerName = "WAWebPipController";
 const rendererName = "WAWebPipFloatingMsgVideoPlayer.react";
 
-function setup({ popupAllowed = true, allowPlayback = true, failPopupSetup = false } = {}) {
+function setup({ popupAllowed = true, allowPlayback = true, failPopupSetup = false, onInvoke } = {}) {
   const opened = [];
   const invoked = [];
   const video = { controls: false, localName: "video", currentTime: 0, paused: false };
@@ -18,7 +18,18 @@ function setup({ popupAllowed = true, allowPlayback = true, failPopupSetup = fal
   const timers = new Map();
   let timerId = 0;
   let mutates, closed = 0, windowsOpened = 0;
+  const urls = [];
+  const own = () => {
+    const events = new Map();
+    return { localName: "video", style: {}, currentTime: 0, paused: true,
+      addEventListener: (type, listener) => events.set(type, listener),
+      ready: () => events.get("loadedmetadata")(),
+      play() { this.paused = false; }, pause() { this.paused = true; },
+      remove() { host.children = host.children.filter((child) => child !== this); host.childElementCount--; } };
+  };
   const host = {
+    children: [],
+    prepend: (child) => { host.children.unshift(child); host.childElementCount++; },
     childElementCount: 0,
     querySelector: () => host.childElementCount ? video : null,
     querySelectorAll: () => [video],
@@ -36,20 +47,22 @@ function setup({ popupAllowed = true, allowPlayback = true, failPopupSetup = fal
       hasFocus: () => true,
       head: { append: (...nodes) => styles.push(...nodes) },
       body: { replaceChildren: (child) => assert.equal(child, host) },
-      createElement: (name) => name === "div" ? host : {},
+      createElement: (name) => name === "div" ? host : name === "video" ? own() : {},
     },
   };
   const window = {
     __WR_LANG: "en",
-    open(...args) { opened.push(args); return popupAllowed ? popup : null; },
-    __TAURI__: { core: { invoke: async (command, { id }) => invoked.push([command, id]) } },
+    open(...args) { opened.push(args); return window.allowPopup ?? popupAllowed ? popup : null; },
+    __TAURI__: { core: { invoke: async (command, args) => { invoked.push([command, args?.id]); onInvoke?.(command); } } },
   };
   const context = {
     window, location: { origin: "https://web.whatsapp.com" },
     document: { documentElement: {} },
     crypto: { getRandomValues: (bytes) => bytes.fill(++windowsOpened) },
-    setTimeout: (fn) => { const id = ++timerId; timers.set(id, fn); return id; },
+    setTimeout: (fn, _, ...args) => { const id = ++timerId; timers.set(id, () => fn(...args)); return id; },
     clearTimeout: (id) => timers.delete(id),
+    URL: { createObjectURL: () => { urls.push("blob:" + urls.length); return urls.at(-1); },
+      revokeObjectURL: (url) => urls.splice(urls.indexOf(url), 1) },
     MutationObserver: class {
       constructor(callback) { mutates = callback; }
       observe() {}
@@ -83,7 +96,7 @@ function setup({ popupAllowed = true, allowPlayback = true, failPopupSetup = fal
   }
   const loadMetadata = () => listeners.get("loadedmetadata")({ target: video });
   return { popup, window, opened, invoked, video, host, openPiP, render, mount, register, modules, loadMetadata,
-    popupListeners, styles, listeners, closed: () => closed, timeout: () => { for (const [id, fn] of timers) { timers.delete(id); fn(); } } };
+    popupListeners, styles, listeners, urls, closed: () => closed, timeout: () => { for (const [id, fn] of timers) { timers.delete(id); fn(); } } };
 }
 
 test("message video playback renders into one native pop-out and torn-down playback closes it", () => {
@@ -303,4 +316,77 @@ test("a streamed video uses a fresh player in the popup and resumes at the hando
   h.video.currentTime = 19;
   h.loadMetadata();
   assert.equal(h.video.currentTime, 19);
+});
+
+test("a news reader video plays in the same window, from where it was", async () => {
+  const h = setup();
+  assert.equal(await h.window.__wrVideoPopoutPlay({}, { time: 12, rate: 1.5, volume: 0.4, muted: true }), true);
+  assert.match(h.opened[0][0], /^about:blank#whatrust-video-popout-[a-f0-9]{32}$/);
+  const [film] = h.host.children;
+  film.ready();
+  assert.deepEqual([film.currentTime, film.playbackRate, film.volume, film.muted, film.paused], [12, 1.5, 0.4, true, false]);
+  await h.window.__wrVideoPopoutPlay({}, { paused: true });
+  const [next] = h.host.children;
+  next.ready();
+  assert.equal(h.opened.length, 1, "the next video reuses the window");
+  assert.equal(h.host.children.length, 1);
+  assert.equal(film.paused, true);
+  assert.equal(next.paused, true, "a paused video stays paused");
+  assert.equal(h.urls.length, 1);
+  h.window.__wrVideoPopoutClosed(h.opened[0][0].slice(-32));
+  assert.equal(h.urls.length, 0);
+  assert.equal(h.window.__wrVideoPopoutOpen(), false);
+  assert.equal(h.closed(), 0, "WhatsApp's player was not involved");
+});
+
+test("no window for a news reader video while locked or when it is blocked", async () => {
+  const blocked = setup({ popupAllowed: false });
+  const pending = blocked.window.__wrVideoPopoutPlay({});
+  blocked.window.__wrVideoPopoutRetry();
+  assert.equal(await pending, false);
+  const h = setup();
+  h.window.__whatrustLocked = true;
+  assert.equal(await h.window.__wrVideoPopoutPlay({}), false);
+  assert.equal(h.opened.length, 0);
+});
+
+test("WhatsApp and the news reader take the pop-out window over from each other", async () => {
+  const h = setup();
+  h.openPiP();
+  h.mount(1);
+  await h.window.__wrVideoPopoutPlay({});
+  assert.equal(h.closed(), 1, "WhatsApp's playback ends");
+  h.mount(1); // React removes WhatsApp's player; the reader's video stays.
+  assert.equal(h.window.__wrVideoPopoutOpen(), true);
+  const [film] = h.host.children;
+
+  assert.equal(h.openPiP(), true);
+  assert.equal(film.paused, true);
+  assert.equal(h.host.children.length, 0);
+  h.mount(0);
+  assert.equal(h.window.__wrVideoPopoutOpen(), true, "the empty window waits for WhatsApp's player");
+  assert.equal(h.render({}).target, h.host);
+  h.mount(1);
+  assert.equal(h.opened.length, 1);
+  assert.deepEqual(h.invoked, []);
+  h.window.__wrVideoPopoutClosed(h.opened[0][0].slice(-32));
+  assert.equal(h.closed(), 2);
+});
+
+test("Rust runs the script again when the engine blocks a window no click asked for", async () => {
+  const h = setup({ popupAllowed: false, onInvoke: (command) => {
+    assert.equal(command, "open_video_popout");
+    h.window.allowPopup = true;
+    h.window.__wrVideoPopoutRetry();
+  } });
+  assert.equal(await h.window.__wrVideoPopoutPlay({}, { time: 3 }), true);
+  assert.equal(h.opened.length, 2);
+  assert.equal(h.host.children.length, 1);
+  h.window.__wrVideoPopoutRetry();
+  assert.equal(h.opened.length, 2, "one retry only");
+
+  const silent = setup({ popupAllowed: false });
+  const pending = silent.window.__wrVideoPopoutPlay({});
+  silent.timeout();
+  assert.equal(await pending, false);
 });

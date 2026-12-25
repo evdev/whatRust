@@ -1120,6 +1120,17 @@ pub fn close_video_popout(
     Ok(())
 }
 
+/// Let the page open its pop-out window when no click led to it directly.
+/// WebKit blocks `window.open` then, but allows it in a script the app runs.
+#[tauri::command]
+pub fn open_video_popout(window: tauri::Webview, app: AppHandle) -> Result<(), String> {
+    crate::integration::remote(&window)?;
+    crate::lock::require_unlocked(&app)?;
+    window
+        .eval("window.__wrVideoPopoutRetry?.()")
+        .map_err(|err| err.to_string())
+}
+
 fn build_video_popout(
     app: &AppHandle,
     opener_label: &str,
