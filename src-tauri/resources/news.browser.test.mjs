@@ -393,7 +393,9 @@ test("a playing video pops out into the app's own window, also from the engine's
   check(popped.length === 1 && popped[0].blob.size === 4 && popped[0].volume === 0.4 && popped[0].rate === 1.5 && popped[0].paused === false && !playing, "button: " + JSON.stringify(popped));
   playing = true; player.dispatchEvent(new Event("enterpictureinpicture")); await wait(); check(popped.length === 2 && popped[1].paused === false && !playing, "engine button");
   playing = true; const modes = []; player.webkitSetPresentationMode = mode => { modes.push(mode); player.webkitPresentationMode = mode; player.dispatchEvent(new Event("webkitpresentationmodechanged")); };
-  player.webkitSetPresentationMode("picture-in-picture"); await wait(); check(popped.length === 3 && modes.join() === "picture-in-picture,inline" && !playing, "Safari button: " + modes);
+  player.webkitSetPresentationMode("picture-in-picture"); await wait(); check(popped.length === 3 && popped[2].paused === false && !playing, "Safari button");
+  player.dispatchEvent(new Event("enterpictureinpicture")); await wait(); check(popped.length === 3 && modes.join() === "picture-in-picture,inline", "one press popped out twice: " + popped.length + " " + modes);
+  playing = true; player.webkitSetPresentationMode("picture-in-picture"); player.dispatchEvent(new Event("enterpictureinpicture")); await wait(); check(popped.length === 4 && popped[3].paused === false, "second press");
   playing = true; opens = false; byLabel("Open in separate window").click(); await wait(); check(playing, "stopped although no window opened");
 `));
 

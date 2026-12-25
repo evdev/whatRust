@@ -1665,16 +1665,25 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
       if (opened) player.pause();
       else toast(L("Não foi possível abrir a janela do vídeo.", "Could not open the video window."));
     };
+    /* Safari's engine sends both events for one press. The first comes while
+     * its window is still opening and can't be closed yet; by the second, this
+     * player is already paused. */
+    let popped = false;
+    const leave = () => {
+      if (doc.pictureInPictureElement) doc.exitPictureInPicture().catch(() => {});
+      else if (player.webkitPresentationMode === "picture-in-picture") player.webkitSetPresentationMode("inline");
+    };
     player.addEventListener("webkitpresentationmodechanged", () => {
       if (player.webkitPresentationMode !== "picture-in-picture") return;
-      const now = state();
-      player.webkitSetPresentationMode("inline");
-      popOut(now);
+      popped = true;
+      popOut(state());
+      setTimeout(leave, 1500);
     });
     player.addEventListener("enterpictureinpicture", () => {
-      const now = state();
-      if (doc.pictureInPictureElement) doc.exitPictureInPicture().catch(() => {});
-      popOut(now);
+      const now = state(), done = popped;
+      popped = false;
+      leave();
+      if (!done) popOut(now);
     });
     box.append(button("pop", L("Abrir em outra janela", "Open in separate window"), () => popOut(state()), icon("pop", 18)));
   }
