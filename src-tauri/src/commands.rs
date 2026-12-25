@@ -325,6 +325,7 @@ pub fn set_settings(
     crate::mention::push_prefs(&app, &settings);
     crate::window::push_device_icons(&app, settings.show_message_device);
     crate::window::push_message_actions(&app, settings.message_actions);
+    crate::window::push_news_video_frames(&app, settings.news_video_frames);
     Ok(warning)
 }
 
@@ -462,6 +463,7 @@ fn merge_backup(
         "mention_accounts",
         "show_message_device",
         "message_actions",
+        "news_video_frames",
         "auto_star_todos",
         "voice_transcribe",
         "video_transcribe",
@@ -776,6 +778,7 @@ pub async fn import_backup(
         }
         crate::window::push_device_icons(&ui, settings.show_message_device);
         crate::window::push_message_actions(&ui, settings.message_actions);
+        crate::window::push_news_video_frames(&ui, settings.news_video_frames);
         crate::integration::broadcast(&ui);
         crate::tray::rebuild_menu(&ui);
     })

@@ -71,6 +71,8 @@
     "unread chats": "conversas não lidas",
     "Message actions": "Ações de mensagens",
     "Offer chat, dialer, email, and map actions beside WhatsApp menus.": "Mostra ações de conversa, telefone, email e mapa ao lado dos menus do WhatsApp.",
+    "Download videos in news chats for sharp pictures": "Baixar vídeos em chats de notícias para imagens nítidas",
+    "As you scroll, videos up to 16 MB are downloaded to show a sharp first frame. Uses more data. When off, only videos WhatsApp already has look sharp.": "Ao rolar, vídeos de até 16 MB são baixados para mostrar o primeiro quadro nítido. Usa mais dados. Desligado, só os vídeos que o WhatsApp já tem ficam nítidos.",
     "whatRust — Settings": "whatRust — Configurações",
     "whatRust — Locked": "whatRust — Bloqueado",
     "Settings": "Configurações",

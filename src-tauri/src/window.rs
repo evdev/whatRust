@@ -135,6 +135,15 @@ pub(crate) fn push_message_actions(app: &AppHandle, enabled: bool) {
     }
 }
 
+pub(crate) fn push_news_video_frames(app: &AppHandle, enabled: bool) {
+    let script = format!("window.__wrNewsPrefs?.({enabled})");
+    for (label, view) in app.webviews() {
+        if label.starts_with("wa-") {
+            let _ = view.eval(&script);
+        }
+    }
+}
+
 /// WA-JS at document start breaks WhatsApp's login page (the QR never paints).
 /// Run it only after the chat list exists.
 fn wajs_when_ready() -> String {
@@ -334,6 +343,10 @@ macro_rules! account_webview {
             .initialization_script(include_str!("../resources/media-storage-navigation.js"))
             .initialization_script(include_str!("../resources/bookmarks.js"))
             // Chats read as news: stories with their own read marks.
+            .initialization_script(format!(
+                "window.__WR_NEWS_VIDEO_FRAMES={};",
+                crate::settings::load($app).news_video_frames
+            ))
             .initialization_script(include_str!("../resources/news.js"))
             .initialization_script(include_str!("../resources/media-storage.js"))
             .initialization_script(include_str!("../resources/voice.js"))
