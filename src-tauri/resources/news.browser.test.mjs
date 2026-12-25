@@ -359,3 +359,35 @@ test("new stories out of sight are announced, and one click shows them unread", 
   arrive(93, "Three"); await until(() => !pill().hidden && pill().textContent === "1 new story", "pill at the end"); check(!seen("Three"), "already in sight");
   pill().click(); await wait(900); check(seen("Three") && pill().hidden && !at("Three").matches(".read"), "not shown"); check(parseInt(count()) === parseInt(before) + 1, "marked read by the jump " + before + " " + count());
 `));
+
+test("a video WhatsApp already has shows its first frame, and nothing is downloaded for one it does not have", options, () => run(`
+  const tiny = document.createElement("canvas"); tiny.width = tiny.height = 24; tiny.getContext("2d").fillRect(0, 0, 24, 24); const small = tiny.toDataURL("image/jpeg").split(",")[1];
+  // A red video, 320 by 180.
+  const bytes = Uint8Array.from(atob("GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAALDEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHYTbuMU6uEElTDZ1OsggEfTbuMU6uEHFO7a1OsggKt7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjAuMTYuMTAwV0GNTGF2ZjYwLjE2LjEwMESJiEB5AAAAAAAAFlSua8KuAQAAAAAAADnXgQFzxYiRc3YLPKTMY5yBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhAX14QDgirCCAUC6gbSagQISVMNn/HNzoGPAgGfImkWjh0VOQ09ERVJEh41MYXZmNjAuMTYuMTAwc3PWY8CLY8WIkXN2CzykzGNnyKFFo4dFTkNPREVSRIeUTGF2YzYwLjMxLjEwMiBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjQwMDAwMDAwMAAfQ7Z1QQfngQCjQKSBAACA0A8AnQEqQAG0AABHCIWFiIWEiAICAnWqA/gD+gIGtqT3BoFkn2vbmyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eycuAP79bvP/45k3MMT/jm3/8WE8DijI//FRAKOdgQBkALECAAEQEAAYABhYL/QACIAEM1+tck+VgACjnYEAyACxAgABEBAAGAAYWC/0AAiABDNfrXJPlYAAo52BASwAsQIAARAQABgAGFgv9AAIgAQzX61yT5WAABxTu2uRu4+zgQC3iveBAfGCAaDwgQM="), letter => letter.charCodeAt(0));
+  const film = (n, name, mediaData) => message(NEWS, n, small, { type: "video", caption: name, mediaData: { mimetype: "video/webm", ...mediaData } });
+  let downloads = 0; const asked = []; WPP.chat.downloadMedia = async () => { downloads++; throw new Error("no"); };
+  WPP.whatsapp.LruMediaStore = { get: async hash => { asked.push(hash); return hash === "stored" ? bytes.buffer : hash === "broken" ? new ArrayBuffer(50) : undefined; } };
+  models[NEWS].history = [film(5, "Stored", { filehash: "stored" }), film(4, "Broken", { filehash: "broken" }), film(3, "Missing", { filehash: "missing" }), film(2, "Open", { mediaBlob: { forceToBlob: () => new Blob([bytes], { type: "video/webm" }) } })]; models[NEWS].unreadCount = 4;
+  ${tagged}
+  // The page's clock here runs ahead of the video decoder. Keep the two together.
+  const slow = setInterval(() => { for (let n = 0, x = 0; n < 2e7; n++) x += n % 7; }, 20);
+  const pic = name => [...ui().querySelectorAll(".row")].find(item => item.querySelector(".t").textContent === name).querySelector(".pic img");
+  for (const name of ["Stored", "Open"]) await until(() => pic(name) && pic(name).naturalWidth === 320, name, 8000);
+  const canvas = document.createElement("canvas"); canvas.width = canvas.height = 1; const ink = canvas.getContext("2d"); ink.drawImage(pic("Stored"), 0, 0, 1, 1); const [red, green] = ink.getImageData(0, 0, 1, 1).data; check(red > 200 && green < 60, "not the frame: " + red + " " + green);
+  await until(() => asked.includes("broken") && asked.includes("missing"), "asked"); await wait(500);
+  for (const name of ["Broken", "Missing"]) check(pic(name).naturalWidth === 24, name + " lost its picture"); check(!downloads, "downloaded");
+  [...ui().querySelectorAll(".row")][0].querySelector(".open").click(); await until(() => ui().querySelector("article .pic img") && ui().querySelector("article .pic img").naturalWidth === 320, "story page"); check(ui().querySelector("article .pic button.badge"), "play button"); clearInterval(slow);
+`));
+
+test("with the setting on, videos of a modest size are downloaded for their first frame", options, () => run(`
+  const tiny = document.createElement("canvas"); tiny.width = tiny.height = 24; const small = tiny.toDataURL("image/jpeg").split(",")[1], bytes = Uint8Array.from(atob("GkXfo59ChoEBQveBAULygQRC84EIQoKEd2VibUKHgQJChYECGFOAZwEAAAAAAALDEU2bdLpNu4tTq4QVSalmU6yBoU27i1OrhBZUrmtTrIHYTbuMU6uEElTDZ1OsggEfTbuMU6uEHFO7a1OsggKt7AEAAAAAAABZAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVSalmsirXsYMPQkBNgI1MYXZmNjAuMTYuMTAwV0GNTGF2ZjYwLjE2LjEwMESJiEB5AAAAAAAAFlSua8KuAQAAAAAAADnXgQFzxYiRc3YLPKTMY5yBACK1nIN1bmSIgQCGhVZfVlA4g4EBI+ODhAX14QDgirCCAUC6gbSagQISVMNn/HNzoGPAgGfImkWjh0VOQ09ERVJEh41MYXZmNjAuMTYuMTAwc3PWY8CLY8WIkXN2CzykzGNnyKFFo4dFTkNPREVSRIeUTGF2YzYwLjMxLjEwMiBsaWJ2cHhnyKFFo4hEVVJBVElPTkSHkzAwOjAwOjAwLjQwMDAwMDAwMAAfQ7Z1QQfngQCjQKSBAACA0A8AnQEqQAG0AABHCIWFiIWEiAICAnWqA/gD+gIGtqT3BoFkn2vbmyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eyc4eycuAP79bvP/45k3MMT/jm3/8WE8DijI//FRAKOdgQBkALECAAEQEAAYABhYL/QACIAEM1+tck+VgACjnYEAyACxAgABEBAAGAAYWC/0AAiABDNfrXJPlYAAo52BASwAsQIAARAQABgAGFgv9AAIgAQzX61yT5WAABxTu2uRu4+zgQC3iveBAfGCAaDwgQM="), letter => letter.charCodeAt(0));
+  const film = (n, name, size, more = {}) => message(NEWS, n, small, { type: "video", caption: name, size, mediaData: { mimetype: "video/webm", filehash: name }, ...more }), downloaded = [];
+  WPP.whatsapp.LruMediaStore = { get: async () => undefined }; WPP.chat.downloadMedia = async id => { downloaded.push(find(id).caption); return new Blob([bytes], { type: "video/webm" }); };
+  models[NEWS].history = [film(90, "Small", 5e6), film(89, "Large", 17 * 1048576), film(88, "Unknown", undefined)]; for (let n = 1; n <= 40; n++) models[NEWS].history.push(message(NEWS, n, "Item " + n)); models[NEWS].history.push(film(0, "Far away", 5e6)); models[NEWS].unreadCount = 44;
+  ${tagged}
+  const slow = setInterval(() => { for (let n = 0, x = 0; n < 2e7; n++) x += n % 7; }, 20);
+  const pic = name => [...ui().querySelectorAll(".row")].find(item => item.querySelector(".t").textContent === name).querySelector(".pic img");
+  await until(() => pic("Small") && pic("Large") && pic("Unknown"), "small pictures"); await wait(1000); check(!downloaded.length, "downloaded while off");
+  window.__wrNewsPrefs(true); await until(() => pic("Small").naturalWidth === 320, "frame", 8000); await wait(500);
+  check(downloaded.join() === "Small", "downloaded " + downloaded); check(pic("Large").naturalWidth === 24 && pic("Unknown").naturalWidth === 24, "small ones kept"); clearInterval(slow);
+`));

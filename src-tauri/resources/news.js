@@ -831,18 +831,113 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     downloads.set(item.id, work);
     return work;
   }
+  /* A video's own picture is tiny. A sharp one is its first frame, taken from
+   * the copy WhatsApp already has. Only with the setting on is a video of a
+   * modest size downloaded for it. */
+  const FRAME_DOWNLOAD_LIMIT = 16 * 1024 * 1024;
+  let downloadFrames = root.__WR_NEWS_VIDEO_FRAMES === true;
+  root.__wrNewsPrefs = enabled => {
+    if (downloadFrames === !!enabled) return;
+    downloadFrames = !!enabled;
+    if (!downloadFrames || !view || !view.seen || !view.scroll) return;
+    // Look again at the videos already on the page.
+    view.scroll.querySelectorAll(".pic").forEach(box => {
+      const item = view.boxes.get(box);
+      if (item && item.kind !== "image" && !pictures.has(item.id)) view.seen.observe(box);
+    });
+  };
+  function mayDownload(raw) {
+    const media = field(raw, "mediaData"), size = Number(field(raw, "size")) || Number(media && field(media, "size")) || 0;
+    return downloadFrames && size > 0 && size <= FRAME_DOWNLOAD_LIMIT;
+  }
+  // Fast scrolling passes many videos. Leave those until they are back in view.
+  function passedBy(box) {
+    if (!view || !view.scroll || !view.scroll.contains(box)) return false;
+    const at = box.getBoundingClientRect(), page = view.scroll.getBoundingClientRect();
+    if (at.bottom > page.top - 600 && at.top < page.bottom + 600) return false;
+    if (view.seen) view.seen.observe(box);
+    return true;
+  }
+  async function savedVideo(raw) {
+    const media = field(raw, "mediaData"), store = root.WPP.whatsapp || {};
+    const hash = media && field(media, "filehash") || field(raw, "filehash");
+    const type = String(media && field(media, "mimetype") || field(raw, "mimetype") || "video/mp4");
+    try { const blob = field(media, "mediaBlob").forceToBlob(); if (blob && blob.size) return blob; } catch (_) {}
+    if (!hash) return null;
+    try { if (store.MediaBlobCache.has(hash)) { const blob = await store.MediaBlobCache.get(hash); if (blob && blob.size) return blob; } } catch (_) {}
+    let data = null;
+    try { data = await bounded(Promise.resolve(store.LruMediaStore.get(hash)), 15000); } catch (_) {}
+    const bytes = data instanceof ArrayBuffer ? data : data && data.buffer instanceof ArrayBuffer ? data : null;
+    return bytes && bytes.byteLength ? new Blob([bytes], { type }) : null;
+  }
+  async function firstFrame(blob) {
+    const url = URL.createObjectURL(blob), video = doc.createElement("video");
+    const happens = (name, ms) => bounded(new Promise((done, fail) => {
+      video.addEventListener(name, done, { once: true });
+      video.addEventListener("error", () => fail(new Error("video")), { once: true });
+    }), ms);
+    try {
+      video.muted = true;
+      video.playsInline = true;
+      video.preload = "auto";
+      const loaded = happens("loadeddata", 10000);
+      video.src = url;
+      await loaded;
+      // Safari's engine can hold back the first picture until it has to seek.
+      const sought = happens("seeked", 5000);
+      video.currentTime = Math.min(0.05, (video.duration || 0) / 2);
+      await sought;
+      const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+      const canvas = doc.createElement("canvas");
+      canvas.width = Math.round(video.videoWidth * scale);
+      canvas.height = Math.round(video.videoHeight * scale);
+      canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+      return await new Promise(done => canvas.toBlob(done, "image/jpeg", 0.85));
+    } finally {
+      video.removeAttribute("src");
+      video.load();
+      URL.revokeObjectURL(url);
+    }
+  }
+  // One video at a time, since each is read into memory whole.
+  let frames = Promise.resolve(), frameLogged = false;
+  function still(raw, item, box) {
+    const at = epoch;
+    const work = frames.then(async () => {
+      if (at !== epoch || !box.isConnected || passedBy(box)) return "";
+      if (pictures.has(item.id)) return pictures.get(item.id);
+      const video = await savedVideo(raw) || (mayDownload(raw) && !doc.hidden ? await download(item) : null);
+      if (!video || at !== epoch) return "";
+      const frame = await firstFrame(video);
+      if (!frame || at !== epoch) return "";
+      const url = URL.createObjectURL(frame);
+      keepPicture(item.id, url);
+      return url;
+    });
+    frames = work.then(url => {
+      if (url && !frameLogged) { frameLogged = true; log("video frame ok=true"); }
+    }, error => {
+      if (!frameLogged) { frameLogged = true; log("video frame ok=false error=" + String(error && error.message).replace(/[^\w.-]/g, "").slice(0, 40)); }
+    });
+    return work;
+  }
   async function loadPicture({ box, item }) {
     const at = epoch, alt = headline(item).title;
     if (pictures.has(item.id)) { show(box, pictures.get(item.id), alt); return; }
     let ok = false;
     try {
-      const small = preview(await bounded(root.WPP.chat.getMessageById(item.id), 15000));
+      const raw = await bounded(root.WPP.chat.getMessageById(item.id), 15000), small = preview(raw);
       if (at !== epoch || !box.isConnected) return;
       if (small) show(box, small, alt);
       if (item.kind === "image") {
         const url = await photo(item);
         if (url) { show(box, url, alt); ok = true; }
-      } else ok = !!small;
+      } else {
+        ok = !!small;
+        // Not waited for, so photos go on loading. Without a frame the small
+        // picture stays, and a video being played is left alone.
+        still(raw, item, box).then(url => { if (url && box.isConnected && !box.querySelector("video")) show(box, url, alt); }, () => {});
+      }
     } catch (_) { /* WhatsApp no longer has it. The story still reads fine. */ }
     if (!pictureLogged) { pictureLogged = true; log("picture ok=" + ok + ", " + kindOf(chatOfMessage(item.id))); }
   }
