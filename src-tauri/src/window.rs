@@ -1127,19 +1127,21 @@ fn build_video_popout(
     features: NewWindowFeatures,
 ) -> tauri::Result<WebviewWindow> {
     let popup_url = format!("{VIDEO_POPOUT_URL_PREFIX}{id}");
-    let window = WebviewWindowBuilder::new(
+    let builder = WebviewWindowBuilder::new(
         app,
         video_popout_label(opener_label, &id),
         WebviewUrl::External("about:blank".parse().expect("valid URL")),
     )
     .title(crate::i18n::tr("Vídeo do WhatsApp"))
-    .inner_size(720.0, 480.0)
     .visible(false)
     .window_features(features)
     .background_throttling(BackgroundThrottlingPolicy::Disabled)
     .on_navigation(move |url| url.as_str() == "about:blank" || url.as_str() == popup_url)
-    .on_new_window(|_, _| NewWindowResponse::Deny)
-    .build()?;
+    .on_new_window(|_, _| NewWindowResponse::Deny);
+    // After window_features, whose size would win otherwise.
+    let (builder, opening) = crate::video_placement::restore(app, builder);
+    let window = builder.build()?;
+    crate::video_placement::track(app, &window, opening);
 
     let handle = app.clone();
     let opener_label = opener_label.to_owned();
