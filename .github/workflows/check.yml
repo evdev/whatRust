@@ -102,6 +102,7 @@ jobs:
           src-tauri/resources/todo-navigation.test.mjs
           src-tauri/resources/todo-ownership-runtime.test.mjs
           src-tauri/resources/todo-reply-runtime.test.mjs
+          src-tauri/resources/summary-missed.browser.test.mjs
           src-tauri/resources/transcript-privacy.browser.test.mjs
           src-tauri/resources/transcript-search-context.browser.test.mjs
 

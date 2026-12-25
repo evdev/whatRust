@@ -3,6 +3,9 @@
  * The companion sits to the left or right of WhatsApp's menu, never on its
  * rows and never inside it. The summary is a block under the newest message
  * it covers. It is stored on this computer and is not sent into the chat.
+ *
+ * A Summarize button beside WhatsApp's "N unread messages" marker covers what
+ * was missed. Its progress and its card appear at the end of the chat.
  */
 (function () {
   "use strict";
@@ -50,11 +53,12 @@
     return Math.max(0, shifted - ((shifted % DAY) + DAY) % DAY - offset);
   }
 
-  function windowBounds(range, now, offsetMin) {
+  function windowBounds(range, now, offsetMin, from) {
     var end = now;
     var start = now - HOUR;
     var duration = /^(\d+)([hd])$/.exec(range);
     if (duration) start = now - Number(duration[1]) * (duration[2] === "h" ? HOUR : DAY);
+    else if (range === "unread" && from) start = from;
     else if (range === "today") start = dayStart(now, offsetMin);
     if (start < 1) start = 1;
     if (start >= end) start = Math.max(0, end - 1);
@@ -65,6 +69,20 @@
     if (unit !== "h" && unit !== "d") return "";
     if (!/^[1-9]\d*$/.test(value || "") || Number(value) > 100000000) return "";
     return value + unit;
+  }
+
+  // WhatsApp's own marker above the first unread message. It is a live region
+  // that holds only its text, "5 unread messages" in the interface language.
+  var UNREAD_TEXT = /unread|n[ãa]o lid|sin leer|no le[ií]d|non lu|ungelesen|non lett|ongelezen|غير مقروء|לא נקרא/i;
+  function unreadMarkerText(text, announced) {
+    text = String(text || "").replace(/\s+/g, " ").trim();
+    return text.length > 0 && text.length <= 60 && (UNREAD_TEXT.test(text) || !!announced && /\d/.test(text));
+  }
+
+  // The number in "1,234 unread messages", or 0 when it is not written in digits.
+  function markerCount(text) {
+    var digits = /\d[\d.,\s\u066c]*/.exec(text || "");
+    return digits ? Number(digits[0].replace(/\D/g, "")) : 0;
   }
 
   function localParts(at, offsetMin) {
@@ -589,12 +607,16 @@
       utf8Bytes: utf8Bytes,
       newestNotes: newestNotes,
       historyStep: historyStep,
+      oldestEnd: oldestEnd,
       controlKind: controlKind,
       inChatHeader: inChatHeader,
       messageToken: messageToken,
       normalizeChatId: normalizeChatId,
       describeChat: describeChat,
       rangeTitle: rangeTitle,
+      spanLabel: spanLabel,
+      unreadMarkerText: unreadMarkerText,
+      markerCount: markerCount,
       summaryColors: summaryColors,
       summarySlot: summarySlot,
       atChatBottom: atChatBottom,
@@ -634,9 +656,30 @@
     });
   }
 
-  function historyStep(cursor, cursorAt, oldestId, oldestAt, reached) {
+  function rawId(raw) {
+    return raw && (typeof raw.id === "string" ? raw.id : widText(raw.id)) || "";
+  }
+
+  function middle(stamps) {
+    return stamps.slice().sort(function (a, b) { return a - b; })[Math.floor(stamps.length / 2)] || 0;
+  }
+
+  // The older end of a history page. WhatsApp keeps messages in the order they
+  // arrived, so one that came late sits among newer ones with an old time.
+  // The time of the end is therefore taken from a few messages, not from one.
+  function oldestEnd(batch) {
+    var rows = (batch || []).filter(function (raw) { return rawId(raw) && stampOf(raw); });
+    if (!rows.length) return { id: "", at: 0, rows: rows };
+    var size = Math.min(5, Math.ceil(rows.length / 2));
+    var head = middle(rows.slice(0, size).map(stampOf));
+    var tail = middle(rows.slice(-size).map(stampOf));
+    if (tail < head) rows.reverse();
+    return { id: rawId(rows[0]), at: Math.min(head, tail), rows: rows };
+  }
+
+  function historyStep(cursor, visited, oldestId, reached) {
     if (!oldestId || oldestId === cursor || reached) return "done";
-    if (cursor && oldestAt > cursorAt) return "stall";
+    if (visited[oldestId]) return "stall";
     return "next";
   }
 
@@ -1140,12 +1183,33 @@
     document.documentElement.appendChild(card);
   }
 
-  function paintCard(text, actions) {
+  // `inline` asks for the end of the chat instead of the floating card, which
+  // stays the fallback while the end of the chat is not on screen.
+  function paintCard(text, actions, inline) {
+    clearLive();
+    if (inline && openId) {
+      live = { chat: openId, box: document.createElement("div") };
+      live.box.setAttribute("data-wr-summary-block", "live");
+      live.box.setAttribute("data-wr-chat-summary", "live");
+      live.box.setAttribute("role", "status");
+      live.box.setAttribute("dir", "auto");
+      colors();
+      live.box.style.cssText = blockStyle(summaryColors(theme === "dark"));
+      fillCard(live.box, text, actions);
+      if (placeLive()) {
+        if (card) card.style.display = "none";
+        return;
+      }
+    }
     ensureCard();
     var paint = colors();
     card.style.display = "block";
     card.style.background = paint.bg;
     card.style.color = paint.fg;
+    fillCard(card, text, actions);
+  }
+
+  function fillCard(card, text, actions) {
     card.replaceChildren();
     var body = document.createElement("div");
     body.style.whiteSpace = "pre-wrap";
@@ -1171,7 +1235,35 @@
     }
   }
 
+  var live = null;
+  function clearLive() {
+    if (live && live.box.parentNode) live.box.parentNode.removeChild(live.box);
+    live = null;
+  }
+
+  function chatTail() {
+    var main = document.getElementById("main");
+    if (!main || !main.querySelectorAll) return null;
+    var rows = mountedMessages(main);
+    var row = rows[rows.length - 1];
+    return row ? { row: row, main: main, scroller: chatScroller(row, main), bottom: atChatBottom(row, main) } : null;
+  }
+
+  // Keeps the progress under the newest message, following it when another one
+  // arrives. False when the end of the chat is not on screen.
+  function placeLive() {
+    if (!live || live.chat !== openId) return false;
+    var tail = chatTail();
+    if (!tail || !tail.bottom) return !!live.box.isConnected;
+    if (live.box.parentNode !== tail.row) {
+      tail.row.appendChild(live.box);
+      if (tail.scroller) tail.scroller.scrollTop = tail.scroller.scrollHeight;
+    }
+    return true;
+  }
+
   function hideCard() {
+    clearLive();
     if (card) card.style.display = "none";
   }
 
@@ -1215,6 +1307,7 @@
 
   function rangeTitle(range) {
     if (range === "today") return L("Hoje", "Today");
+    if (range === "unread") return L("O que você perdeu", "What you missed");
     var match = /^(\d+)([hd])$/.exec(range);
     if (match) {
       var n = Number(match[1]);
@@ -1224,19 +1317,40 @@
     return L("Última hora", "Last hour");
   }
 
+  // The period a summary covers. The date is written once when both ends fall
+  // on the same day, and the year only when it is not this year.
   function spanLabel(entry) {
     var lang = root.__WR_LANG === "en" ? "en" : "pt";
-    var options = { year: "numeric", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" };
-    return new Date(entry.covered_from_ms || entry.window_start_ms).toLocaleString(lang, options) + " – " + new Date(entry.window_end_ms).toLocaleString(lang, options);
+    var from = new Date(entry.sampled && entry.covered_from_ms || entry.window_start_ms || entry.covered_from_ms);
+    var to = new Date(entry.window_end_ms);
+    var year = new Date().getFullYear();
+    function text(at, withDay) {
+      var options = { hour: "numeric", minute: "2-digit" };
+      if (withDay) {
+        options.month = "short";
+        options.day = "numeric";
+        if (from.getFullYear() !== year || to.getFullYear() !== year) options.year = "numeric";
+      }
+      return at.toLocaleString(lang, options);
+    }
+    return text(from, true) + " – " + text(to, from.toDateString() !== to.toDateString());
   }
 
-  function coverageLabel(entry) {
-    if (!entry.sampled) return spanLabel(entry);
-    var note = L("Cobertura parcial", "Partial coverage");
-    if (entry.partial_reason === "context") note = L("Limite do modelo: mensagens mais recentes", "Model limit: newest messages only");
-    else if (entry.partial_reason === "history") note = L("Histórico anterior indisponível", "Earlier history unavailable");
-    else if (entry.partial_reason === "both") note = L("Histórico limitado e limite do modelo", "History and model limits reached");
-    return spanLabel(entry) + " · " + note;
+  function detailLabel(entry) {
+    var parts = [rangeTitle(entry.range)];
+    var count = Number(entry.message_count) || 0;
+    parts.push(count + " " + (count === 1 ? L("mensagem", "message") : L("mensagens", "messages")));
+    if (entry.sampled) {
+      if (entry.partial_reason === "context") parts.push(L("Limite do modelo: mensagens mais recentes", "Model limit: newest messages only"));
+      else if (entry.partial_reason === "history") parts.push(L("Histórico anterior indisponível", "Earlier history unavailable"));
+      else if (entry.partial_reason === "both") parts.push(L("Histórico limitado e limite do modelo", "History and model limits reached"));
+      else parts.push(L("Cobertura parcial", "Partial coverage"));
+    }
+    return parts.join(" · ");
+  }
+
+  function plainSummary(entry) {
+    return [spanLabel(entry), detailLabel(entry), bulletLines(entry.points)].join("\n");
   }
 
   function bulletLines(points) {
@@ -1244,8 +1358,7 @@
   }
 
   function copyText(entry) {
-    var lines = [rangeTitle(entry.range) + " · " + coverageLabel(entry), bulletLines(entry.points)];
-    var text = lines.join("\n");
+    var text = plainSummary(entry);
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).catch(function () {});
       return;
@@ -1281,6 +1394,10 @@
     return null;
   }
 
+  function blockStyle(paint) {
+    return "margin:6px 8px;padding:8px 10px;border-radius:8px;background:" + paint.bg + ";color:" + paint.fg + ";font:13px/1.4 system-ui;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:inset 0 0 0 1px " + paint.line;
+  }
+
   function paintBlock(row, entry) {
     var id = String(entry.id);
     var box = findBlock(row, id);
@@ -1304,16 +1421,15 @@
       row.appendChild(box);
     }
     box.setAttribute("data-sig", sig);
-    box.style.cssText = "margin:6px 8px;padding:8px 10px;border-radius:8px;background:" + paint.bg + ";color:" + paint.fg + ";font:13px/1.4 system-ui;backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);box-shadow:inset 0 0 0 1px " + paint.line;
+    box.style.cssText = blockStyle(paint);
     box.replaceChildren();
     var title = document.createElement("div");
     title.style.fontWeight = "700";
-    title.textContent = rangeTitle(entry.range);
+    title.textContent = spanLabel(entry);
     box.appendChild(title);
     var meta = document.createElement("div");
     meta.style.cssText = "font-size:12px;margin:2px 0 6px;color:" + paint.muted;
-    var metaText = coverageLabel(entry) + " · " + (entry.message_count || 0) + " " + L("mensagens", "messages");
-    meta.textContent = metaText;
+    meta.textContent = detailLabel(entry);
     box.appendChild(meta);
     var list = document.createElement("ul");
     list.style.cssText = "margin:0;padding:0;list-style:none";
@@ -1340,7 +1456,10 @@
       actions.appendChild(button);
     }
     link(L("Copiar", "Copy"), function () { copyText(entry); });
-    link(L("Atualizar", "Refresh"), function () { begin(entry.range); });
+    link(L("Atualizar", "Refresh"), function () {
+      if (entry.range === "unread") summarizeMissed(entry.window_start_ms, true, /^(history|both)$/.test(entry.partial_reason || ""));
+      else begin(entry.range);
+    });
     link(L("Apagar", "Delete"), function () {
       var session = sessionContext();
       Object.keys(runs).forEach(function (id) {
@@ -1433,6 +1552,390 @@
     return !!(tail && tail.at && latest && end && atBottom && tail.at <= end && latest <= end);
   }
 
+  function missedMarker(main) {
+    if (!document.createTreeWalker) return null;
+    // Message rows are skipped whole, so only the few nodes between them are
+    // read and a message that says "unread" is never taken for the marker.
+    var walker = document.createTreeWalker(main, 5, { acceptNode: function (node) {
+      if (node.nodeType === 3) {
+        return unreadMarkerText(node.nodeValue, node.parentElement.closest('[aria-live="polite"]')) ? 1 : 3;
+      }
+      var tag = node.tagName.toLowerCase();
+      return tag === "header" || tag === "footer" || node.hasAttribute("data-id") || node.hasAttribute("data-wr-chat-summary") ? 2 : 3;
+    } });
+    var found = null;
+    while (walker.nextNode()) found = walker.currentNode;
+    return found;
+  }
+
+  var lastMarkerLog = "";
+  function markerLog(detail) {
+    if (openId + detail === lastMarkerLog) return;
+    lastMarkerLog = openId + detail;
+    crumb("summary: unread marker " + detail);
+  }
+
+  // The stretch missed in the open chat. WhatsApp removes its marker a couple
+  // of seconds after the end of the chat is seen, so a copy takes its place and
+  // the button stays until another chat is opened.
+  var missed = null;
+  var missedButton = null;
+
+  function childWithin(parent, node) {
+    while (node && node.parentElement !== parent) node = node.parentElement;
+    return node;
+  }
+
+  function noteMarker(main, marker) {
+    var host = marker.parentElement;
+    var nodes = main.querySelectorAll("[data-id]");
+    var times = messageTimes();
+    for (var i = 0; i < nodes.length; i++) {
+      if (!(marker.compareDocumentPosition(nodes[i]) & 4)) continue;
+      var id = attr(nodes[i], "data-id");
+      var at = times[id] || times[messageToken(id)] || 0;
+      if (!at) continue;
+      var count = markerCount(marker.nodeValue);
+      if (!count) {
+        var chat = rawChat(openId);
+        modelList(chat && chat.msgs).forEach(function (msg) {
+          if (msg && !(msg.id && msg.id.fromMe) && stampOf(msg) >= at) count++;
+        });
+      }
+      markerLog("found count=" + count);
+      if (count < 2) return false;
+      var line = host;
+      while (line.parentElement !== main && !line.parentElement.contains(nodes[i])) line = line.parentElement;
+      var copy = line.cloneNode(true);
+      copy.querySelectorAll("[data-wr-chat-summary]").forEach(function (node) { node.remove(); });
+      copy.querySelectorAll("[aria-live]").forEach(function (node) { node.removeAttribute("aria-live"); });
+      copy.setAttribute("data-wr-chat-summary", "missed-line");
+      missed = { chat: openId, start: at, first: id, list: line.parentElement, copy: copy };
+      return true;
+    }
+    markerLog("found without a known message");
+    return false;
+  }
+
+  // In WhatsApp Business accounts WhatsApp can open a chat without its marker.
+  // Its unread count is then the only sign of what was missed, and opening the
+  // chat clears it, so the count is noted as it goes.
+  var OPEN_WAIT_MS = 15000;
+  var opened = { at: 0 };
+  var cleared = null;
+
+  // WhatsApp learns from the phone whether its app is WhatsApp Business. The
+  // answer is not kept, since it is missing until the account has loaded.
+  var businessLogged = "";
+  function businessAccount() {
+    var answer;
+    try { answer = root.WPP.profile.isBusiness(); } catch (e) {}
+    if (String(answer) !== businessLogged) {
+      businessLogged = String(answer);
+      crumb("summary: business account " + businessLogged);
+    }
+    return answer === true;
+  }
+
+  function watchUnread() {
+    try {
+      root.WPP.whatsapp.ChatStore.on("change:unreadCount", function (chat, count, before) {
+        before = Number(before) || 0;
+        if (root.__whatrustLocked || before < 2 || before <= (Number(count) || 0)) return;
+        var id = normalizeChatId(widText(chat && chat.id));
+        // The count can go down in steps. The first one had all of it.
+        if (cleared && cleared.chat === id && Date.now() - cleared.at < OPEN_WAIT_MS) return;
+        cleared = { chat: id, count: before, at: Date.now() };
+        if (id === openId) schedulePaint();
+      });
+    } catch (e) { crumb("summary: unread counts are not available"); }
+  }
+
+  function countsAsUnread(msg) {
+    return !!(msg && msg.id && !msg.id.fromMe && stampOf(msg)) &&
+      !/e2e|notification|gp2|protocol|revoked|reaction|call_log|debug/.test(String(msg.type || ""));
+  }
+
+  // The oldest of the `count` newest messages received up to `until`. History
+  // may still be arriving, so a short answer is asked for again. WhatsApp also
+  // counts some entries that are not kept, so it need not reach the count.
+  function firstMissed(chatId, count, until) {
+    var tries = 0;
+    var last = 0;
+    function attempt() {
+      var seen = Object.create(null);
+      var visited = Object.create(null);
+      var list = [];
+      var cursor = "";
+      var pages = 0;
+      function take(raw) {
+        var id = rawId(raw);
+        if (!id || seen[id] || !countsAsUnread(raw) || stampOf(raw) > until) return;
+        seen[id] = true;
+        list.push({ id: id, at: stampOf(raw) });
+      }
+      function pick() {
+        var found = list.slice(0, count);
+        if (!found.length) return null;
+        // Leaves out the old time of a message that arrived late.
+        var before = list.slice(count, count + 9).map(function (row) { return row.at; });
+        var ends = found.slice(-Math.min(5, Math.ceil(found.length / 2))).map(function (row) { return row.at; });
+        var limit = before.length > 2 ? middle(before) : middle(ends) - 86400000;
+        var times = found.map(function (row) { return row.at; }).filter(function (at) { return at >= limit; });
+        var last = found[found.length - 1];
+        return { id: last.id, at: times.length ? Math.min.apply(null, times) : last.at, count: found.length };
+      }
+      function page() {
+        if (openId !== chatId || root.__whatrustLocked) return Promise.resolve(null);
+        var args = { count: 100 };
+        if (cursor) { args.direction = "before"; args.id = cursor; }
+        return withTimeout(Promise.resolve().then(function () { return root.WPP.chat.getMessages(chatId, args); }), PAGE_WAIT_MS).then(function (result) {
+          var end = oldestEnd(result.value);
+          end.rows.slice().reverse().forEach(take);
+          if (list.length >= count || historyStep(cursor, visited, end.id, false) !== "next" || ++pages >= 40) return pick();
+          cursor = end.id;
+          visited[cursor] = true;
+          return page();
+        });
+      }
+      return page().then(function (found) {
+        if (openId !== chatId || root.__whatrustLocked) return null;
+        var got = found ? found.count : 0;
+        if (got === count || got === last && got > count / 2 || ++tries >= 4) return found;
+        last = got;
+        return new Promise(function (resolve) { setTimeout(resolve, 2500); }).then(attempt);
+      });
+    }
+    return attempt();
+  }
+
+  function ownLine(count) {
+    var line = document.createElement("div");
+    line.setAttribute("data-wr-chat-summary", "missed-line");
+    line.setAttribute("dir", "auto");
+    var pill = document.createElement("span");
+    pill.textContent = L(count.toLocaleString("pt-BR") + " mensagens não lidas", count.toLocaleString("en-US") + " unread messages");
+    var close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "✕";
+    close.setAttribute("aria-label", L("Fechar", "Close"));
+    close.addEventListener("click", function (event) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (missed && missed.copy === line) missed.closed = true;
+      paintAll();
+    });
+    line.append(pill, close);
+    return line;
+  }
+
+  // Starts our own line for a chat that was just opened with unread messages.
+  // WhatsApp's marker replaces it if it shows up after all. The line does not
+  // wait for the first missed message, which can take long to find.
+  function startOwnLine() {
+    var drop = cleared;
+    if (!drop || drop.used || drop.chat !== openId || opened.at - drop.at > OPEN_WAIT_MS) return;
+    drop.used = true;
+    if (!businessAccount()) return;
+    var visit = opened;
+    var line = { chat: drop.chat, start: 0, first: "", list: document.createElement("div"), copy: ownLine(drop.count), own: true, place: "" };
+    function show() {
+      if (missed || opened !== visit) return;
+      missed = line;
+      paintAll();
+      if (missed === line) crumb("summary: own unread line shown count=" + drop.count + " place=" + (line.place || "none") + " group=" + /@g\.us$/.test(drop.chat));
+    }
+    line.ready = firstMissed(drop.chat, drop.count, drop.at + 2000).then(function (first) {
+      crumb("summary: own unread line count=" + drop.count + " found=" + (first ? first.count : 0));
+      if (!first) return;
+      line.start = first.at;
+      line.first = first.id;
+      // WhatsApp counts a few entries it keeps no message for. A larger gap
+      // means the rest of the history is not on this computer.
+      line.short = first.count < drop.count * 0.8;
+      if (missed === line) paintAll();
+    });
+    // Leaves WhatsApp a moment to draw its own first.
+    setTimeout(function () {
+      line.ready.then(show);
+      setTimeout(show, 700);
+    }, 600);
+  }
+
+  function summarizeOwnLine(line) {
+    if (line.start) { summarizeMissed(line.start, false, line.short); return; }
+    paintCard(L("Lendo as mensagens…", "Reading messages…"), [{ label: L("Cancelar", "Cancel"), fn: hideCard }], true);
+    var shown = live;
+    line.ready.then(function () {
+      // Cancelled, or another summary was started meanwhile.
+      if (missed !== line || shown !== live || !shown && (!card || card.style.display === "none")) return;
+      if (line.start) summarizeMissed(line.start, false, line.short);
+      else paintCard(explain("empty"), [{ label: L("Fechar", "Close"), fn: hideCard }], true);
+    });
+  }
+
+  // Our own line goes above the first missed message when that is on screen.
+  // Otherwise it floats at the top of the chat, so it is in view wherever
+  // WhatsApp leaves the chat.
+  function placeOwnLine(main) {
+    var rows = mountedMessages(main);
+    var scroller = rows.length && chatScroller(rows[rows.length - 1], main);
+    var view = (scroller || main).getBoundingClientRect();
+    if (!missed.place) {
+      var first = missed.first && rows.filter(function (node) { return sameMessage(attr(node, "data-id"), missed.first); })[0];
+      var row = first && first.getBoundingClientRect();
+      if (row && row.top >= view.top && row.top < view.bottom) { missed.place = "first"; missed.first = attr(first, "data-id"); }
+      else missed.place = "top";
+    }
+    // The progress and then the card take over from the floating line.
+    if (missed.place === "top" && (missed.closed || live && live.chat === openId || inflight && runs[currentRun] && runs[currentRun].chat === openId || entries.some(function (entry) {
+      return entry.chat_id === openId && entry.range === "unread" && entry.window_start_ms === missed.start;
+    }))) { missed.copy.remove(); return null; }
+    colors();
+    var pill = missed.copy.firstChild;
+    var look = "padding:6px 12px;border-radius:8px;" + (theme === "dark" ? "background:#1d1f1f;color:#b9bcbc;" : "background:#fff;color:#5b6368;");
+    pill.style.cssText = "display:inline-block;white-space:nowrap;font:12px/1.4 system-ui;" + (missed.place === "first" ? look + "box-shadow:0 1px 1px #0002" : "");
+    missed.copy.lastChild.style.cssText = missed.place === "first" ? "display:none" : "border:0;margin:0;margin-inline-start:8px;padding:2px 4px;background:transparent;color:inherit;font:12px/1.4 system-ui;cursor:pointer";
+    if (missed.place === "first") {
+      missed.copy.style.cssText = "display:flex;justify-content:center;margin:8px 0";
+      return placeMissedCopy(main);
+    }
+    if (missed.copy.parentNode !== main) main.appendChild(missed.copy);
+    missed.copy.style.cssText = look + "position:absolute;z-index:3;display:flex;align-items:center;box-shadow:0 2px 8px #0005;top:0;left:0";
+    // Leaves room for WhatsApp's floating date.
+    var spot = missed.copy.getBoundingClientRect();
+    missed.copy.style.top = Math.round(view.top + 44 - spot.top) + "px";
+    missed.copy.style.left = Math.round(view.left + (view.width - spot.width) / 2 - spot.left) + "px";
+    return pill;
+  }
+
+  // Puts the copy back where the marker was, above the first missed message.
+  function placeMissedCopy(main) {
+    var first = main.querySelector('[data-id="' + cssEscape(missed.first) + '"]');
+    if (!first) { missed.copy.remove(); return null; }
+    if (!missed.list.isConnected || !missed.list.contains(first)) {
+      var rows = main.querySelectorAll("[data-id]");
+      var list = first.parentElement;
+      while (list !== main && !list.contains(rows[rows.length - 1])) list = list.parentElement;
+      missed.list = list;
+    }
+    var before = childWithin(missed.list, first);
+    if (missed.copy.nextElementSibling !== before) missed.list.insertBefore(missed.copy, before);
+    var walker = document.createTreeWalker(missed.copy, 4);
+    return walker.nextNode() ? walker.currentNode.parentElement : null;
+  }
+
+  // The button lives inside the marker's own text element, so it stays beside
+  // the count however WhatsApp lays the marker out. If WhatsApp rewrites that
+  // text the button goes with it and the next paint adds it back.
+  function paintMissed(main) {
+    var marker = root.__whatrustLocked ? null : missedMarker(main);
+    // The page can show another chat before the next chat check notices.
+    if (marker && !sameChat({ id: openId })) { watchChat(); return; }
+    var host = marker && noteMarker(main, marker) ? marker.parentElement : null;
+    if (missed && missed.chat !== openId) missed = null;
+    if (!missed && !root.__whatrustLocked) startOwnLine();
+    if (!host && missed && !root.__whatrustLocked) host = missed.own ? placeOwnLine(main) : placeMissedCopy(main);
+    main.querySelectorAll('[data-wr-chat-summary="missed-line"]').forEach(function (line) {
+      if (!missed || line !== missed.copy || !line.contains(host)) line.remove();
+    });
+    main.querySelectorAll('[data-wr-chat-summary="missed"]').forEach(function (button) {
+      if (button !== missedButton || button.parentNode !== host) button.remove();
+    });
+    if (!host) { missedButton = null; return; }
+    colors();
+    var accent = theme === "dark" ? "#21c063" : "#00704f";
+    if (!missedButton || missedButton.parentNode !== host) {
+      missedButton = document.createElement("button");
+      missedButton.type = "button";
+      missedButton.setAttribute("data-wr-chat-summary", "missed");
+      missedButton.setAttribute("aria-label", L("Resumir as mensagens perdidas", "Summarize missed messages"));
+      missedButton.textContent = "✦ " + L("Resumir", "Summarize");
+      ["pointerdown", "mousedown"].forEach(function (type) {
+        missedButton.addEventListener(type, function (event) { event.stopPropagation(); });
+      });
+      missedButton.addEventListener("click", function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        if (missed && missed.own) summarizeOwnLine(missed);
+        else if (missed) summarizeMissed(missed.start);
+      });
+      host.appendChild(missedButton);
+    }
+    if (attr(missedButton, "data-theme") !== theme) {
+      missedButton.setAttribute("data-theme", theme);
+      missedButton.style.cssText = "display:inline-block;margin:-3px 0;margin-inline:8px 0;padding:1px 9px;border:1px solid " + accent + ";border-radius:999px;background:transparent;color:" + accent + ";font:600 12px/16px system-ui;text-transform:none;letter-spacing:normal;white-space:nowrap;vertical-align:baseline;cursor:pointer;pointer-events:auto";
+    }
+  }
+
+  // Scrolls to the newest message. WhatsApp may have loaded only the stretch
+  // around the first unread one, so it is asked to open the end if scrolling
+  // alone does not get there.
+  function toChatEnd(chatId) {
+    var tries = 0;
+    return new Promise(function (resolve) {
+      (function step() {
+        if (openId !== chatId || !sameChat({ id: chatId })) { resolve(false); return; }
+        var tail = chatTail();
+        if (tail && tail.scroller) tail.scroller.scrollTop = tail.scroller.scrollHeight;
+        var newest = stampOf(rawChat(chatId));
+        var times = messageTimes();
+        var id = tail ? attr(tail.row, "data-id") : "";
+        var at = times[id] || times[messageToken(id)] || 0;
+        if (tail && tries && at && at >= Math.max(newest, times.__latest || 0)) { resolve(true); return; }
+        if (tries === 5) {
+          var open = root.WPP && root.WPP.chat && root.WPP.chat.openChatBottom;
+          if (typeof open === "function") Promise.resolve().then(function () { return open(chatId); }).catch(function () { crumb("summary: could not open the end of the chat"); });
+        }
+        // A newest entry that draws no row, such as a reaction, never matches.
+        if (++tries > 20) { resolve(!!tail); return; }
+        setTimeout(step, 100);
+      })();
+    });
+  }
+
+  function reveal(entry) {
+    toChatEnd(entry.chat_id).then(function () {
+      var tries = 0;
+      (function step() {
+        if (openId !== entry.chat_id || !sameChat({ id: entry.chat_id })) return;
+        paintAll();
+        var box = document.querySelector("[data-wr-summary-block='" + cssEscape(entry.id) + "']");
+        if (!box) {
+          if (++tries < 15) setTimeout(step, 100);
+          else showWhole(entry);
+          return;
+        }
+        var tail = chatTail();
+        var scroller = tail && tail.scroller;
+        if (!scroller) return;
+        var place = box.getBoundingClientRect();
+        var view = scroller.getBoundingClientRect();
+        // Start a long summary at its top instead of its last lines.
+        if (place.height > view.height - 24) scroller.scrollTop += place.top - view.top - 12;
+        else if (tail.row.contains(box)) scroller.scrollTop = scroller.scrollHeight;
+        else scroller.scrollTop += place.top - view.top - (view.height - place.height) / 2;
+      })();
+    });
+  }
+
+  function showWhole(entry) {
+    paintCard(plainSummary(entry), [{ label: L("Fechar", "Close"), fn: hideCard }]);
+  }
+
+  function summarizeMissed(from, again, short) {
+    var chat = activeChat();
+    if (!chat || !from) return;
+    var saved = entries.filter(function (entry) {
+      return entry.chat_id === chat.id && entry.range === "unread" && entry.window_start_ms === from;
+    })[0];
+    var newest = Math.max(stampOf(rawChat(chat.id)), messageTimes().__latest || 0);
+    if (saved && !again && !inflight && newest && newest <= saved.window_end_ms) { reveal(saved); return; }
+    toChatEnd(chat.id).then(function () {
+      if (sameChat(chat)) begin("unread", { start: from, inline: true, short: short });
+    });
+  }
+
   var lastPaintDiagnostic = "";
   function paintDiagnostic(detail) {
     if (detail === lastPaintDiagnostic) return;
@@ -1448,6 +1951,8 @@
       if (entries.length) paintDiagnostic("page busy");
       return;
     }
+    paintMissed(main);
+    if (live && placeLive() && card) card.style.display = "none";
     var mine = [];
     for (var e = 0; e < entries.length; e++) {
       if (entries[e] && entries[e].chat_id === openId) mine.push(entries[e]);
@@ -1455,7 +1960,7 @@
     if (!mine.length) {
       var stale = main.querySelectorAll("[data-wr-summary-block]");
       for (var s = 0; s < stale.length; s++) {
-        if (stale[s].parentNode) stale[s].parentNode.removeChild(stale[s]);
+        if (stale[s].getAttribute("data-wr-summary-block") !== "live" && stale[s].parentNode) stale[s].parentNode.removeChild(stale[s]);
       }
       return;
     }
@@ -1502,7 +2007,7 @@
     var boxes = main.querySelectorAll("[data-wr-summary-block]");
     for (var n = 0; n < boxes.length; n++) {
       var id = boxes[n].getAttribute("data-wr-summary-block");
-      if (!keep[id] && boxes[n].parentNode) boxes[n].parentNode.removeChild(boxes[n]);
+      if (id !== "live" && !keep[id] && boxes[n].parentNode) boxes[n].parentNode.removeChild(boxes[n]);
     }
   }
 
@@ -1580,7 +2085,7 @@
     var seen = Object.create(null);
     var all = [];
     var cursor = "";
-    var cursorAt = Infinity;
+    var visited = Object.create(null);
     var pages = 0;
     var chars = 0;
     var reached = false;
@@ -1589,9 +2094,7 @@
     function take(raw) {
       noteSender(raw);
       var at = stampOf(raw);
-      if (at && at < start) reached = true;
-      var rawId = raw && (typeof raw.id === "string" ? raw.id : widText(raw.id));
-      var token = messageToken(rawId || "");
+      var token = messageToken(rawId(raw));
       if (token && at >= start && at <= end && at > latestAt) {
         latestAt = at;
         latestToken = token;
@@ -1619,7 +2122,7 @@
         oldest = all.reduce(function (min, msg) { return Math.min(min, msg.at); }, Infinity);
       }
       addLoaded(oldest);
-      return { messages: all, partial: incomplete, anchor: latestToken };
+      return { messages: all, partial: incomplete, anchor: latestToken, pages: pages };
     }
     function step() {
       if (!currentRunValid(runId)) return Promise.resolve({ messages: [], partial: true });
@@ -1639,26 +2142,18 @@
           crumb("summary: history timed out");
           return pack(true);
         }
-        var batch = (result.value || []).slice().sort(function (a, b) { return stampOf(b) - stampOf(a); });
-        if (!batch.length) return pack(false);
-        var oldestId = "";
-        var oldestAt = Infinity;
-        for (var i = 0; i < batch.length; i++) {
-          var raw = batch[i];
-          var at = stampOf(raw);
-          var id = typeof raw.id === "string" ? raw.id : widText(raw.id);
-          if (id && at && at < oldestAt) {
-            oldestAt = at;
-            oldestId = id;
-          }
-          take(raw);
+        var end = oldestEnd(result.value);
+        if (!end.rows.length) return pack(false);
+        reached = end.at < start;
+        for (var i = end.rows.length - 1; i >= 0; i--) {
+          take(end.rows[i]);
           if (all.length >= MAX_MESSAGES || chars >= MAX_CHARS) break;
         }
-        var move = historyStep(cursor, cursorAt, oldestId, oldestAt, reached);
+        var move = historyStep(cursor, visited, end.id, reached);
         if (move === "stall") { crumb("summary: history pagination stalled"); return pack(true); }
         if (move !== "next") return pack(false);
-        cursor = oldestId;
-        cursorAt = oldestAt;
+        cursor = end.id;
+        visited[cursor] = true;
         return step();
       });
     }
@@ -1767,11 +2262,18 @@
     loadEntries(entry.chat_id);
     paintAll();
     if (!current) return;
+    var tail = run.inline ? chatTail() : null;
     hideCard();
-    if (!document.querySelector("[data-wr-summary-block='" + cssEscape(entry.id) + "']")) {
-      paintCard(rangeTitle(entry.range) + " · " + coverageLabel(entry) + "\n" + bulletLines(entry.points), [
+    if (run.inline) {
+      if (tail && tail.bottom) reveal(entry);
+      else paintCard(L("O resumo está pronto.", "Your summary is ready."), [
+        { label: L("Mostrar", "Show"), fn: function () { hideCard(); reveal(entry); } },
         { label: L("Fechar", "Close"), fn: hideCard },
       ]);
+      return;
+    }
+    if (!document.querySelector("[data-wr-summary-block='" + cssEscape(entry.id) + "']")) {
+      showWhole(entry);
     }
   }
 
@@ -1783,17 +2285,17 @@
     if (!sameChat({ id: run.chat })) return;
     paintCard(text, canCancel ? [
       { label: L("Cancelar", "Cancel"), fn: function () { dropRun(runId); inflight = false; currentRun = 0; hideCard(); } },
-    ] : []);
+    ] : [], run.inline);
   }
 
-  function start(chat, range, transcriptBytes, tokenBudget) {
+  function start(chat, range, transcriptBytes, tokenBudget, options) {
     if (inflight) return;
     inflight = true;
     var runId = ++runSeq;
     currentRun = runId;
-    runs[runId] = { drop: false, chat: chat.id, range: range, session: sessionContext() };
+    runs[runId] = { drop: false, chat: chat.id, range: range, inline: !!(options && options.inline), session: sessionContext() };
     var offset = tzOffset();
-    var bounds = windowBounds(range, Date.now(), offset);
+    var bounds = windowBounds(range, Date.now(), offset, options && options.start);
     showRun(runId, L("Lendo as mensagens…", "Reading messages…"), true);
     collect(chat.id, bounds.start, bounds.end, runId).then(function (result) {
       var messages = result && result.messages || [];
@@ -1805,8 +2307,8 @@
         var preparing = tokenBudget ? fitTokenTranscript(messages, bounds.start, bounds.end, offset) : Promise.resolve(buildTranscript(messages, bounds.start, bounds.end, Math.min(MAX_CHARS, Number(transcriptBytes) || 20480), offset));
         return preparing.then(function (built) {
         if (!currentRunValid(runId)) return finish(runId, null);
-        crumb("summary: messages=" + messages.length + " kept=" + built.count + " bytes=" + utf8Bytes(built.text) + (tokenBudget ? " token_budget=" + Number(tokenBudget) : " byte_budget=" + (Number(transcriptBytes) || 20480)) + " trimmed=" + built.sampled + " history_partial=" + !!(result && result.partial));
-        var historyPartial = !!(result && result.partial);
+        crumb("summary: messages=" + messages.length + " kept=" + built.count + " bytes=" + utf8Bytes(built.text) + (tokenBudget ? " token_budget=" + Number(tokenBudget) : " byte_budget=" + (Number(transcriptBytes) || 20480)) + " trimmed=" + built.sampled + " history_partial=" + !!(result && result.partial) + " pages=" + (result && result.pages || 0));
+        var historyPartial = !!(result && result.partial) || !!(options && options.short);
         var contextPartial = built.sampled;
         var partialReason = historyPartial && contextPartial ? "both" : historyPartial ? "history" : contextPartial ? "context" : null;
         if (historyPartial) built.sampled = true;
@@ -1817,7 +2319,7 @@
             inflight = false;
             if (sameChat(chat)) paintCard(L("Não há mensagens nesse intervalo.", "No messages in that range."), [
               { label: L("Fechar", "Close"), fn: hideCard },
-            ]);
+            ], options && options.inline);
           }
           return;
         }
@@ -1862,7 +2364,7 @@
         if (String(error && error.message || error).indexOf("summary_storage_corrupt") !== -1) {
           summaryStorageCorrupt = true;
           showStorageError(chat.id);
-        } else paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
+        } else paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }], options && options.inline);
       }
     });
   }
@@ -1872,7 +2374,8 @@
     return !!(chat && now && now.id === chat.id);
   }
 
-  function begin(range) {
+  function begin(range, options) {
+    var inline = !!(options && options.inline);
     if (inflight) {
       var active = runs[currentRun];
       if (active && sameChat({ id: active.chat })) showRun(currentRun, active.text, active.canCancel);
@@ -1895,12 +2398,12 @@
     var session = sessionContext();
     paintCard(L("Verificando o modelo…", "Checking the model…"), [
       { label: L("Cancelar", "Cancel"), fn: function () { setupSeq++; hideCard(); } },
-    ]);
+    ], inline);
     invoke("chat_summary_consent").then(function (view) {
       if (setup !== setupSeq || !sameChat(chat)) return;
       if (!sameSession(session)) { hideCard(); return; }
       if (view && view.consented) {
-        start(chat, range, view.transcript_bytes, view.token_budget);
+        start(chat, range, view.transcript_bytes, view.token_budget, options);
         return;
       }
       var provider = view && view.provider ? view.provider : "OpenRouter API";
@@ -1914,7 +2417,7 @@
             label: L("Criar resumo", "Create summary"),
             fn: function () {
               if (!sameChat(chat) || !sameSession(session)) { hideCard(); return; }
-              start(chat, range, view && view.transcript_bytes, view && view.token_budget);
+              start(chat, range, view && view.transcript_bytes, view && view.token_budget, options);
             },
           },
           {
@@ -1924,12 +2427,13 @@
               if (pin && sameChat(chat)) showRanges(pin);
             },
           },
-        ]
+        ],
+        inline
       );
     }).catch(function (error) {
       if (setup !== setupSeq || !sameChat(chat)) return;
       if (!sameSession(session)) { hideCard(); return; }
-      paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }]);
+      paintCard(explain(error), [{ label: L("Fechar", "Close"), fn: hideCard }], inline);
     });
   }
 
@@ -2035,6 +2539,8 @@
     var id = chat ? chat.id : "";
     if (id === openId && !sessionChanged) return;
     setupSeq++;
+    if (id !== openId) { missed = null; opened = { at: Date.now() }; }
+    if (id) businessAccount();
     openId = id;
     if (pending) hideCompanion();
     hideCard();
@@ -2096,11 +2602,14 @@
       return;
     }
     crumb("summary: injected");
+    watchUnread();
     watchChat();
     setInterval(watchChat, 700);
     if (typeof MutationObserver === "function") {
       new (root.__wrPageObserver || MutationObserver)(function (records) {
         var main = document.getElementById("main");
+        // Before the next frame, so the copy replaces the marker unseen.
+        if (main && missedButton && !missedButton.isConnected && !root.__whatrustLocked && sameChat({ id: openId })) paintMissed(main);
         if (!main || records.some(function (record) {
           var target = record.target;
           return target === main || main.contains(target) || (target.contains && target.contains(main));

@@ -192,13 +192,18 @@ for (let n = 0; n < 501; n++) onlyVideos.push({ id: "v" + n, at: n, kind: "video
 const keptVideos = api.newestNotes(onlyVideos);
 assert(keptVideos.length === 500 && keptVideos[0].id === "v1" && keptVideos[499].id === "v500", "videos alone still keep the newest 500");
 
-assert(api.historyStep("", Infinity, "m2", 50, false) === "next", "the first history page moves backward");
-assert(api.historyStep("m2", 50, "m1", 40, false) === "next", "an older page is progress");
-assert(api.historyStep("m2", 50, "m1", 50, false) === "next", "the same second still moves when the id does");
-assert(api.historyStep("m2", 50, "m2", 40, false) === "done", "the same page is the end of the history");
-assert(api.historyStep("m2", 50, "", 40, false) === "done", "a page with no id is the end of the history");
-assert(api.historyStep("m2", 50, "m1", 10, true) === "done", "a message before the window ends the scan");
-assert(api.historyStep("m2", 50, "m9", 80, false) === "stall", "a page that jumps forward is not progress");
+assert(api.historyStep("", {}, "m2", false) === "next", "the first history page moves backward");
+assert(api.historyStep("m2", { m2: true }, "m1", false) === "next", "an older page is progress");
+assert(api.historyStep("m2", { m2: true }, "m2", false) === "done", "the same page is the end of the history");
+assert(api.historyStep("m2", { m2: true }, "", false) === "done", "a page with no id is the end of the history");
+assert(api.historyStep("m2", { m2: true }, "m1", true) === "done", "a page before the window ends the scan");
+assert(api.historyStep("m1", { m2: true, m1: true }, "m2", false) === "stall", "a page seen before is not progress");
+const paged = Array.from({ length: 20 }, (_, n) => ({ id: "m" + n, t: 1000 + n }));
+paged[12].t = 1;
+assert(api.oldestEnd(paged).id === "m0" && api.oldestEnd(paged).at === 1002000, "a late message does not become the older end");
+assert(api.oldestEnd(paged.slice().reverse()).id === "m0", "a page listed newest first has the same older end");
+assert(api.oldestEnd([{ id: "new", t: 5 }, { id: "old", t: 4 }]).id === "old", "two messages are ordered by time");
+assert(api.oldestEnd([]).id === "", "an empty page has no end");
 assert(api.normalizeChatId("false_1555@c.us_ABCDEF") === "1555@c.us", "a message row still names its chat");
 assert(api.describeChat({ id: { toString() { return "1555@c.us"; } }, formattedTitle: "Ada" }).id === "1555@c.us", "a chat id that only prints as text is kept");
 const throwing = { id: "1555@g.us" };
@@ -249,6 +254,22 @@ assert(api.nearViewport(fakeRow(100, 200)), "a message on screen is close enough
 assert(api.nearViewport(fakeRow(-700, -100)), "a message just above the screen is shown before you reach it");
 assert(!api.nearViewport(fakeRow(-5000, -4000)), "a message far above the screen waits until you scroll there");
 assert(!api.nearViewport(fakeRow(3000, 3200)), "a message far below the screen waits until you scroll there");
+for (const text of ["5 unread messages", "1 UNREAD MESSAGE", "3 mensagens não lidas", "2 mensajes no leídos", "4 הודעות שלא נקראו"]) {
+  assert(api.unreadMarkerText(text), "the unread marker is recognized: " + text);
+}
+assert(!api.unreadMarkerText("Today") && !api.unreadMarkerText("12/20/2026") && !api.unreadMarkerText("unread " + "x".repeat(80)), "dates and long text are not the unread marker");
+assert(api.unreadMarkerText("4 непрочитанных сообщения", true) && !api.unreadMarkerText("4 непрочитанных сообщения"), "in other languages only the announced count is the marker");
+assert(api.markerCount("5 unread messages") === 5 && api.markerCount("1,234 unread messages") === 1234 && api.markerCount("1.234 mensagens não lidas") === 1234, "the marker's number is read with its separators");
+assert(api.markerCount("unread messages") === 0, "a marker without digits has no number");
+assert(api.windowBounds("unread", now, 0, now - 5 * hour).start === now - 5 * hour, "a missed range starts where it was told to");
+const thisYear = new Date().getFullYear();
+const at = (...parts) => new Date(...parts).getTime();
+const span = (from, to, more) => api.spanLabel({ window_start_ms: from, window_end_ms: to, ...more }).replace(/\s/g, " ");
+assert(span(at(thisYear, 5, 3, 13, 5), at(thisYear, 5, 3, 16, 57)) === "Jun 3, 1:05 PM – 4:57 PM", "a one-day summary writes its date once");
+assert(span(at(thisYear, 5, 2, 21, 10), at(thisYear, 5, 3, 16, 57)) === "Jun 2, 9:10 PM – Jun 3, 4:57 PM", "a summary across days dates both ends");
+assert(span(at(2020, 5, 3, 13, 5), at(2020, 5, 3, 16, 57)).includes("2020"), "an older year is shown");
+assert(span(at(thisYear, 5, 3, 9), at(thisYear, 5, 3, 16), { covered_from_ms: at(thisYear, 5, 3, 12) }).startsWith("Jun 3, 9:00 AM"), "a complete summary covers its whole range");
+assert(span(at(thisYear, 5, 3, 9), at(thisYear, 5, 3, 16), { covered_from_ms: at(thisYear, 5, 3, 12), sampled: true }).startsWith("Jun 3, 12:00 PM"), "a partial summary shows only what was covered");
 assert(source.includes('item.textContent = "• " + point'), "each summary point is drawn with a bullet");
 assert(api.summaryColors(false).bg === "rgba(244,229,249,.90)", "light summary cards use a translucent violet tint");
 assert(api.summaryColors(true).bg === "rgba(63,42,72,.90)", "dark summary cards use a translucent violet tint");
