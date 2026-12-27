@@ -989,7 +989,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
 
   const PHOTO_CSS = `
 :host{all:initial;position:fixed;inset:0;z-index:100001;display:block}
-.ph{position:absolute;inset:0;display:flex;flex-direction:column;background:#0b0c0cf2;color:#fff;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;filter:var(--wr-transcript-idle-filter,none)}
+.ph{position:absolute;inset:0;display:flex;flex-direction:column;background:#0b0c0c;color:#fff;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;filter:var(--wr-transcript-idle-filter,none)}
 .top{display:flex;align-items:center;gap:4px;height:60px;padding:0 16px 0 20px;flex:none}.top b{flex:1;min-width:0;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.top output{width:52px;text-align:center;font-variant-numeric:tabular-nums}
 button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer}button:hover{background:#ffffff24}button:focus-visible{outline:2px solid #21c063}button:disabled{opacity:.35;cursor:default}
 .stage{position:relative;flex:1;min-height:0;margin:0 16px 16px;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
