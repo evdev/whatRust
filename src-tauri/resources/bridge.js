@@ -306,6 +306,8 @@
   // account (zoom_step). Native webview zoom is switched off in window.rs, so
   // there is no second zoom to fight with. Only exact modifier combos are taken
   // (never Alt/AltGr, never mid-composition), everything else reaches WhatsApp.
+  // A photo open in the news reader takes these gestures for itself.
+  function photoOpen() { return !!document.getElementById("__whatrust_news_photo"); }
   function zoomKeyAction(e) {
     if (e.isComposing || e.keyCode === 229 || e.altKey) return null;
     if (!(IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) return null;
@@ -318,7 +320,7 @@
   window.addEventListener("keydown", function (e) {
     if (e.defaultPrevented) return;
     var action = zoomKeyAction(e);
-    if (!action) return;
+    if (!action || photoOpen()) return;
     e.preventDefault();
     e.stopPropagation();
     invoke("zoom_step", { action: action });
@@ -347,7 +349,7 @@
     return !e.altKey && (IS_MAC ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey);
   }
   function zoomWheel(e) {
-    if (!zoomWheelModifier(e)) return;
+    if (!zoomWheelModifier(e) || photoOpen()) return;
     e.preventDefault();
     if (wheelBusy) return;
     wheelAcc += e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);

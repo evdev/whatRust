@@ -623,6 +623,7 @@
     expanded: "M4 4h16v8H4zM4 16h16M4 20h11", titles: "M4 6h16M4 12h16M4 18h16", magazine: "M4 5h5v5H4zM13 6h7M13 9h5M4 14h5v5H4zM13 15h7M13 18h5", cards: "M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z",
     bubble: "M5 5h14v10H10l-5 4z", news: "M4 5h13v14H6a2 2 0 0 1-2-2zM17 9h3v8a2 2 0 0 1-2 2M7 9h7M7 12h7M7 15h4", more: "M12 5v.01M12 12v.01M12 19v.01",
     search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20", play: "M8 5l11 7-11 7z", close: "M6 6l12 12M18 6L6 18",
+    plus: "M12 5v14M5 12h14", minus: "M5 12h14",
     pop: "M14 4h6v6M20 4l-8 8M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"
   };
   function icon(name, size) {
@@ -680,6 +681,7 @@ h2{margin:18px 12px 6px;font-size:14px;font-weight:600;color:var(--dim)}
 .t,.snip,.pic,.text,.linkcard{filter:var(--wr-transcript-preview-filter,none)}.t:hover,.snip:hover,.pic:hover,.text:hover,.linkcard:hover{filter:none}h1,.avatar,.by{filter:var(--wr-transcript-name-filter,none)}h1:hover,.avatar:hover,.by:hover{filter:none}
 .when{font-size:13px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .pic{position:relative;flex:none;overflow:hidden;border-radius:8px;background:var(--up);color:var(--dim);display:flex;align-items:center;justify-content:center}.pic img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.pic.photo{cursor:zoom-in}.pic.photo:focus-visible{outline:2px solid var(--ac);outline-offset:2px}
 .badge{position:relative;z-index:1;width:40px;height:40px;border-radius:50%;background:#0009;color:#fff;display:flex;align-items:center;justify-content:center}
 .magazine .row{display:flex;gap:18px;padding:14px 12px;align-items:flex-start}.magazine .main{flex:1;min-width:0}.magazine .open{width:100%;display:block}
 .head{display:flex;gap:10px;align-items:baseline}.head .t{flex:1;min-width:0}.head .dot{transform:translateY(-1px)}.magazine .t{font-size:17px;line-height:1.3}.magazine .snip{margin:5px 0 0;margin-inline-start:18px;font-size:14.5px;line-height:1.5}
@@ -973,9 +975,184 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   function pictureBox(item) {
     const box = el("div", { class: "pic" });
     if (item.kind !== "image") box.append(el("span", { class: "badge" }, icon("play", 20)));
+    else {
+      Object.entries({ class: "pic photo", role: "button", tabindex: 0, title: L("Ver a foto inteira", "View full photo"), "aria-label": L("Ver a foto inteira", "View full photo") }).forEach(([name, value]) => box.setAttribute(name, value));
+      box.addEventListener("click", () => openPhoto(item, box));
+      box.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openPhoto(item, box); } });
+    }
     if (pictures.has(item.id)) show(box, pictures.get(item.id), "");
     else if (view.seen) { view.seen.observe(box); view.boxes.set(box, item); }
     return box;
+  }
+
+  // ---- One photo, full size ----------------------------------------------
+
+  const PHOTO_CSS = `
+:host{all:initial;position:fixed;inset:0;z-index:100001;display:block}
+.ph{position:absolute;inset:0;display:flex;flex-direction:column;background:#0b0c0cf2;color:#fff;font:14px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;filter:var(--wr-transcript-idle-filter,none)}
+.top{display:flex;align-items:center;gap:4px;height:60px;padding:0 16px 0 20px;flex:none}.top b{flex:1;min-width:0;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.top output{width:52px;text-align:center;font-variant-numeric:tabular-nums}
+button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer}button:hover{background:#ffffff24}button:focus-visible{outline:2px solid #21c063}button:disabled{opacity:.35;cursor:default}
+.stage{position:relative;flex:1;min-height:0;margin:0 16px 16px;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+.stage img{position:absolute;left:0;top:0;max-width:none;transform-origin:0 0;cursor:zoom-in}.zoomed img{cursor:grab}.stage.held img{cursor:grabbing}
+.note{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);padding:8px 16px;border-radius:18px;background:#000b}[hidden]{display:none!important}
+@media (prefers-reduced-motion:no-preference){.eased img{transition:transform .16s ease-out}}`;
+  let photoView = null;
+  function closePhoto() {
+    if (!photoView) return;
+    const old = photoView;
+    photoView = null;
+    root.removeEventListener("resize", old.fit);
+    old.host.remove();
+    if (!view) return;
+    // The list may have been redrawn meanwhile.
+    if (old.from.isConnected) old.from.focus({ preventScroll: true }); else if (view.scroll) view.scroll.focus({ preventScroll: true });
+  }
+  function openPhoto(item, from) {
+    closePhoto();
+    const title = headline(item).title, at = epoch;
+    const host = el("div", { id: "__whatrust_news_photo", role: "dialog", "aria-modal": "true", "aria-label": title });
+    const img = el("img", { alt: title, draggable: "false", hidden: true }), note = el("div", { class: "note", role: "status", text: L("Carregando a foto…", "Loading photo…") });
+    const stage = el("div", { class: "stage" }, img, note), level = el("output");
+    // scale is screen pixels for one pixel of the photo; x and y place its corner.
+    const now = photoView = { host, from, fit: () => {} };
+    let width = 0, height = 0, scale = 1, least = 1, most = 1, x = 0, y = 0, sharp = false;
+    const zoomed = () => scale > least * 1.001;
+    const inside = (value, size, room) => size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, value));
+    const paint = eased => {
+      x = inside(x, width * scale, stage.clientWidth);
+      y = inside(y, height * scale, stage.clientHeight);
+      stage.classList.toggle("eased", !!eased);
+      stage.classList.toggle("zoomed", zoomed());
+      img.style.transform = "translate(" + x + "px," + y + "px) scale(" + scale + ")";
+      level.textContent = sharp ? Math.round(scale * 100) + "%" : "";
+      out.disabled = !width || !zoomed();
+      closer.disabled = !width || scale >= most * 0.999;
+    };
+    // The point under px, py stays where it is.
+    const zoom = (to, px, py, eased) => {
+      if (!width) return;
+      const next = Math.min(most, Math.max(least, to));
+      if (px === undefined) { px = stage.clientWidth / 2; py = stage.clientHeight / 2; }
+      x = px - (px - x) * next / scale;
+      y = py - (py - y) * next / scale;
+      scale = next;
+      paint(eased);
+    };
+    const pan = (dx, dy) => { x += dx; y += dy; paint(); };
+    now.fit = () => {
+      if (!width) return;
+      const whole = !zoomed(), room = Math.min(stage.clientWidth / width, stage.clientHeight / height);
+      // Only the small picture shown while loading is stretched.
+      least = sharp ? Math.min(1, room) : room;
+      most = Math.max(least * 6, 4);
+      scale = whole ? least : Math.min(most, Math.max(least, scale));
+      paint();
+    };
+    const place = event => { const box = stage.getBoundingClientRect(); return [event.clientX - box.left, event.clientY - box.top]; };
+    const out = iconButton("minus", L("Diminuir", "Zoom out"), () => zoom(scale / 1.5, undefined, undefined, true));
+    const closer = iconButton("plus", L("Ampliar", "Zoom in"), () => zoom(scale * 1.5, undefined, undefined, true));
+    const close = iconButton("close", L("Fechar", "Close"), closePhoto, 22);
+    const buttons = [out, closer, close];
+
+    let held = null;
+    stage.addEventListener("pointerdown", event => {
+      if (event.button || event.ctrlKey || held) return;
+      held = { id: event.pointerId, x: event.clientX, y: event.clientY, moved: false };
+      try { stage.setPointerCapture(event.pointerId); } catch (_) {}
+    });
+    stage.addEventListener("pointermove", event => {
+      if (!held || event.pointerId !== held.id) return;
+      const dx = event.clientX - held.x, dy = event.clientY - held.y;
+      if (!held.moved && Math.hypot(dx, dy) < 5) return;
+      held.moved = true;
+      held.x = event.clientX;
+      held.y = event.clientY;
+      stage.classList.add("held");
+      pan(dx, dy);
+    });
+    const release = event => {
+      if (!held || event.pointerId !== held.id) return;
+      const moved = held.moved;
+      held = null;
+      stage.classList.remove("held");
+      if (moved || event.type !== "pointerup") return;
+      const [px, py] = place(event);
+      if (width && px >= x && px <= x + width * scale && py >= y && py <= y + height * scale) zoom(zoomed() ? least : Math.max(1, least * 2.5), px, py, true);
+      // A click beside the photo closes it, once the click has ended here
+      // rather than on the page below.
+      else setTimeout(() => { if (photoView === now) closePhoto(); }, 0);
+    };
+    stage.addEventListener("pointerup", release);
+    stage.addEventListener("pointercancel", release);
+    // A pinch comes as a wheel turn with Ctrl in Chrome's engine, and as
+    // gesture events in Safari's.
+    host.addEventListener("wheel", event => {
+      event.preventDefault();
+      event.stopPropagation();
+      const unit = event.deltaMode === 1 ? 33 : event.deltaMode === 2 ? 400 : 1;
+      if (event.ctrlKey || event.metaKey) zoom(scale * Math.exp(-Math.max(-60, Math.min(60, event.deltaY * unit)) * 0.01), ...place(event));
+      else if (zoomed()) pan(-event.deltaX * unit, -event.deltaY * unit);
+    }, { passive: false });
+    let began = 1;
+    host.addEventListener("gesturestart", event => { event.preventDefault(); began = scale; });
+    host.addEventListener("gesturechange", event => { event.preventDefault(); if (event.scale > 0) zoom(began * event.scale, ...place(event)); });
+    host.addEventListener("gestureend", event => event.preventDefault());
+    ["click", "dblclick", "pointerdown", "mousedown", "pointerup", "mouseup", "contextmenu"].forEach(name => host.addEventListener(name, event => event.stopPropagation()));
+
+    now.key = event => {
+      const key = event.key, step = 80;
+      if (key === "Escape") closePhoto();
+      else if (key === "+" || key === "=") zoom(scale * 1.5, undefined, undefined, true);
+      else if (key === "-") zoom(scale / 1.5, undefined, undefined, true);
+      else if (key === "0") zoom(least, undefined, undefined, true);
+      else if (key === "ArrowLeft") pan(step, 0);
+      else if (key === "ArrowRight") pan(-step, 0);
+      else if (key === "ArrowUp") pan(0, step);
+      else if (key === "ArrowDown") pan(0, -step);
+      else if (key === "Tab") {
+        const open = buttons.filter(node => !node.disabled), here = open.indexOf(host.shadowRoot.activeElement);
+        open[(here + (event.shiftKey ? open.length - 1 + (here < 0) : 1)) % open.length].focus();
+      } else return false;
+      return true;
+    };
+
+    const draw = (url, full) => new Promise((done, fail) => {
+      const next = new Image();
+      next.onerror = fail;
+      next.onload = () => {
+        if (photoView !== now || !next.naturalWidth) { done(); return; }
+        // Zoomed in already on the small one: stay at the same place.
+        if (width) scale *= width / next.naturalWidth;
+        least *= width ? width / next.naturalWidth : 1;
+        width = next.naturalWidth;
+        height = next.naturalHeight;
+        sharp = full;
+        img.src = url;
+        img.hidden = false;
+        now.fit();
+        done();
+      };
+      next.src = url;
+    });
+    const shadow = host.attachShadow({ mode: "open" });
+    shadow.append(el("style", { text: PHOTO_CSS }), el("div", { class: "ph" }, el("div", { class: "top" }, el("b", { dir: "auto", text: title }), out, level, closer, close), stage));
+    paint();
+    doc.body.append(host);
+    root.addEventListener("resize", now.fit);
+    close.focus({ preventScroll: true });
+    (async () => {
+      const small = from.querySelector("img");
+      if (!pictures.has(item.id) && small && small.src) await draw(small.src, false).catch(() => {});
+      let ok = false;
+      try {
+        const url = pictures.get(item.id) || await photo(item);
+        if (url && at === epoch) { await draw(url, true); ok = true; }
+      } catch (_) { /* WhatsApp no longer has it. */ }
+      if (photoView !== now) return;
+      log("photo opened ok=" + ok);
+      note.hidden = ok;
+      if (!ok) note.textContent = width ? L("A foto em tamanho real não está mais disponível.", "The full-size photo is no longer available.") : L("Esta foto não está mais disponível.", "This photo is no longer available.");
+    })();
   }
 
   // ---- Reader ------------------------------------------------------------
@@ -1150,6 +1327,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   function closeReader(gone) {
     if (!view) return;
     const old = view;
+    closePhoto();
     // After a lock or an account change the marks have nowhere safe to go.
     if (gone) skimmed = []; else { passed(old); sendPassed(); }
     view = null;
@@ -1571,7 +1749,8 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     const main = button("open", "", open, el("span", { class: "head" }, dot, title), lead && el("span", { class: "snip", dir: "auto", text: lead }));
     const foot = el("div", { class: "foot" }, el("span", { class: "when by", text: clock(item.sent_at) + (item.author ? " · " + item.author : "") }), tools);
     const image = picture && pictureBox(item);
-    if (image) image.addEventListener("click", open);
+    // A photo opens on its own. A video's picture leads to the story that plays it.
+    if (image && item.kind !== "image") image.addEventListener("click", open);
     if (layout === "cards") node.append(...[image, main, foot].filter(Boolean));
     else node.append(...[el("div", { class: "main" }, main, foot), image].filter(Boolean));
     return node;
@@ -2055,6 +2234,15 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   }
 
   root.addEventListener("keydown", event => {
+    if (photoView) {
+      if (event.isComposing) return;
+      // With Cmd or Ctrl only the zoom keys are taken, in place of the app's own.
+      const held = event.metaKey || event.ctrlKey || event.altKey;
+      if (held && (event.altKey || !/^[-+=0]$/.test(event.key))) return;
+      if (photoView.key(event)) event.preventDefault();
+      event.stopImmediatePropagation();
+      return;
+    }
     if (!view || view.host.hidden || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
     if (view.picker || view.clip) return;
     const focus = doc.activeElement;

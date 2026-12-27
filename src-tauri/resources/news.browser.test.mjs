@@ -431,3 +431,41 @@ test("right-click marks every story down to this one, in the order on screen", o
   failNext = "mark"; right("Item 4"); menu().querySelector("button").click(); await until(() => toastText().includes("Could not save"), "failure"); check(read() === "Item 1,Item 2" && count() === "7 unread stories", "not undone");
   byLabel("Cards").click(); await until(() => ui().querySelector(".cards"), "cards"); right("Item 5"); check(!menu(), "menu in cards");
 `));
+
+test("a photo opens full size from the lists and from a story, and zooms", options, () => run(`
+  const shape = (w, h) => { const canvas = document.createElement("canvas"); canvas.width = w; canvas.height = h; canvas.getContext("2d").fillRect(0, 0, w, h); return canvas.toDataURL("image/jpeg"); };
+  let block = null; const real = WPP.chat.downloadMedia; WPP.chat.downloadMedia = async id => { if (block) await block; return real(id); };
+  models[NEWS].history.push(message(NEWS, 60, shape(96, 64), { type: "image", caption: "Big photo", picture: shape(2400, 1600) }), message(NEWS, 61, "", { type: "image", caption: "Gone photo", picture: "data:text/plain,x" }));
+  models[NEWS].unreadCount = 2; ${tagged}
+  const viewer = () => { const node = document.getElementById("__whatrust_news_photo"); return node && node.shadowRoot; }, img = () => viewer().querySelector("img"), stage = () => viewer().querySelector(".stage");
+  const box = () => img().getBoundingClientRect(), room = () => stage().getBoundingClientRect(), level = () => viewer().querySelector("output").textContent;
+  const point = (type, x, y, more = {}) => stage().dispatchEvent(new PointerEvent(type, { pointerId: 1, button: 0, clientX: x, clientY: y, bubbles: true, composed: true, cancelable: true, ...more }));
+  const tap = (x, y) => { point("pointerdown", x, y); point("pointerup", x, y); }, near = (a, b, what) => check(Math.abs(a - b) < 2, what + " " + a + " is not " + b), still = () => wait();
+  // Movement does not run on the clock these tests use.
+  const calm = () => { img().style.transition = "none"; };
+  const photo = name => [...ui().querySelectorAll(".row")].find(row => row.querySelector(".t").textContent === name).querySelector(".pic");
+  let let_go; block = new Promise(done => { let_go = done; });
+  photo("Big photo").click(); check(viewer() && !ui().querySelector(".story"), "the story opened instead"); await until(() => !viewer().querySelector(".note").hidden, "no word on loading");
+  let_go(); block = null; await until(() => img().naturalWidth === 2400, "full size"); check(viewer().querySelector(".note").hidden, "still loading"); check(count() === "2 unread stories", "looking at a photo marked it read"); calm();
+  near(box().height, room().height, "fits"); check(box().width <= room().width + 1 && byLabel("Zoom out", viewer()).disabled, "whole photo");
+  const x = box().left + box().width * .25, y = box().top + box().height * .5, spot = () => (x - box().left) / box().width; tap(x, y); await still();
+  check(box().width > room().width, "click did not zoom"); near(spot() * 100, 25, "zoomed elsewhere");
+  const from = box().left; point("pointerdown", 600, 400); point("pointermove", 500, 380); point("pointerup", 500, 380); near(box().left, from - 100, "drag"); check(box().width > room().width, "a drag counted as a click");
+  point("pointerdown", 600, 400); point("pointermove", 9000, 9000); point("pointerup", 9000, 9000); near(box().left, room().left, "dragged past the edge"); check(viewer(), "a drag closed it");
+  const wheel = more => { const event = new WheelEvent("wheel", { clientX: 600, clientY: 400, bubbles: true, composed: true, cancelable: true, ...more }); stage().dispatchEvent(event); return event.defaultPrevented; };
+  check(wheel({ deltaX: 30 }), "wheel reached the page"); near(box().left, room().left - 30, "wheel pan"); tap(600, 400); await still(); near(box().height, room().height, "second click");
+  const wide = box().width; wheel({ deltaY: -30, ctrlKey: true }); check(box().width > wide * 1.2, "pinch"); const pinch = new Event("gesturechange", { bubbles: true, composed: true, cancelable: true }); Object.assign(pinch, { scale: 2, clientX: 600, clientY: 400 });
+  stage().dispatchEvent(new Event("gesturestart", { bubbles: true, composed: true, cancelable: true })); const was = box().width; stage().dispatchEvent(pinch); near(box().width, was * 2, "Safari pinch");
+  key("0"); await still(); near(box().height, room().height, "0"); const small = level(); byLabel("Zoom in", viewer()).click(); await still(); check(level() !== small && box().width > wide * 1.4, "button"); for (let i = 0; i < 12; i++) key("+"); await still(); check(byLabel("Zoom in", viewer()).disabled && level() === "400%", "limit " + level());
+  key("j"); check(!ui().querySelector(".story"), "a key reached the reader"); key("Escape"); check(!viewer() && host(), "Escape");
+  photo("Big photo").click(); await until(() => img().naturalWidth === 2400, "again"); tap(room().left + 3, room().top + 3); await until(() => !viewer(), "click beside it"); check(host() && !ui().querySelector(".story"), "that click went on");
+  photo("Gone photo").click(); await until(() => viewer().querySelector(".note").textContent.includes("no longer available"), "missing photo"); byLabel("Close", viewer()).click(); check(!viewer(), "close button");
+  byLabel("Cards").click(); await until(() => ui().querySelector(".cards"), "cards"); photo("Big photo").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true })); check(viewer(), "cards"); key("Escape");
+  [...ui().querySelectorAll(".row .t")].find(node => node.textContent === "Big photo").click(); await until(() => ui().querySelector(".story"), "the title opens the story"); ui().querySelector(".story .pic").click(); check(viewer(), "from a story"); await until(() => img().naturalWidth === 2400, "story photo");
+  key("Escape"); check(!viewer() && ui().querySelector(".story"), "Escape closed the story too");
+`));
+
+test("a video's picture still opens its story", options, () => run(`
+  models[NEWS].history.push(message(NEWS, 60, "", { type: "video", caption: "A video" })); models[NEWS].unreadCount = 1; ${tagged}
+  ui().querySelector(".row .pic").click(); check(ui().querySelector(".story") && !document.getElementById("__whatrust_news_photo"), "no story");
+`));

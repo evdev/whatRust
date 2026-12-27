@@ -924,6 +924,9 @@ async function testZoomWheelCoalesces() {
   await sleep(200);
   wheel({ deltaY: 5, ctrlKey: true });
   assert(zooms(h).length === 2, "tiny deltas below the threshold do not step");
+  const find = h.document.getElementById;
+  h.document.getElementById = (id) => id === "__whatrust_news_photo" ? {} : find(id);
+  assert(!wheel({ deltaY: -100, ctrlKey: true }).defaultPrevented && !press(h, { key: "=", ctrlKey: true }).defaultPrevented && zooms(h).length === 2, "a photo open in the news reader keeps the zoom gestures");
   const mac = makeHarness({ navigator: { platform: "MacIntel" } });
   assert(!mac.listeners.wheel?.length, "ordinary Mac scrolling has no zoom listener on window");
   press(mac, { key: "Meta", metaKey: true });
