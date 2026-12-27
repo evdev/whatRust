@@ -415,3 +415,19 @@ test("with the setting on, videos of a modest size are downloaded for their firs
   const list = ui().querySelector(".scroll"); hide(true); list.scrollTop = list.scrollHeight; await wait(1500); check(downloaded.join() === "Small", "downloaded while hidden");
   hide(false); await until(() => pic("Far away") && pic("Far away").naturalWidth === 320, "frame after hiding", 8000); clearInterval(slow);
 `));
+
+test("right-click marks every story down to this one, in the order on screen", options, () => run(`
+  models[NEWS].history = []; for (let n = 1; n <= 8; n++) models[NEWS].history.push(message(NEWS, n, "Item " + n)); models[NEWS].unreadCount = 8;
+  ${tagged}
+  const at = text => [...ui().querySelectorAll(".row")].find(item => item.querySelector(".t").textContent === text), read = () => [...ui().querySelectorAll(".row.read .t")].map(item => item.textContent).join();
+  const menu = () => ui().querySelector(".menu.here"), right = text => { const box = at(text).getBoundingClientRect(); const event = new MouseEvent("contextmenu", { bubbles: true, composed: true, cancelable: true, clientX: box.right - 5, clientY: box.top + 5 }); at(text).querySelector(".t").dispatchEvent(event); return event; };
+  check(right("Item 6").defaultPrevented && menu().textContent === "Mark all as read until here", "menu"); const box = menu().getBoundingClientRect(), frame = ui().querySelector(".wr").getBoundingClientRect(); check(box.right <= frame.right && box.bottom <= frame.bottom, "cut off");
+  key("Escape"); check(!menu() && host(), "Escape"); right("Item 6"); const fresh = message(NEWS, 99, "Just in"); models[NEWS].history.push(fresh); emit("chat.new_message", fresh); await until(() => at("Just in"), "new story");
+  check(menu(), "closed by a new story"); menu().querySelector("button").click(); await until(() => count() === "6 unread stories", "marked: " + count()); check(read() === "Item 8,Item 7,Item 6", "read " + read()); check(!menu(), "menu stayed"); check(toastText().includes("3 stories marked as read"), toastText());
+  [...document.querySelectorAll("#__whatrust_news_toast button")][0].click(); await until(() => count() === "9 unread stories" && !read(), "undo");
+  byLabel("Titles only").click(); await until(() => ui().querySelector(".titles"), "titles"); byText("Newest first").click(); await until(() => titles()[0] === "Item 1", "oldest first");
+  right("Item 2"); menu().querySelector("button").click(); await until(() => count() === "7 unread stories", "oldest"); check(read() === "Item 1,Item 2", "read " + read());
+  right("Item 1"); check(menu().querySelector("button").disabled, "nothing to mark"); at("Item 5").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true })); check(!menu(), "outside press");
+  failNext = "mark"; right("Item 4"); menu().querySelector("button").click(); await until(() => toastText().includes("Could not save"), "failure"); check(read() === "Item 1,Item 2" && count() === "7 unread stories", "not undone");
+  byLabel("Cards").click(); await until(() => ui().querySelector(".cards"), "cards"); right("Item 5"); check(!menu(), "menu in cards");
+`));
