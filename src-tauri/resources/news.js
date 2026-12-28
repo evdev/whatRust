@@ -1404,21 +1404,28 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
         // How far back this list has read. Stories it leaves out, such as unread
         // ones in the list of read ones, must not be asked for again.
         now.past = now.past || (oldest ? oldest.id : "");
-        // A page can hold only reactions, stickers or notices.
-        for (let page = 0; now.past && !reply.items.length && page < 6; page++) {
+        const shown = new Set(now.items.map(item => item.id));
+        // A page can hold only reactions, stickers or notices, and hundreds of
+        // unread stories can lie before the next read one.
+        for (let page = 0; now.past && !reply.items.length && page < 80; page++) {
           const rows = await history(now.chat, 50, now.past);
           if (view !== now || now.ask !== ask) return;
-          await save(now.chat, rows);
+          const stored = await save(now.chat, rows);
           const end = olderEnd(rows).id;
           now.past = end === now.past ? "" : end;
-          reply = await call("list", now.chat, args);
+          // A message that came late has an old time and ends the list, while
+          // newer ones are still being read. Those belong above it.
+          const above = stored.filter(item => last && !shown.has(item.id) && compare(item, last) > 0).map(item => item.sent_at);
+          reply = await call("list", now.chat, above.length ? listing(now, { sent_at: Math.max(...above) + 1, id: "" }, 100) : args);
           if (view !== now || now.ask !== ask) return;
+          reply.items = reply.items.filter(item => !shown.has(item.id));
         }
         if (!reply.items.length) now.olderDone = true;
       }
       if (first) now.items = [];
       const known = new Set(now.items.map(item => item.id));
       now.items.push(...reply.items.filter(item => !known.has(item.id)));
+      if (!first) now.items.sort(args.order === "oldest" ? compare : (a, b) => compare(b, a));
       now.more = reply.more || (!now.olderDone && !now.query && /^(?:all|read)$/.test(now.filter) && now.items.length > 0);
     } catch (error) {
       if (view !== now || now.ask !== ask) return;
@@ -2126,6 +2133,8 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     function seek(to) {
       if (!speech || !loaded || !Number.isFinite(to)) return;
       to = Math.max(0, Math.min(speech.length(), to));
+      // Already on the way to the next story.
+      if (between && to > loaded - 0.05) { place(); return; }
       ended = between = false;
       if (to > loaded - 0.05 && speech.length() > loaded) { attach(to); paint(); return; }
       audio.currentTime = Math.min(to, loaded);
@@ -2168,13 +2177,15 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       for (let tries = 0; !next && by > 0 && showing.more && tries < 20; tries++) {
         if (showing.busy) await new Promise(done => setTimeout(done, 200)); else await load(false);
         if (ear !== now || mine !== turn || view !== showing) return;
-        // Paused meanwhile: Play goes on from here.
-        if (alone && !now.wanted) return;
+        // Paused meanwhile: Play goes on from here. Or rewound, to hear more
+        // of this story.
+        if (alone && (!now.wanted || !between)) return;
         next = neighbour(by);
       }
       if (next) { now.read(next); return; }
-      if (alone) finish();
-      else toast(by > 0 ? L("Não há mais notícias", "No more stories") : L("Esta é a primeira notícia", "This is the first story"));
+      // This story can have ended while the next one was looked for.
+      if (alone || ended && now.wanted) finish();
+      if (!alone) toast(by > 0 ? L("Não há mais notícias", "No more stories") : L("Esta é a primeira notícia", "This is the first story"));
     }
     // The page follows the voice, unless the person is looking at another story.
     function follow(item) {
@@ -2222,6 +2233,14 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       } catch (_) { /* The chat's own picture stays. */ }
     }
 
+    // What would talk over the story: a video on the page, a voice message, or
+    // a video in its own window.
+    function hush() {
+      if (view) view.frame.querySelectorAll("video, audio").forEach(node => node.pause());
+      if (root.__wrMediaInterruption) root.__wrMediaInterruption.pauseVoice();
+      if (root.__wrVideoPopoutPause) root.__wrVideoPopoutPause();
+    }
+
     now.read = (item, again) => {
       const mine = ++turn;
       drop(speech);
@@ -2229,11 +2248,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       loaded = 0;
       waiting = ended = between = dragging = false;
       if (!again) follow(item);
-      // A video on the page would talk over the story.
-      view.frame.querySelectorAll("video, audio").forEach(node => node.pause());
-      // So would a voice message, or a video in its own window.
-      if (root.__wrMediaInterruption) root.__wrMediaInterruption.pauseVoice();
-      if (root.__wrVideoPopoutPause) root.__wrVideoPopoutPause();
+      hush();
       now.item = item;
       now.wanted = true;
       // Before the sound starts, so that what is paused can't be this.
@@ -2267,6 +2282,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       if (!speech || speech.error) { now.read(now.item, true); return; }
       now.wanted = true;
       if (between) { step(1, true); paint(); return; }
+      hush();
       interrupt("begin");
       control(true);
       if (ended) { ended = false; audio.currentTime = 0; }
