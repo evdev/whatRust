@@ -486,6 +486,18 @@ test("the list of read stories reaches past unread ones to older read ones", opt
   byText("Read").click(); await until(() => titles().includes("Story number 200"), "older ones", 8000);
 `));
 
+test("the list of read stories reaches past a thousand unread ones", options, () => run(`
+  models[NEWS].history.length = 0; for (let n = 1; n <= 1200; n++) models[NEWS].history.push(message(NEWS, n, "Story number " + n, { t: Math.floor(NOW / 1000) - 5000 + n })); models[NEWS].unreadCount = 1000; ${tagged}
+  const items = saved[who][NEWS].items; items.splice(0, items.length, ...items.filter(item => !item.read)); ui().querySelector(".row .t").click(); await until(() => count() === "999 unread stories", "opened"); key("Escape");
+  byText("Read").click(); await until(() => titles().includes("Story number 200"), "older ones", 12000);
+`));
+
+test("a message that arrived late does not end the list of all stories", options, () => run(`
+  models[NEWS].history.length = 0; for (let n = 1; n <= 400; n++) models[NEWS].history.push(message(NEWS, n, "Story number " + n, { t: Math.floor(NOW / 1000) - 5000 + n })); models[NEWS].history.splice(-20, 0, message(NEWS, 999, "Late", { t: Math.floor(NOW / 1000) - 900000 })); models[NEWS].unreadCount = 3; ${tagged}
+  byText("All").click(); for (let i = 0; i < 100 && titles().length < 401; i++) { await wait(150); const list = ui().querySelector(".scroll"); list.scrollTop = list.scrollHeight; list.dispatchEvent(new Event("scroll")); }
+  const { view } = window.__wrNewsApi.state(); check(titles().length === 401, "shown " + titles().length); check(titles().at(-1) === "Late" && view.items.every((item, at) => !at || view.items[at - 1].sent_at >= item.sent_at), "wrong order");
+`));
+
 test("a message that arrives late does not hide the posts around it", options, () => run(`${arrive}${tagged}
   await away(); arrive(200, 399); models[NEWS].history.splice(-20, 0, message(NEWS, 999, "Late", { t: Math.floor(NOW / 1000) - 900000 }));
   press(row(NEWS)); await until(() => stored() === 200, "all of them", 9000);
@@ -520,7 +532,7 @@ const player = `
   Object.defineProperties(proto, { paused: { get() { return of(this).paused; } }, ended: { get() { return of(this).long > 0 && of(this).at >= of(this).long; } }, seeking: { get: () => false },
     currentTime: { get() { return of(this).at; }, set(value) { of(this).at = Math.min(value, of(this).long); setTimeout(() => fire(this, "timeupdate"), 0); } },
     src: { get() { return of(this).url; }, set(value) { sound = this; Object.assign(of(this), { url: value, at: 0, long: 0 }); this.setAttribute("data-src", value); fetch(value).then(reply => reply.arrayBuffer()).then(file => { of(this).long = (file.byteLength - 44) / 200; fire(this, "loadedmetadata"); }); } } });
-  proto.play = async function () { const mine = of(this); if (mine.paused) { mine.paused = false; fire(this, "play"); } }; proto.pause = function () { const mine = of(this); if (!mine.paused) { mine.paused = true; fire(this, "pause"); } }; proto.load = function () {};
+  proto.play = async function () { const mine = of(this); if (mine.long && mine.at >= mine.long) mine.at = 0; if (mine.paused) { mine.paused = false; fire(this, "play"); } }; proto.pause = function () { const mine = of(this); if (!mine.paused) { mine.paused = true; fire(this, "pause"); } }; proto.load = function () {};
   const forward = seconds => { const mine = of(sound); if (mine.paused) throw new Error("not playing"); mine.at = Math.min(mine.long, mine.at + seconds); fire(sound, "timeupdate"); if (mine.at >= mine.long) { mine.paused = true; fire(sound, "ended"); } };
   const session = {}, handlers = {}; Object.defineProperty(navigator, "mediaSession", { value: { setActionHandler: (name, run) => { handlers[name] = run; }, setPositionState: value => { session.place = value; }, set metadata(value) { session.data = value; }, set playbackState(value) { session.state = value; } } });
   window.MediaMetadata = class { constructor(values) { Object.assign(this, values); } };
@@ -592,12 +604,31 @@ test("a pause between two stories holds, and Play goes on to the next", options,
   byLabel("Play", bar()).click(); await until(() => track() !== name && playing(), "did not go on");
 `));
 
+// The last loaded story has ended, and the next one is still being looked for.
+const between = total => `
+  models[NEWS].history.length = 0; for (let n = 1; n <= ${total}; n++) models[NEWS].history.push(message(NEWS, n, n === 1 ? "" : "Story number " + n, n === 1 ? { type: "image" } : {})); models[NEWS].unreadCount = ${total}; speech.prefs.auto_next = true; ${tagged}
+  const { view } = window.__wrNewsApi.state(); await until(() => !view.busy && view.more, "a first page"); const last = view.items[view.items.length - 1], name = last.text;
+  ui().querySelector('.row[data-story="' + last.id + '"] .t').click(); await until(() => byText("Listen"), "button"); delayReply = request => request.action === "list" ? 1500 : 0; byText("Listen").click();
+  await until(playing, "sound"); await wait(300); forward(999); await wait(300); check(track() === name && window.__wrNewsListening(), "went on early"); const end = sound.currentTime;`;
+
+test("rewinding while the next story loads stays with this one", options, () => run(`${player}${between(90)}
+  byLabel("Forward 15 seconds", bar()).click(); await wait(50); near(sound.currentTime, end, "forward started over");
+  byLabel("Back 15 seconds", bar()).click(); await wait(3000); check(track() === name && playing(), "thrown to " + track());
+  forward(999); await until(() => track() !== name && playing(), "did not go on");
+`));
+
+test("asking for a next story that is not there ends the reading", options, () => run(`${player}${between(41)}
+  byLabel("Next story", bar()).click(); await until(() => toastText() === "No more stories", "no word on it", 9000);
+  check(!window.__wrNewsListening() && calls.interrupt.at(-1) === "end" && byLabel("Play", bar()), "still listening: " + calls.interrupt.join());
+`));
+
 test("the player keeps its keys, pauses what plays in WhatsApp, and hides names from the system when asked", options, () => run(`${player}
   let asked = 0, masked = false; window.__wrMediaInterruption = { pauseVoice: () => { asked++; } }; window.__wrVideoPopoutPause = () => { asked++; }; window.__whatrustPrivacy = { masksNotifications: () => masked }; ${tagged}
   check(!window.__wrNewsListening(), "listening already"); openRow("Story number 6"); await until(() => byText("Listen"), "button"); byText("Listen").click(); await until(playing, "sound"); check(asked === 2 && window.__wrNewsListening(), "other sound not paused");
   const voice = bar().querySelector("select[aria-label=Voice]"); voice.focus(); for (const name of ["s", "m", "k", "Escape"]) { const event = new KeyboardEvent("keydown", { key: name, bubbles: true, composed: true, cancelable: true }); voice.dispatchEvent(event); check(!event.defaultPrevented, name + " was taken"); } check(!calls.star.length && track() === "Story number 6", "a key acted");
   check(session.data.title === "Story number 6", "title"); masked = true; window.__wrNewsPrivacyChanged(); check(!JSON.stringify(session.data).includes("Story") && !JSON.stringify(session.data).includes("Harbor") && !session.data.artwork.length, "still named " + JSON.stringify(session.data)); masked = false; window.__wrNewsPrivacyChanged(); check(session.data.title === "Story number 6", "name not back");
   byText("Pause").click(); check(!window.__wrNewsListening(), "paused");
+  const film = document.createElement("video"); let stopped = 0; film.pause = () => { stopped++; }; ui().querySelector(".story").append(film); byLabel("Play", bar()).click(); await until(playing, "resumed"); check(asked === 4 && stopped === 1, "resuming left other sound playing: " + asked + " " + stopped);
 `));
 
 test("in the expanded list the voice moves down the page", options, () => run(`${player}${tagged}
