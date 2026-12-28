@@ -1889,19 +1889,27 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
    * of the system. The first starts playing at once. Whenever playback reaches
    * the end of what it has, it goes on with everything made since, so the
    * whole story can be rewound like one recording. */
-  const SKIP = 15, SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5];
+  const SKIP = 15, SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5], AFTER_TITLE = 0.6, AFTER_STORY = 0.8;
   let ear = null;
+  // Also those written without https, such as t.me/news.
+  const LINK_RE = new RegExp(URL_RE.source + "|(?<![\\p{L}\\p{N}@.-])(?:[a-z0-9-]+\\.)+[a-z]{2,}/[^\\s<>\"]*", "giu");
+  function unlinked(line) {
+    const rest = line.replace(LINK_RE, " ");
+    // "Read more:" has nothing to say without its link.
+    return rest !== line && rest.length < 60 && /[:：]\s*$/.test(rest) ? "" : rest;
+  }
   function spoken(item) {
     const lines = item.text ? emailText(item).split("\n") : [];
     if (item.link_title && headline(item).title === item.link_title) lines.unshift(item.link_title);
-    return lines.map(line => line.replace(URL_RE, " ").replace(/[\p{Extended_Pictographic}\p{Regional_Indicator}\u{1F3FB}-\u{1F3FF}\u200d\ufe0f\u20e3]/gu, " ").replace(/[*_~`|<>#^=•▪►▶➤■□●○◆━─═]+/g, " ").replace(/\s+/g, " ").trim())
+    return lines.map(line => unlinked(line).replace(/[\p{Extended_Pictographic}\p{Regional_Indicator}\u{1F3FB}-\u{1F3FF}\u200d\ufe0f\u20e3]/gu, " ").replace(/[*_~`|<>#^=•▪►▶➤■□●○◆━─═]+/g, " ").replace(/\s+/g, " ").trim())
       .filter(line => /[\p{L}\p{N}]/u.test(line))
       // A headline has no full stop, and would run into the text.
       .map(line => /[\p{L}\p{N})"'״”’»]$/u.test(line) ? line + "." : line).join("\n");
   }
-  // Whole sentences, the first few words soon and then larger parts.
-  function portions(text) {
-    const out = [];
+  /* Whole sentences, the first few words soon and then larger parts. The
+   * headline is a part of its own, for the pause after it. */
+  function portions(whole) {
+    const end = whole.indexOf("\n"), titled = end > 0 && end <= 300, text = titled ? whole.slice(end + 1) : whole, out = [];
     let part = "";
     (text.match(/[^]*?(?:[.!?…]+["'”’»)]*(?=\s|$)|[。！？]|\n|$)\s*/g) || []).forEach(sentence => {
       for (let rest = sentence; rest; ) {
@@ -1913,13 +1921,13 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       }
     });
     if (part.trim()) out.push(part);
-    return out;
+    return { titled, parts: titled ? [whole.slice(0, end), ...out] : out };
   }
   const native = (command, args) => root.__TAURI__.core.invoke(command, args);
   const interrupt = event => { try { native("media_interruption_event", { event, id: "news" }).catch(() => {}); } catch (_) {} };
 
   function speechOf(item) {
-    const parts = portions(spoken(item)), sound = [];
+    const { titled, parts } = portions(spoken(item)), sound = [];
     const speech = { id: item.id, info: null, made: 0, done: false, error: "", stopped: false, changed: () => {}, length: () => 0, total: () => 0, blob: null, first: null };
     let rate = 0, bytes = 0, letters = 0;
     const all = parts.join("").length;
@@ -1941,6 +1949,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       sound.push(samples);
       bytes += samples.length;
     };
+    const quiet = seconds => { const samples = new Uint8Array(Math.round(rate * seconds) * 2); sound.push(samples); bytes += samples.length; };
     const work = async some => {
       try {
         if (!speech.info) speech.info = await native("news_listen", { text: spoken(item).slice(0, 4000), save: null });
@@ -1952,6 +1961,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
           letters += text.length;
           speech.made++;
           speech.done = speech.made === parts.length;
+          if (speech.done) quiet(AFTER_STORY); else if (titled && speech.made === 1) quiet(AFTER_TITLE);
           speech.changed();
         }
       } catch (error) {
@@ -2004,12 +2014,12 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     // Not in the page: a list that is drawn again would stop it.
     const audio = doc.createElement("audio");
     const now = ear = { item: null, wanted: false };
-    let speech = null, ahead = null, turn = 0, url = "", loaded = 0, waiting = false, ended = false, dragging = false, known = false, prefs = { rate: 1, auto_next: false, voices: {} };
+    let speech = null, ahead = null, turn = 0, url = "", loaded = 0, waiting = false, ended = false, dragging = false, known = false, early = {}, prefs = { rate: 1, auto_next: false, voices: {} };
 
     const art = el("span", { class: "art", "aria-hidden": "true" }), track = button("track", "", () => { if (view && now.item) openStory(now.item); });
     track.dir = "auto";
-    const auto = el("input", { type: "checkbox", on: { change: () => { prefs.auto_next = auto.checked; keep(); } } });
-    const speed = el("select", { "aria-label": L("Velocidade", "Speed"), title: L("Velocidade", "Speed"), on: { change: () => { prefs.rate = Number(speed.value); audio.defaultPlaybackRate = audio.playbackRate = prefs.rate; keep(); place(); } } }, ...SPEEDS.map(value => el("option", { value, text: value.toLocaleString(lang()) + "×" })));
+    const auto = el("input", { type: "checkbox", on: { change: () => { prefer({ auto_next: auto.checked }); prepare(); } } });
+    const speed = el("select", { "aria-label": L("Velocidade", "Speed"), title: L("Velocidade", "Speed"), on: { change: () => { prefer({ rate: Number(speed.value) }); audio.defaultPlaybackRate = audio.playbackRate = prefs.rate; place(); } } }, ...SPEEDS.map(value => el("option", { value, text: value.toLocaleString(lang()) + "×" })));
     const voice = el("select", { "aria-label": L("Voz", "Voice"), title: L("Voz", "Voice"), on: { change: () => {
       if (voice.value === "more") {
         voice.value = speech.info.voice;
@@ -2037,6 +2047,8 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     view.frame.after(now.bar);
 
     const keep = () => native("news_listen", { text: "", save: prefs }).catch(failed);
+    // What is chosen before the saved choices are here is saved with them.
+    const prefer = choice => { Object.assign(prefs, choice); if (known) keep(); else Object.assign(early, choice); };
     const drop = old => { if (old) { old.stopped = true; old.changed = () => {}; } };
     const media = root.navigator.mediaSession;
     const controls = { play: () => now.play(), pause: () => now.pause(), stop: stopListening, previoustrack: () => step(-1), nexttrack: () => step(1),
@@ -2061,8 +2073,11 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     function voices() {
       const { info } = speech, better = info.voices.length && info.voices[0].quality < 3 && onMac();
       // Later ones can be older than a change made here.
-      if (!known) prefs = info.prefs;
-      known = true;
+      if (!known) {
+        prefs = Object.assign({}, info.prefs, early);
+        known = true;
+        if (Object.keys(early).length) keep();
+      }
       auto.checked = prefs.auto_next;
       if (!SPEEDS.includes(prefs.rate)) prefs.rate = 1;
       speed.value = prefs.rate;
@@ -2103,6 +2118,12 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     }
     function finish() { ended = true; now.wanted = false; interrupt("end"); paint(); }
 
+    // The start of the next story is made ahead, so it follows at once.
+    function prepare() {
+      if (!speech || !speech.done || !prefs.auto_next || ahead || !view) return;
+      const next = neighbour(1);
+      if (next) { ahead = speechOf(next); ahead.make(true); }
+    }
     // The nearest story with something to read, also after the list changed.
     function neighbour(by) {
       const items = view.items, here = items.findIndex(item => item.id === now.item.id), way = oldestFirst(view) ? 1 : -1;
@@ -2190,8 +2211,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
         if (!loaded && own.made) { voices(); attach(0); log("listen ok=true voice=" + (own.info.voices.find(one => one.id === own.info.voice) || {}).quality); }
         else if (waiting) { if (own.error) heard(); else attach(loaded); }
         paint();
-        // The start of the next story is made ahead, so it follows at once.
-        if (own.done && prefs.auto_next && !ahead && view) { const next = neighbour(1); if (next) { ahead = speechOf(next); ahead.make(true); } }
+        prepare();
       };
       if (own.made || own.error) own.changed();
       own.make();

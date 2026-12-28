@@ -484,31 +484,40 @@ const player = `
   window.MediaMetadata = class { constructor(values) { Object.assign(this, values); } };
   const bar = () => ui().querySelector(".ear"), track = () => bar().querySelector(".track").textContent, playing = () => sound && !of(sound).paused && of(sound).long > 0;
   const near = (a, b, what) => check(Math.abs(a - b) < 0.2, what + ": " + a + " is not " + b);
+  // To the end of the story, through each part as it is ready.
+  const over = done => until(() => { if (done()) return true; if (playing()) forward(999); return false; }, "the end");
   const openRow = text => [...ui().querySelectorAll(".row .t")].find(node => node.textContent === text).click();`;
 
 test("a story is read aloud, and the next one follows and is marked read", options, () => run(`${player}${tagged}
   openRow("Story number 6"); await until(() => count() === "2 unread stories", "opened"); byText("Listen").click(); await until(playing, "no sound"); await until(() => byText("Pause"), "button");
-  check(calls.speak[0][0] === "ava" && calls.speak[0][1] === "Story number 6.\\nDetails of story 6 with more words.", "read " + JSON.stringify(calls.speak[0])); check(calls.interrupt[0] === "begin", "other players not paused first");
+  check(calls.speak[0][0] === "ava" && calls.speak[0][1] === "Story number 6.", "read " + JSON.stringify(calls.speak[0])); await until(() => calls.speak.length === 2 && session.place.duration > 6, "the text"); check(calls.speak[1][1] === "Details of story 6 with more words.", "read " + JSON.stringify(calls.speak[1])); check(calls.interrupt[0] === "begin", "other players not paused first");
   check(track() === "Story number 6" && session.data.title === "Story number 6" && session.data.artist === "Harbor City News" && session.state === "playing", "media controls " + JSON.stringify(session));
-  const long = calls.speak[0][1].length / 10; near(session.place.duration, long, "length"); forward(2); near(session.place.position, 2, "position"); byLabel("Forward 15 seconds").click(); near(sound.currentTime, Math.min(long, 17) , "forward"); if (!playing() || sound.ended) byLabel("Back 15 seconds").click(); 
+  const headline = calls.speak[0][1].length / 10, long = headline + 0.6 + calls.speak[1][1].length / 10 + 0.8; near(of(sound).long, headline + 0.6, "pause after the headline"); near(session.place.duration, long, "pauses"); forward(9); await until(() => playing() && of(sound).long > headline + 1, "text after the headline"); near(of(sound).long, long, "length"); handlers.seekto({ seekTime: 0 }); forward(2); near(session.place.position, 2, "position"); byLabel("Forward 15 seconds").click(); near(sound.currentTime, Math.min(long, 17) , "forward"); if (!playing() || sound.ended) byLabel("Back 15 seconds").click(); 
   byLabel("Back 15 seconds").click(); near(sound.currentTime, 0, "back"); byText("Pause").click(); check(!playing() && calls.interrupt.at(-1) === "pause" && byText("Resume"), "pause"); handlers.play(); await until(playing, "media key");
   byLabel("Next story", bar()).click(); await until(() => track() === "Story number 5" && playing(), "next"); check(ui().querySelector(".story h2").textContent === "Story number 5" && count() === "1 unread story", "the page did not follow, or it was not marked read");
-  forward(99); await wait(100); check(!playing() && track() === "Story number 5" && calls.interrupt.at(-1) === "end", "went on without being asked");
+  await over(() => byLabel("Play", bar())); await wait(100); check(!playing() && track() === "Story number 5" && calls.interrupt.at(-1) === "end", "went on without being asked");
   const auto = bar().querySelector("input[type=checkbox]"); auto.click(); await until(() => speech.prefs.auto_next, "saved"); byLabel("Play", bar()).click(); await until(playing, "again"); near(sound.currentTime, 0, "from the start");
-  forward(99); await until(() => track() === "Story number 4" && playing(), "auto"); check(count() === "No unread stories", count()); handlers.previoustrack(); await until(() => track() === "Story number 5" && playing(), "previous");
+  await over(() => track() === "Story number 4"); await until(playing, "auto"); check(count() === "No unread stories", count()); handlers.previoustrack(); await until(() => track() === "Story number 5" && playing(), "previous");
   byText("Stories").click(); await until(() => !ui().querySelector(".story"), "list"); check(playing() && bar(), "going back stopped it"); handlers.nexttrack(); await until(() => track() === "Story number 4" && playing(), "from the list"); check(!ui().querySelector(".story"), "a story opened by itself");
   handlers.nexttrack(); await until(() => toastText().includes("No more stories") || track() !== "Story number 4", "end"); 
   window.__wrNewsPause(); check(!playing(), "a WhatsApp message did not pause it"); const muted = sound.muted; byLabel("Stop listening").click(); check(!muted, "muted while reading"); check(!bar() && handlers.play === null && session.data === null && sound.muted, "stop"); key("Escape"); check(!host(), "closed");
 `));
 
 test("a long story starts before all of it is ready and can be moved through", options, () => run(`${player}
-  models[NEWS].history.push(message(NEWS, 60, "Long read 📰\\n" + Array.from({ length: 40 }, (_, n) => "Sentence " + n + " of *this* long story goes on for a while, see https://example.com/" + n + " for more.").join(" "))); models[NEWS].unreadCount = 1; speech.delay = 400; ${tagged}
+  models[NEWS].history.push(message(NEWS, 60, "Long read 📰\\n" + Array.from({ length: 40 }, (_, n) => "Sentence " + n + " of *this* long story goes on for a while, see https://example.com/" + n + " or t.me/news" + n + " for more.").join(" ") + "\\nRead more: https://example.com/all\\nFrom CNN.com, and/or others.")); models[NEWS].unreadCount = 1; speech.delay = 400; ${tagged}
   openRow("Long read 📰"); await until(() => byText("Listen"), "button"); byText("Listen").click(); await until(() => bar().textContent.includes("Getting ready"), "no word on waiting"); await until(playing, "sound"); const first = of(sound).long; check(calls.speak.length < 5 && first < 40, "waited for all of it: " + first);
-  check(!calls.speak.some(([, text]) => /https|\\*|📰/.test(text)), "read " + calls.speak[0][1]); check(session.place.duration > first * 2, "length so far only");
+  check(!calls.speak.some(([, text]) => /https|t\\.me|\\*|📰/.test(text)), "read " + calls.speak[0][1]); check(session.place.duration > first * 2, "length so far only");
   forward(first); await until(() => playing() && of(sound).long > first, "stopped at the end of the first part", 8000); check(sound.currentTime >= first - 0.1, "started over"); await until(() => calls.speak.length >= 5, "the rest", 8000); await wait(900);
-  const words = calls.speak.map(([, text]) => text).join("").length / 10; near(session.place.duration, words, "whole length"); handlers.seekto({ seekTime: words - 5 }); await until(() => Math.abs(sound.currentTime - words + 5) < 0.2, "seek to the end"); handlers.seekbackward({}); near(sound.currentTime, words - 20, "15 back");
+  check(calls.speak.at(-1)[1].endsWith("\\nFrom CNN.com, and/or others.") && !calls.speak.some(([, text]) => text.includes("Read more")), "end " + calls.speak.at(-1)[1].slice(-90)); const words = calls.speak.map(([, text]) => text).join("").length / 10 + 1.4; near(session.place.duration, words, "whole length"); handlers.seekto({ seekTime: words - 5 }); await until(() => Math.abs(sound.currentTime - words + 5) < 0.2, "seek to the end"); handlers.seekbackward({}); near(sound.currentTime, words - 20, "15 back");
   const speed = bar().querySelector("select[aria-label=Speed]"); speed.value = "1.5"; speed.dispatchEvent(new Event("change")); check(sound.playbackRate === 1.5 && speech.prefs.rate === 1.5, "speed");
   const voice = bar().querySelector("select[aria-label=Voice]"); check(voice.options[0].textContent === "Ava (Premium)", "voices"); voice.value = "sam"; voice.dispatchEvent(new Event("change")); await until(() => calls.speak.at(-1)[0] === "sam" && playing(), "voice"); check(speech.prefs.voices.en === "sam" && sound.playbackRate === 1.5, "choices");
+`));
+
+test("choices made while a story gets ready are kept, and the next story is made ahead", options, () => run(`${player}
+  speech.prefs.voices = { he: "carmit" }; speech.delay = 600; ${tagged}
+  openRow("Story number 6"); await until(() => byText("Listen"), "button"); byText("Listen").click(); await until(bar, "player"); const auto = bar().querySelector("input[type=checkbox]"); auto.click(); await until(playing, "sound");
+  check(auto.checked && speech.prefs.auto_next && speech.prefs.voices.he === "carmit", "choice lost " + JSON.stringify(speech.prefs)); await until(() => calls.speak.length === 3 && calls.speak[2][1] === "Story number 5.", "next story not made ahead", 3000);
+  await wait(800); await over(() => track() === "Story number 5"); await until(playing, "a wait between stories", 300); auto.click(); await wait(1500); check(calls.speak.length === 4, "made ahead without need"); auto.click(); await until(() => calls.speak.length === 5, "not made ahead after choosing it", 300);
 `));
 
 test("a story that cannot be read says why", options, () => run(`${player}
