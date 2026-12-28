@@ -106,9 +106,10 @@ test("copy, email, save and forward", options, () => run(`${tagged}
   starsWork = false; const second = ui().querySelectorAll(".row")[1]; byLabel("Save for later", second).click(); await wait(2000);
   const third = find("false_" + NEWS + "_MSG0001"); third.star = true; starListeners.forEach(run => run(third)); await wait(900);
   byText("Saved").click(); await until(() => titles().join() === "Story number 6,Story number 5,Story number 1", "saved list");
-  ui().querySelector(".row .open").click(); byText("Forward on WhatsApp").click();
-  check(byText("Forward").disabled, "forward without a chat"); [...ui().querySelectorAll(".pick label")].find(node => node.textContent === "Maya").click();
-  byText("Forward").click(); await until(() => calls.forward.length === 1, "forward"); check(calls.forward[0].join() === FRIEND + ",false_" + NEWS + "_MSG0006", "wrong forward");
+  ui().querySelector(".row .open").click(); const acts = ui().querySelector(".acts"); for (const width of ["", "400px", "204px"]) { ui().querySelector(".wr").style.width = width; await wait(50); check(acts.offsetHeight <= 32 && acts.scrollWidth <= acts.clientWidth && acts.children.length === 4, "story buttons do not fit one line: " + width + " " + acts.offsetHeight + " " + acts.scrollWidth + "/" + acts.clientWidth); } ui().querySelector(".wr").style.width = "";
+  byLabel("Forward on WhatsApp", ui().querySelector(".story")).click();
+  check([...ui().querySelectorAll(".pick button")].find(node => node.textContent === "Forward").disabled, "forward without a chat"); [...ui().querySelectorAll(".pick label")].find(node => node.textContent === "Maya").click();
+  [...ui().querySelectorAll(".pick button")].find(node => node.textContent === "Forward").click(); await until(() => calls.forward.length === 1, "forward"); check(calls.forward[0].join() === FRIEND + ",false_" + NEWS + "_MSG0006", "wrong forward");
 `));
 
 test("chat view jumps to the story and offers the way back", options, () => run(`${tagged}
@@ -192,7 +193,7 @@ test("new stories keep the reading place, the open menu and the search text", op
 `));
 
 test("deleting a story leaves the one being read alone, and closes its own page", options, () => run(`${tagged}
-  ui().querySelector(".row .open").click(); byText("Forward on WhatsApp").click(); emit("chat.msg_revoke", { refId: "false_" + NEWS + "_MSG0005" }); await wait(300); check(ui().querySelector(".pick"), "the picker closed");
+  ui().querySelector(".row .open").click(); byLabel("Forward on WhatsApp", ui().querySelector(".story")).click(); emit("chat.msg_revoke", { refId: "false_" + NEWS + "_MSG0005" }); await wait(300); check(ui().querySelector(".pick"), "the picker closed");
   emit("chat.msg_revoke", { refId: "false_" + NEWS + "_MSG0006" }); await until(() => ui().querySelector(".list"), "back to the list"); key("Escape"); check(!host(), "keys stopped working");
 `));
 
