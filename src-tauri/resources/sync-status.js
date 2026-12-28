@@ -662,6 +662,8 @@
       if (streams.length) return "microphone";
       try { if (target.WPP.whatsapp.CallStore.activeCall) return "call"; } catch (e) {}
       if (typeof target.__wrVideoPopoutOpen === "function" && target.__wrVideoPopoutOpen()) return "video";
+      // The news reader keeps its videos in a shadow root.
+      if (typeof target.__wrNewsPlaying === "function" && target.__wrNewsPlaying()) return "playback";
       // WhatsApp plays voice notes from an audio element outside the document.
       if (doc.querySelector('[data-icon="audio-pause"], [data-testid="audio-pause"]')) return "playback";
       if (target.__wrMediaInterruption && target.__wrMediaInterruption.voicePlaying()) return "playback";

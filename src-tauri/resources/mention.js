@@ -142,7 +142,7 @@
   function mentionsEveryone(msg, body, group) {
     if (!group) return false;
     if ((Number(field(msg, "nonJidMentions")) & 1) === 1) return true;
-    return /(?<![\w@.+-])@(everyone|all)\b/i.test(body);
+    return /(?:^|[^\w@.+-])@(everyone|all)\b/i.test(body);
   }
 
   function mentionsSelf(msg, selfIds, body) {
@@ -151,7 +151,9 @@
       if (matchesAny(list[i], selfIds)) return true;
     }
     var found = Object.create(null);
-    var re = /(?<![\w@.+-])@(\d{6,})\b/g;
+    // No lookbehind here: WebKit before macOS 13.3 cannot read one, and would
+    // refuse this whole script.
+    var re = /(?:^|[^\w@.+-])@(\d{6,})\b/g;
     var match;
     while ((match = re.exec(body))) found[match[1]] = true;
     for (var n = 0; n < selfIds.length; n++) {
@@ -678,8 +680,8 @@
       var items = typeof list.length === "number" ? list : [list];
       for (var i = 0; i < items.length; i++) remember(items[i]);
     }
-    return text.replace(/(?<![\w@.+-])@(\d{6,})\b/g, function (token, digits) {
-      return names[digits] ? "@" + names[digits] : token;
+    return text.replace(/(^|[^\w@.+-])@(\d{6,})\b/g, function (token, before, digits) {
+      return names[digits] ? before + "@" + names[digits] : token;
     });
   }
 

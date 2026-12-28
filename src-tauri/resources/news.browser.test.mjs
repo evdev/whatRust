@@ -127,6 +127,7 @@ test("locking and changing account clear the reader", options, () => run(`${tagg
 
 test("older history loads at the end of the list, and searching works", options, () => run(`
   for (let n = 1; n <= 160; n++) models[GROUP].history.push(message(GROUP, 1000 + n, "Old " + n, { t: Math.floor((NOW - (400 - n) * 3600000) / 1000) }));
+  models[GROUP].history.sort((a, b) => a.t - b.t);
   press(row(GROUP)); await window.__wrNews.start(GROUP); await until(() => ui() && titles().length, "reader");
   byText("All").click(); for (let i = 0; i < 60 && titles().length < 162; i++) { await wait(200); const list = ui().querySelector(".scroll"); list.scrollTop = list.scrollHeight; list.dispatchEvent(new Event("scroll")); }
   await until(() => titles().length === 162, "all history " + titles().length); check(count() === "1 unread story", "old messages became unread: " + count());
@@ -463,6 +464,46 @@ test("a photo opens full size from the lists and from a story, and zooms", optio
   byLabel("Cards").click(); await until(() => ui().querySelector(".cards"), "cards"); photo("Big photo").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, composed: true })); check(viewer(), "cards"); key("Escape");
   [...ui().querySelectorAll(".row .t")].find(node => node.textContent === "Big photo").click(); await until(() => ui().querySelector(".story"), "the title opens the story"); ui().querySelector(".story .pic").click(); check(viewer(), "from a story"); await until(() => img().naturalWidth === 2400, "story photo");
   key("Escape"); check(!viewer() && ui().querySelector(".story"), "Escape closed the story too");
+`));
+
+// Posts in the order they arrive, a second apart, newer than all that is there.
+const arrive = `
+  const away = async () => { key("Escape"); press(row(FRIEND)); await wait(300); };
+  const arrive = (from, to) => { for (let n = from; n <= to; n++) models[NEWS].history.push(message(NEWS, n, "Post " + n, { t: Math.floor(NOW / 1000) - 5000 + n })); models[NEWS].unreadCount = 0; };
+  const stored = () => saved[who][NEWS].items.filter(item => item.text.startsWith("Post")).length;`;
+
+test("the list of read stories stops asking for history that has none", options, () => run(`
+  models[NEWS].history.length = 0; for (let n = 1; n <= 20; n++) models[NEWS].history.push(message(NEWS, n, "Story number " + n)); models[NEWS].unreadCount = 20; ${tagged}
+  ui().querySelector(".row .t").click(); await until(() => count() === "19 unread stories", "opened"); key("Escape"); await wait(1500);
+  const before = historyReads; byText("Read").click(); await until(() => titles().join() === "Story number 20", "read list"); await wait(3000);
+  check(historyReads - before < 10, "asked " + (historyReads - before) + " times"); check(!ui().querySelector(".wait:not([hidden])"), "still loading");
+`));
+
+test("the list of read stories reaches past unread ones to older read ones", options, () => run(`
+  models[NEWS].history.length = 0; for (let n = 1; n <= 400; n++) models[NEWS].history.push(message(NEWS, n, "Story number " + n, { t: Math.floor(NOW / 1000) - 5000 + n })); models[NEWS].unreadCount = 200; ${tagged}
+  const items = saved[who][NEWS].items; items.splice(0, items.length, ...items.filter(item => !item.read)); ui().querySelector(".row .t").click(); await until(() => count() === "199 unread stories", "opened"); key("Escape");
+  byText("Read").click(); await until(() => titles().includes("Story number 200"), "older ones", 8000);
+`));
+
+test("a message that arrives late does not hide the posts around it", options, () => run(`${arrive}${tagged}
+  await away(); arrive(200, 399); models[NEWS].history.splice(-20, 0, message(NEWS, 999, "Late", { t: Math.floor(NOW / 1000) - 900000 }));
+  press(row(NEWS)); await until(() => stored() === 200, "all of them", 9000);
+`));
+
+test("a long absence from a busy chat leaves no gap", options, () => run(`${arrive}${tagged}
+  await away(); arrive(200, 1699); press(row(NEWS)); await until(() => stored() === 1500, "all of them", 15000);
+`));
+
+test("a chat read as news again gets what was sent in between", options, () => run(`${arrive}${tagged}
+  await away(); saved[who][NEWS].tagged = false; window.__wrNewsApi.state().chats.delete(NEWS); arrive(200, 699);
+  await window.__wrNews.start(NEWS); await until(() => stored() === 500, "all of them", 9000); check(count() === "3 unread stories", "older ones came in unread: " + count());
+`));
+
+test("the photo view follows the blur chosen for messages, and the reader says when a video plays", options, () => run(`
+  models[NEWS].history.push(message(NEWS, 60, "", { type: "image", caption: "A photo" }), message(NEWS, 61, "", { type: "video", caption: "A video" })); models[NEWS].unreadCount = 2; ${tagged}
+  document.documentElement.style.setProperty("--wr-transcript-preview-filter", "blur(5px)");
+  ui().querySelector(".pic.photo").click(); const shown = document.getElementById("__whatrust_news_photo").shadowRoot; for (const part of [".top b", ".stage img"]) check(getComputedStyle(shown.querySelector(part)).filter === "blur(5px)", part);
+  key("Escape"); check(window.__wrNewsPlaying() === false, "nothing plays"); const video = document.createElement("video"); Object.defineProperty(video, "paused", { get: () => false }); ui().querySelector(".scroll").append(video); check(window.__wrNewsPlaying() === true, "a video"); video.muted = true; check(!window.__wrNewsPlaying(), "a silent one"); key("Escape"); check(!window.__wrNewsPlaying(), "closed");
 `));
 
 test("a video's picture still opens its story", options, () => run(`

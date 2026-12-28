@@ -183,7 +183,16 @@
     rows.complete = !error && source === "history";
     return rows;
   }
-  const oldestOf = rows => rows.reduce((min, raw) => { const at = stamp(field(raw, "t")); return at && at < min.at ? { at, id: wid(field(raw, "id")) } : min; }, { at: Infinity, id: "" });
+  /* The older end of a page. WhatsApp keeps messages in the order they arrived,
+   * so one that came late sits among newer ones with an old time. The time of
+   * the end is therefore taken from a few messages, not from one. */
+  function olderEnd(rows) {
+    const known = rows.map(raw => ({ at: stamp(field(raw, "t")), id: wid(field(raw, "id")) })).filter(one => one.at && one.id);
+    if (!known.length) return { at: Infinity, id: "" };
+    const size = Math.min(5, Math.ceil(known.length / 2)), middle = some => some.map(one => one.at).sort((a, b) => a - b)[Math.floor(some.length / 2)];
+    const first = middle(known.slice(0, size)), last = middle(known.slice(-size));
+    return last < first ? { at: last, id: known[known.length - 1].id } : { at: first, id: known[0].id };
+  }
   const newestOf = rows => rows.reduce((max, raw) => Math.max(max, stamp(field(raw, "t"))), 0);
   // The time of the newest message read from each chat, story or not.
   const reached = new Map();
@@ -213,14 +222,14 @@
   // have over a thousand, and reading from the oldest one needs them all.
   async function collect(chat, unread) {
     const at = epoch, want = Math.min(4000, Math.max(80, unread + 30)), found = new Map();
-    for (let before = "", oldest = Infinity; ;) {
+    for (let before = "", seen = new Set(); ;) {
       const rows = await history(chat, Math.min(450, want), before);
       if (at !== epoch) return null;
       rows.map(toItem).forEach(item => { if (item && !item.removed && item.chat === chat) found.set(item.id, item); });
-      const first = oldestOf(rows);
-      if (!first.id || first.at >= oldest || found.size >= want) break;
-      oldest = first.at;
-      before = first.id;
+      const end = olderEnd(rows);
+      if (!end.id || seen.has(end.id) || found.size >= want) break;
+      seen.add(end.id);
+      before = end.id;
     }
     return [...found.values()].sort((a, b) => b.sent_at - a.sent_at).slice(0, 5000);
   }
@@ -228,23 +237,28 @@
   /* Fill what arrived while the app was closed or offline. `filled_to` is how
    * far history is known to be complete. A live message can be saved before
    * the older ones it follows, so the newest story cannot tell that. */
-  const filling = new Map();
+  const filling = new Map(), MOST_FILLED = 20000;
   function fill(chat) {
     if (filling.has(chat)) return filling.get(chat);
     const at = epoch;
     const work = (async () => {
       const target = chats.get(chat).filled_to;
-      let before = "", oldest = Infinity, newest = 0, whole = true;
-      for (let page = 0; page < 20; page++) {
-        const rows = await history(chat, 50, before);
+      const seen = new Set();
+      let before = "", newest = 0, whole = true;
+      // Usually little is new. After a long absence the pages get larger.
+      for (let read = 0; ;) {
+        const rows = await history(chat, read < 200 ? 50 : 200, before);
         if (at !== epoch || !chats.has(chat)) return;
         await save(chat, rows);
         whole = whole && rows.complete;
         newest = Math.max(newest, newestOf(rows));
-        const first = oldestOf(rows);
-        if (!rows.complete || first.at >= oldest || first.at <= target) break;
-        oldest = first.at;
-        before = first.id;
+        const end = olderEnd(rows);
+        if (!rows.complete || !end.id || seen.has(end.id) || end.at <= target) break;
+        read += rows.length;
+        // Left as it is, or every later check would read all of this again.
+        if (read >= MOST_FILLED) { log("fill stopped at " + read + ", " + kindOf(chat)); break; }
+        seen.add(end.id);
+        before = end.id;
       }
       if (whole && newest > target) await call("filled", chat, { at: newest });
       await refreshOpen(chat);
@@ -841,6 +855,8 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
    * modest size downloaded for it. */
   const FRAME_DOWNLOAD_LIMIT = 16 * 1024 * 1024;
   let downloadFrames = root.__WR_NEWS_VIDEO_FRAMES === true;
+  // For the automatic reconnect: a reload would stop a video in the reader.
+  root.__wrNewsPlaying = () => !!view && [...view.frame.querySelectorAll("video, audio")].some(node => !node.paused && !node.muted);
   root.__wrNewsPrefs = enabled => {
     if (downloadFrames === !!enabled) return;
     downloadFrames = !!enabled;
@@ -993,6 +1009,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
 .top{display:flex;align-items:center;gap:4px;height:60px;padding:0 16px 0 20px;flex:none}.top b{flex:1;min-width:0;font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.top output{width:52px;text-align:center;font-variant-numeric:tabular-nums}
 button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer}button:hover{background:#ffffff24}button:focus-visible{outline:2px solid #21c063}button:disabled{opacity:.35;cursor:default}
 .stage{position:relative;flex:1;min-height:0;margin:0 16px 16px;overflow:hidden;touch-action:none;user-select:none;-webkit-user-select:none}
+.top b,.stage img{filter:var(--wr-transcript-preview-filter,none)}.top b:hover,.stage img:hover{filter:none}
 .stage img{position:absolute;left:0;top:0;max-width:none;transform-origin:0 0;cursor:zoom-in}.zoomed img{cursor:grab}.stage.held img{cursor:grabbing}
 .note{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);padding:8px 16px;border-radius:18px;background:#000b}[hidden]{display:none!important}
 @media (prefers-reduced-motion:no-preference){.eased img{transition:transform .16s ease-out}}`;
@@ -1360,6 +1377,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     const ask = now.ask = {};
     now.busy = true;
     now.failed = false;
+    if (first) { now.past = ""; now.olderDone = false; }
     const last = first ? null : now.items[now.items.length - 1];
     try {
       const args = listing(now, last, PAGE);
@@ -1368,19 +1386,20 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       // Past the end of what is saved: read an older page from WhatsApp.
       if (!first && !reply.items.length && !now.olderDone && !now.query && /^(?:all|read)$/.test(now.filter)) {
         const oldest = now.items[now.items.length - 1];
-        let before = oldest ? oldest.id : "", older = false;
+        // How far back this list has read. Stories it leaves out, such as unread
+        // ones in the list of read ones, must not be asked for again.
+        now.past = now.past || (oldest ? oldest.id : "");
         // A page can hold only reactions, stickers or notices.
-        for (let page = 0; before && !older && page < 6; page++) {
-          const rows = await history(now.chat, 50, before);
+        for (let page = 0; now.past && !reply.items.length && page < 6; page++) {
+          const rows = await history(now.chat, 50, now.past);
           if (view !== now || now.ask !== ask) return;
-          older = (await save(now.chat, rows)).some(item => item.sent_at < oldest.sent_at);
-          const first = oldestOf(rows).id;
-          before = first === before ? "" : first;
+          await save(now.chat, rows);
+          const end = olderEnd(rows).id;
+          now.past = end === now.past ? "" : end;
+          reply = await call("list", now.chat, args);
+          if (view !== now || now.ask !== ask) return;
         }
-        if (view !== now || now.ask !== ask) return;
-        if (!older) now.olderDone = true;
-        reply = await call("list", now.chat, args);
-        if (view !== now || now.ask !== ask) return;
+        if (!reply.items.length) now.olderDone = true;
       }
       if (first) now.items = [];
       const known = new Set(now.items.map(item => item.id));
