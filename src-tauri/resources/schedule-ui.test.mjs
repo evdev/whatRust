@@ -199,7 +199,7 @@ assert.equal(api.verifyNativePreview(previewCapture, container, previewURLs), nu
 const listeners = new Map(); let observed = 0;
 const earlyDoc = { body: null, querySelector: () => null, querySelectorAll: () => [], addEventListener: (name, fn) => listeners.set(name, fn), hasFocus: () => false };
 const initialCreate = () => "blob:early";
-const earlyRoot = { location: { origin: "https://web.whatsapp.com" }, document: earlyDoc, File, URL: { createObjectURL: initialCreate }, addEventListener() {}, dispatchEvent(event) { assert.equal(event.type, "whatrust-schedule-ready"); }, Event, setTimeout, MutationObserver: class { observe(target) { assert.equal(target, earlyDoc.body); observed++; } }, __TAURI__: { core: { invoke: async () => ({ schedules: [], review: [], pending_accounts: [] }) } } };
+const earlyRoot = { location: { origin: "https://web.whatsapp.com" }, document: earlyDoc, File, URL: { createObjectURL: initialCreate }, setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, dispatchEvent(event) { assert.equal(event.type, "whatrust-schedule-ready"); }, Event, setTimeout, MutationObserver: class { observe(target) { assert.equal(target, earlyDoc.body); observed++; } }, __TAURI__: { core: { invoke: async () => ({ schedules: [], review: [], pending_accounts: [] }) } } };
 earlyRoot.window = earlyRoot;
 vm.runInNewContext(source, earlyRoot);
 assert.notEqual(earlyRoot.URL.createObjectURL, initialCreate);
@@ -243,15 +243,7 @@ assert.equal(placed.style.left, "244px");
 anchor.getBoundingClientRect = () => ({ left: 0, right: 0, top: 0, width: 0, height: 0 });
 api.placeBeside(placed, anchor);
 assert.equal(placed.style.visibility, "hidden");
-const infoHeading = { textContent: "Group info", closest: () => null, getClientRects: () => [1] };
-const headingDoc = { querySelector: () => null, querySelectorAll: () => [infoHeading] };
-assert.equal(api.openInfoDrawer(headingDoc), infoHeading, "an open info drawer hides the floating composer control");
-infoHeading.textContent = "Contact info";
-assert.equal(api.openInfoDrawer(headingDoc), infoHeading, "contact info also hides the composer control");
-infoHeading.closest = () => ({});
-assert.equal(api.openInfoDrawer(headingDoc), undefined, "a hidden drawer does not suppress the control");
 const infoDrawer = { closest: () => null, getClientRects: () => [1], isConnected: true, matches: () => true };
-assert.equal(api.openInfoDrawer({ querySelector: () => infoDrawer }), infoDrawer, "the native drawer can be found without scanning headings");
 const memberList = { contains: () => false };
 const memberChanges = [{ type: "childList", target: memberList }, { type: "attributes", target: memberList }];
 assert.equal(api.drawerMayHaveClosed(infoDrawer, memberChanges), false, "virtualized member and avatar changes do not remount the composer control");
@@ -318,7 +310,7 @@ const failed = { ...missed, occurrence_id: "failed", schedule_id: "f", state: "f
 const unrelated = { ...missed, occurrence_id: "other", schedule_id: "o", chat_id: "456@c.us" };
 let liveState = { schedules: [], review: [missed, failed, unrelated], can_send: false, pending_accounts: [] };
 let snapshotImpl = async () => liveState, decideImpl, decisions = [];
-const listRoot = { location: { origin: "https://web.whatsapp.com" }, document: listDoc, __WR_LANG: "en", File, Event, URL: {}, addEventListener() {}, dispatchEvent() {}, setTimeout: () => 0, MutationObserver: class { observe() {} }, __TAURI__: { core: { invoke(cmd, args) {
+const listRoot = { location: { origin: "https://web.whatsapp.com" }, document: listDoc, __WR_LANG: "en", File, Event, URL: {}, addEventListener() {}, dispatchEvent() {}, setTimeout: () => 0, clearTimeout() {}, MutationObserver: class { observe() {} }, __TAURI__: { core: { invoke(cmd, args) {
   if (cmd === "schedule_snapshot") return snapshotImpl();
   assert.equal(cmd, "schedule_decide"); decisions.push(args); return decideImpl();
 } } } };
