@@ -726,7 +726,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
 @container (max-width:800px){.line.top1{flex-wrap:wrap}.line.top1 .track{flex:1 0 calc(100% - 44px);order:-2}.line.top1 .shut{order:-1}.line.top1 label{margin-inline-start:6px;margin-inline-end:auto}}
 @container (max-width:480px){.art{display:none}.deck{padding:8px 12px}.line{flex-wrap:wrap;justify-content:center}.ear input[type=range]{flex:1 0 calc(100% - 110px)}}
 @container (max-width:620px){header{padding:12px}.bar{padding:10px 4px 4px}.scroll{padding:0 4px 24px}.magazine .pic{width:104px;height:78px}.story h2{font-size:24px}.expanded .t{font-size:20px}.act.fold span{display:none}.act.fold{padding:0 12px}}
-@container (max-width:440px){.acts .act span{display:none}.acts .act{padding:0 10px}}
+@container (max-width:470px){.acts .act span{display:none}.acts .act{padding:0 10px}}
 @container (max-width:860px){.bar .fold span{display:none}.bar .fold{padding:0 12px}}
 @media (prefers-reduced-motion:no-preference){.tools{transition:opacity .1s}}`;
 
