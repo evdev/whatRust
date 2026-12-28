@@ -498,7 +498,7 @@ test("a story is read aloud, and the next one follows and is marked read", optio
   forward(99); await until(() => track() === "Story number 4" && playing(), "auto"); check(count() === "No unread stories", count()); handlers.previoustrack(); await until(() => track() === "Story number 5" && playing(), "previous");
   byText("Stories").click(); await until(() => !ui().querySelector(".story"), "list"); check(playing() && bar(), "going back stopped it"); handlers.nexttrack(); await until(() => track() === "Story number 4" && playing(), "from the list"); check(!ui().querySelector(".story"), "a story opened by itself");
   handlers.nexttrack(); await until(() => toastText().includes("No more stories") || track() !== "Story number 4", "end"); 
-  window.__wrNewsPause(); check(!playing(), "a WhatsApp message did not pause it"); byLabel("Stop listening").click(); check(!bar() && handlers.play === null && session.data === null, "stop"); key("Escape"); check(!host(), "closed");
+  window.__wrNewsPause(); check(!playing(), "a WhatsApp message did not pause it"); const muted = sound.muted; byLabel("Stop listening").click(); check(!muted, "muted while reading"); check(!bar() && handlers.play === null && session.data === null && sound.muted, "stop"); key("Escape"); check(!host(), "closed");
 `));
 
 test("a long story starts before all of it is ready and can be moved through", options, () => run(`${player}

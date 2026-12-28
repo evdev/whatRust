@@ -2221,6 +2221,11 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       drop(speech);
       drop(ahead);
       audio.pause();
+      // Safari's engine lists a stopped player in the system's media controls,
+      // under the site's address, unless it is muted. It has to live long enough
+      // for the engine to notice.
+      audio.muted = true;
+      setTimeout(() => { audio.muted = true; }, 10000);
       audio.removeAttribute("src");
       audio.load();
       if (url) URL.revokeObjectURL(url);
