@@ -673,8 +673,10 @@ mod system {
         }
         let rate = u32::from_le_bytes(file[24..28].try_into().ok()?);
         let samples: Vec<i16> = file[44..]
-            .chunks_exact(2)
-            .map(|two| i16::from_le_bytes([two[0], two[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|two| i16::from_le_bytes(*two))
             .collect();
         Some(wav(rate, &samples))
     }
