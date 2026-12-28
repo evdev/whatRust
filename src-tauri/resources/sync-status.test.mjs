@@ -638,6 +638,7 @@ test("a reload never interrupts what the user is doing", async () => {
     lock: (page) => { page.target.__whatrustLocked = true; return () => { page.target.__whatrustLocked = false; }; },
     call: (page) => { page.wpp.whatsapp.CallStore = { activeCall: {} }; return () => { page.wpp.whatsapp.CallStore = {}; }; },
     video: (page) => { page.target.__wrVideoPopoutOpen = () => true; return () => { page.target.__wrVideoPopoutOpen = () => false; }; },
+    reader: (page) => { page.target.__wrNewsPlaying = () => true; return () => { page.target.__wrNewsPlaying = () => false; }; },
     draft: (page) => { page.nodes = [{ textContent: "half a reply" }]; return () => { page.nodes = [{ textContent: "" }]; }; },
     voice: (page) => { page.target.document.querySelector = (selector) => (/audio-pause/.test(selector) ? {} : null);
       return () => { page.target.document.querySelector = () => null; }; },

@@ -135,8 +135,12 @@ pub(crate) fn push_message_actions(app: &AppHandle, enabled: bool) {
     }
 }
 
+fn news_video_frames_script(enabled: bool) -> String {
+    format!("window.__wrNewsPrefs?.({enabled})")
+}
+
 pub(crate) fn push_news_video_frames(app: &AppHandle, enabled: bool) {
-    let script = format!("window.__wrNewsPrefs?.({enabled})");
+    let script = news_video_frames_script(enabled);
     for (label, view) in app.webviews() {
         if label.starts_with("wa-") {
             let _ = view.eval(&script);
@@ -414,6 +418,10 @@ macro_rules! account_webview {
                 // Lock changes also happen on this thread, so evals stay ordered.
                 let locked = !crate::lock::is_unlocked(view.app_handle());
                 let _ = view.eval(crate::lock::lock_state_script(locked));
+                // The initialization script still has the choice from when this
+                // webview was made.
+                let frames = crate::settings::load(view.app_handle()).news_video_frames;
+                let _ = view.eval(news_video_frames_script(frames));
                 if page.event() == tauri::webview::PageLoadEvent::Started {
                     // A previous document may have disabled masking. Protect
                     // notifications until the new document reports its own

@@ -1,5 +1,5 @@
 // Run: node src-tauri/resources/mention.test.mjs
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { File } from "node:buffer";
@@ -1034,6 +1034,9 @@ assert(
   "Portuguese still has the @everyone line"
 );
 const alertOn = { mentions: true, replies: true, direct: true, everyone: false, popup: true, sound: true };
+assert(flags({ id: "false_999@g.us_ABC", from: "999@g.us", author: "444@c.us", isGroupMsg: true, body: "write to me@everyone.com" }).everyone !== true, "an address is not a group tag");
+assert(readdirSync(here).filter((name) => name.endsWith(".js") && !name.startsWith("wppconnect"))
+  .every((name) => !/^(?! \*).*\(\?<[!=]/m.test(readFileSync(join(here, name), "utf8"))), "no script needs lookbehind, which WebKit before macOS 13.3 lacks");
 const everyoneHit = flags({
   id: "false_999@g.us_ABC",
   from: "999@g.us",

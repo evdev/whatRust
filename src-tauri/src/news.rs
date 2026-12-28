@@ -5,7 +5,7 @@
 //! happens in WhatsApp's own read state changes them. Each phone account of
 //! each profile has its own SQLite file.
 use crate::{bookmarks, lock};
-use rusqlite::{params, Connection, OptionalExtension, ToSql};
+use rusqlite::{functions::FunctionFlags, params, Connection, OptionalExtension, ToSql};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -279,6 +279,14 @@ fn open(path: &Path) -> Result<Connection, String> {
 }
 
 fn prepare(c: &Connection) -> Result<(), String> {
+    // SQLite itself ignores case only in plain ASCII letters.
+    c.create_scalar_function(
+        "lowercase",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        |row| Ok(row.get::<String>(0)?.to_lowercase()),
+    )
+    .map_err(fail)?;
     c.execute_batch(SCHEMA).map_err(fail)?;
     // Files from the first test build do not have these columns.
     for (name, kind) in [
@@ -444,10 +452,12 @@ fn tag(
     // Anything older that is loaded later starts read. Anything sent after the
     // newest known message is a new story even if it arrives before the save.
     let read_before = incoming.first().map_or(now, |item| item.sent_at);
+    // A chat read as news before keeps its `filled_to`, so the next fill also
+    // brings in what was sent in between.
     c.execute(
         "INSERT INTO news_source(source,source_id,name,tagged,read_before,filled_to) VALUES(?1,?2,?3,1,?4,?4)
          ON CONFLICT(source,source_id) DO UPDATE SET name=excluded.name, tagged=1,
-           read_before=excluded.read_before, filled_to=excluded.filled_to",
+           read_before=excluded.read_before",
         params![SOURCE, chat, cut(name, 400), read_before],
     )
     .map_err(fail)?;
@@ -467,18 +477,6 @@ fn prune(c: &Connection, chat: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn like(query: &str) -> String {
-    let mut out = String::from("%");
-    for c in query.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out.push('%');
-    out
-}
-
 fn list(
     c: &Connection,
     chat: &str,
@@ -493,7 +491,7 @@ fn list(
         "SELECT item_id,sent_at,kind,text,author,link,link_title,read,saved FROM news_item
          WHERE source=? AND source_id=?",
     );
-    let pattern = like(cut(query.trim(), 200));
+    let sought = cut(query.trim(), 200).to_lowercase();
     let fetch = limit as i64 + 1;
     let mut values: Vec<&dyn ToSql> = vec![&SOURCE, &chat];
     sql.push_str(match filter {
@@ -502,10 +500,10 @@ fn list(
         Filter::Saved => " AND saved=1",
         Filter::All => "",
     });
-    if pattern != "%%" {
-        sql.push_str(" AND (text LIKE ? ESCAPE '\\' OR link_title LIKE ? ESCAPE '\\')");
-        values.push(&pattern);
-        values.push(&pattern);
+    if !sought.is_empty() {
+        sql.push_str(" AND (instr(lowercase(text),?)>0 OR instr(lowercase(link_title),?)>0)");
+        values.push(&sought);
+        values.push(&sought);
     }
     let (past, direction) = match order {
         Order::Newest => ('<', "DESC"),
@@ -1137,6 +1135,41 @@ mod tests {
         assert_eq!(find("story"), 1);
         assert_eq!(find("%"), 1);
         assert_eq!(find(" "), 2);
+    }
+
+    #[test]
+    fn search_ignores_case_beyond_plain_letters() {
+        let mut c = db();
+        let mut loud = item(2);
+        loud.text = "ELEIÇÃO CONFIRMADA".into();
+        let mut linked = item(3);
+        linked.link_title = "Выборы завтра".into();
+        start(&mut c, 0, vec![item(1), loud, linked]);
+        for query in ["eleição", "Eleição", "выборы", "ВЫБОРЫ"] {
+            let action = Action::List {
+                filter: Filter::All,
+                query: query.into(),
+                order: Order::Newest,
+                after: None,
+                limit: 10,
+            };
+            assert_eq!(run(&mut c, action).items.len(), 1, "{query}");
+        }
+    }
+
+    #[test]
+    fn tagging_again_still_fills_what_was_sent_in_between() {
+        let mut c = db();
+        let known = start(&mut c, 0, vec![item(1)]).chats[0].filled_to;
+        run(&mut c, Action::Untag);
+        let reply = start(&mut c, 0, vec![item(9)]);
+        assert_eq!(reply.chats[0].filled_to, known);
+        let between = Action::Ingest {
+            items: vec![item(5)],
+            unread_from: None,
+        };
+        assert_eq!(run(&mut c, between).chats[0].unread, 0);
+        assert_eq!(texts(&mut c, Filter::All).len(), 3);
     }
 
     #[test]
