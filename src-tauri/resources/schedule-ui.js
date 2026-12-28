@@ -26,13 +26,6 @@
     return node && !node.closest("[hidden],[aria-hidden='true']") && node.getClientRects().length > 0;
   }
   var INFO_DRAWER = '[data-testid="chat-info-drawer"]';
-  function openInfoDrawer(doc) {
-    var drawer = doc.querySelector(INFO_DRAWER);
-    if (visible(drawer)) return drawer;
-    return Array.from(doc.querySelectorAll("h1,h2,[role=heading]")).find(function (heading) {
-      return /^(group info|contact info|dados do grupo|dados do contato|informações do grupo|informações do contato)$/i.test(String(heading.textContent || "").trim()) && visible(heading);
-    });
-  }
   function drawerMayHaveClosed(drawer, records) {
     return !drawer || !drawer.isConnected || records.some(function (record) {
       return record.wrCatchUp || (record.type === "attributes" && record.target.contains(drawer)) ||
@@ -92,6 +85,18 @@
     node.style.margin = "0";
     if (node.style.left !== left) node.style.left = left;
     if (node.style.top !== top) node.style.top = top;
+  }
+  // The clock floats above the page, so it would also show through anything
+  // WhatsApp opens over the composer: search, info, a photo, a dialog or a
+  // menu. Returns what covers the composer or the clock's own spot, if anything.
+  function coveredBy(node, anchor, scope, doc) {
+    function over(item, area) {
+      var rect = item.getBoundingClientRect();
+      var top = doc.elementsFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2).find(function (hit) { return !node.contains(hit); });
+      if (!top) return doc.documentElement; // outside the window
+      return area.contains(top) || top.contains(anchor) ? null : top;
+    }
+    return over(anchor, scope) || over(node, scope.closest("#main") || scope);
   }
   function scrollMovesAnchor(target, anchor, doc) {
     return !!(anchor && target && (target === doc || target === anchor || (target.contains && target.contains(anchor))));
@@ -264,7 +269,6 @@
   if (root.__WHATRUST_TEST) {
     root.__whatrustScheduleUiApi = { chatId: chatId, scheduleChat: scheduleChat, draftText: draftText, latestReview: latestReview, reviewActions: reviewActions, messagePreview: messagePreview, validTime: validTime, splitLocal: splitLocal, joinLocal: joinLocal, originalFiles: originalFiles, clearSavedDraft: clearSavedDraft, stageFiles: stageFiles, attachmentMime: attachmentMime, captureObjectURLs: captureObjectURLs, verifyNativePreview: verifyNativePreview, otherAccountPending: otherAccountPending, errorText: errorText, composerContext: composerContext, actionSlot: actionSlot, placeBeside: placeBeside, invoke: invoke };
     root.__whatrustScheduleUiApi.reviewActionAvailable = reviewActionAvailable;
-    root.__whatrustScheduleUiApi.openInfoDrawer = openInfoDrawer;
     root.__whatrustScheduleUiApi.drawerMayHaveClosed = drawerMayHaveClosed;
     root.__whatrustScheduleUiApi.scrollMovesAnchor = scrollMovesAnchor;
     return;
@@ -872,16 +876,17 @@
     var svg = doc.createElementNS("http://www.w3.org/2000/svg", "svg"); svg.setAttribute("viewBox", "0 0 24 24"); svg.setAttribute("width", "24"); svg.setAttribute("height", "24"); svg.setAttribute("aria-hidden", "true");
     var path = doc.createElementNS("http://www.w3.org/2000/svg", "path"); path.setAttribute("d", "M12 8v5l3 2 M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0"); path.setAttribute("fill", "none"); path.setAttribute("stroke", "currentColor"); path.setAttribute("stroke-width", "1.8"); svg.appendChild(path); b.appendChild(svg); return b;
   }
-  var infoDrawer;
+  // Set only while the info drawer is what hides the clock.
+  var infoDrawer = null;
+  function hideIfCovered(node, anchor, scope) {
+    var cover = coveredBy(node, anchor, scope, doc);
+    if (!cover) return;
+    node.style.visibility = "hidden";
+    infoDrawer = cover.closest(INFO_DRAWER);
+  }
   function mount() {
-    positionAnchor = null;
+    positionAnchor = null; infoDrawer = null;
     if (root.__whatrustLocked) { if (controls) controls.remove(); if (previewButton) previewButton.remove(); if (nudge) nudge.remove(); return; }
-    infoDrawer = openInfoDrawer(doc);
-    if (infoDrawer) {
-      if (controls) controls.style.visibility = "hidden";
-      if (previewButton) previewButton.style.visibility = "hidden";
-      return;
-    }
     var context = composerContext(doc), chat = activeChat(), nativePreview = preview();
     if (context && !nativePreview) {
       if (!controls) {
@@ -901,6 +906,7 @@
       var slot = context.action && actionSlot(context.action, context.scope, controls);
       positionAnchor = slot || context.scope;
       placeBeside(controls, positionAnchor);
+      hideIfCovered(controls, positionAnchor, context.scope);
     } else if (controls) controls.remove();
     if (chat && nativePreview) {
       if (!previewButton) previewButton = clockButton(L("Agendar arquivos", "Schedule files"), function () { var source = verifiedPreview(preview()); openEditor(null, source || { chat: activeChat(), text: "", files: [], captions: [], fromPreview: true, previewFallback: true }); });
@@ -912,6 +918,7 @@
       } else {
         previewButton.style.position = "fixed"; previewButton.style.right = "24px"; previewButton.style.bottom = "88px"; previewButton.style.zIndex = "10000"; previewButton.style.background = "var(--panel-background,#202c33)";
         if (previewButton.parentNode !== doc.body) doc.body.appendChild(previewButton);
+        hideIfCovered(previewButton, nativePreview, nativePreview);
       }
     } else if (previewButton) previewButton.remove();
   }
@@ -981,7 +988,16 @@
   root.__whatrustScheduleOpen = function (chatOnly, chat) { showScheduledPage(!!chatOnly, false, chat); };
   root.__whatrustScheduleMissed = function () { showScheduledPage(false, true); };
   root.dispatchEvent(new Event("whatrust-schedule-ready"));
+  var settleTimer = 0;
+  // A drawer or photo slides in and out without telling the observer when it
+  // is done, so look again once the page has been quiet for a moment.
+  function settle(delays) {
+    clearTimeout(settleTimer);
+    if (!delays.length) return;
+    settleTimer = setTimeout(function () { mount(); settle(delays.slice(1)); }, delays[0]);
+  }
   function scheduleMount() {
+    settle([300, 500]);
     if (refreshPending) return;
     refreshPending = true;
     setTimeout(function () { refreshPending = false; mount(); }, 100);
@@ -1021,7 +1037,7 @@
   function ready() {
     if (!doc.body) return;
     new (root.__wrPageObserver || MutationObserver)(function (records) {
-      // With the button already hidden, work only when the drawer can close.
+      // While the info drawer hides the button, work only when it can close.
       if (drawerMayHaveClosed(infoDrawer, records)) scheduleMount();
     }).observe(doc.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["aria-hidden", "contenteditable", "data-icon", "hidden", "data-testid"], wrIgnore: ["chats", "messages"], wrVisible: true });
     root.addEventListener("resize", scheduleMount);

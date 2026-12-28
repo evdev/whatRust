@@ -161,7 +161,7 @@ jobs:
 
       - name: Scheduled messages UI and delivery tests
         if: matrix.js
-        run: node --test src-tauri/resources/schedule-ui.test.mjs src-tauri/resources/schedule-delivery.test.mjs src-tauri/resources/schedule-recorder.test.mjs src-tauri/resources/schedule-pdf-preview.test.mjs
+        run: node --test src-tauri/resources/schedule-ui.test.mjs src-tauri/resources/schedule-clock.browser.test.mjs src-tauri/resources/schedule-delivery.test.mjs src-tauri/resources/schedule-recorder.test.mjs src-tauri/resources/schedule-pdf-preview.test.mjs
 
       - name: WhatsApp context menu bounds tests
         if: matrix.js
