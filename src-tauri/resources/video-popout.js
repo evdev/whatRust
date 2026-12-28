@@ -92,6 +92,11 @@
   }
 
   window.__wrVideoPopoutOpen = () => !!active;
+  // Pause whichever video the window shows.
+  window.__wrVideoPopoutPause = () => {
+    try { (active?.own?.video || active?.playback || active?.host.querySelector("video"))?.pause(); }
+    catch (_) { /* the window is closing */ }
+  };
 
   function closeWindow(id) {
     window.__TAURI__?.core?.invoke("close_video_popout", { id }).catch(() => {});

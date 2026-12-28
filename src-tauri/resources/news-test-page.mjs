@@ -17,7 +17,8 @@ body{margin:0;font:15px -apple-system,Roboto,sans-serif;${theme === "dark" ? "ba
 <script>
 window.__WHATRUST_TEST = true; window.__WR_LANG = "en"; window.__whatrustLocked = false;
 const NEWS = "120363001@newsletter", GROUP = "120363002@g.us", FRIEND = "15550001@c.us";
-const NOW = Date.now(), listeners = {}, starListeners = [], logs = [], calls = { files: [], read: [], star: [], forward: [], opened: [], mail: [], copied: [] };
+const NOW = Date.now(), listeners = {}, starListeners = [], logs = [], calls = { files: [], read: [], star: [], forward: [], opened: [], mail: [], copied: [], interrupt: [], speak: [] };
+const speech = { delay: 20, fail: false, prefs: { rate: 1, auto_next: false, voices: {} }, voices: { en: [{ id: "ava", name: "Ava (Premium)", lang: "en-US", quality: 3 }, { id: "sam", name: "Samantha", lang: "en-US", quality: 1 }] } };
 let who = "15559999@c.us", active = "", breakRows = false, rowsKnow = true, starsWork = true;
 class Model { constructor(values) { Object.assign(this, values); } }
 const message = (chat, n, body, more = {}) => ({ id: { _serialized: "false_" + chat + "_MSG" + String(n).padStart(4, "0") + (chat.endsWith("@g.us") ? "_15550002@c.us" : ""), fromMe: false }, type: "chat", t: Math.floor((NOW - (100 - n) * 60000) / 1000), body, star: false, notifyName: "Ana", ...more });
@@ -68,6 +69,21 @@ window.__TAURI__ = { core: { invoke: async (command, args) => {
     const size = new DataView(args.buffer).getUint32(0, true), head = JSON.parse(new TextDecoder().decode(args.slice(4, 4 + size)));
     if (args.length === 4 + size) { calls.mail.push(head.url); return "text"; }
     calls.files.push({ ...head, size: args.length - 4 - size }); return mailApp;
+  }
+  if (command === "media_interruption_event") { calls.interrupt.push(args.event); return; }
+  if (command === "news_listen") {
+    if (args.save) speech.prefs = structuredClone(args.save);
+    const voices = speech.voices[/[\u0590-\u05ff]/.test(args.text) ? "he" : "en"] || [], lang = /[\u0590-\u05ff]/.test(args.text) ? "he" : "en";
+    return { lang, voices, voice: (voices.find(one => one.id === speech.prefs.voices[lang]) || voices[0] || {}).id || "", prefs: structuredClone(speech.prefs) };
+  }
+  if (command === "news_speak") {
+    calls.speak.push([args.voice, args.text]); await wait(speech.delay);
+    if (speech.fail) throw "speech_failed";
+    // A tenth of a second for each letter, 100 samples a second.
+    const size = args.text.length * 20, file = new Uint8Array(44 + size), data = new DataView(file.buffer);
+    [["RIFF", 0], ["WAVEfmt ", 8], ["data", 36]].forEach(([word, at]) => [...word].forEach((letter, i) => { file[at + i] = letter.charCodeAt(0); }));
+    data.setUint32(16, 16, true); data.setUint16(20, 1, true); data.setUint16(22, 1, true); data.setUint32(24, 100, true); data.setUint16(34, 16, true); data.setUint32(40, size, true);
+    return btoa(String.fromCharCode(...file));
   }
   if (command !== "news") throw new Error("unexpected " + command);
   const request = structuredClone(args.request), account = saved[who] ||= {}, id = request.chat_id;

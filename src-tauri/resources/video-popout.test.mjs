@@ -373,6 +373,17 @@ test("WhatsApp and the news reader take the pop-out window over from each other"
   assert.equal(h.closed(), 2);
 });
 
+test("a story read aloud can pause the video in the window", async () => {
+  const h = setup();
+  h.window.__wrVideoPopoutPause();
+  await h.window.__wrVideoPopoutPlay({});
+  const [film] = h.host.children;
+  film.ready();
+  assert.equal(film.paused, false);
+  h.window.__wrVideoPopoutPause();
+  assert.equal(film.paused, true);
+});
+
 test("Rust runs the script again when the engine blocks a window no click asked for", async () => {
   const h = setup({ popupAllowed: false, onInvoke: (command) => {
     assert.equal(command, "open_video_popout");

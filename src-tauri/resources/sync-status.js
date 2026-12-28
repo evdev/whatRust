@@ -671,6 +671,8 @@
         if (node.paused === false && !node.muted) return "playback";
         if (node.paused === undefined && String(node.value || node.textContent || "").trim()) return "draft";
       }
+      // A story read aloud plays from outside the document too.
+      if (typeof target.__wrNewsListening === "function" && target.__wrNewsListening()) return "playback";
       return "";
     }
     // WhatsApp normally reconnects by itself. When it has not for several

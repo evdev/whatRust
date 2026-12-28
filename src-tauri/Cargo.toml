@@ -89,6 +89,8 @@ windows = { version = "0.62", features = [
   "Media_Core",
   "Media_Control",
   "Media_Playback",
+  "Media_SpeechSynthesis",    # reading news stories aloud
+  "Storage_Streams",
 ] }
 windows-core = "0.62"
 # Since windows-rs 0.61 IAsyncOperation lives in the windows-future crate
