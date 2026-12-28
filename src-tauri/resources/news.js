@@ -624,6 +624,7 @@
     bubble: "M5 5h14v10H10l-5 4z", news: "M4 5h13v14H6a2 2 0 0 1-2-2zM17 9h3v8a2 2 0 0 1-2 2M7 9h7M7 12h7M7 15h4", more: "M12 5v.01M12 12v.01M12 19v.01",
     search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20", play: "M8 5l11 7-11 7z", close: "M6 6l12 12M18 6L6 18",
     plus: "M12 5v14M5 12h14", minus: "M5 12h14",
+    listen: "M4 15v-3a8 8 0 0 1 16 0v3M4 14h3v6H5a1 1 0 0 1-1-1zM20 14h-3v6h2a1 1 0 0 0 1-1z", pause: "M8 5v14M16 5v14", before: "M6 5v14M19 5L9 12l10 7z", after: "M18 5v14M5 5l10 7-10 7z", turn: "M12 4.5a8 8 0 1 1-7.6 5.5M12 4.5L9 1.5M12 4.5L9 7.5",
     pop: "M14 4h6v6M20 4l-8 8M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"
   };
   function icon(name, size) {
@@ -655,8 +656,10 @@
   const CSS = `
 :host{all:initial;position:fixed;display:block;contain:layout style}
 :host([hidden]){display:none}
-.wr{--pane:#fff;--up:#f4f2ef;--fg:#0a0a0a;--body:#2b2b2b;--dim:#636261;--line:#0000001a;--hov:#0000000a;--ac:#178c50;--on:#d9fdd3;--onfg:#15603e;--link:#027eb5;color-scheme:light;position:absolute;inset:0;display:flex;flex-direction:column;background:var(--pane);color:var(--fg);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;overflow:hidden;container-type:inline-size;filter:var(--wr-transcript-idle-filter,none)}
-.wr[data-theme=dark]{--pane:#1d1f1f;--up:#2e2f2f;--fg:#fafafa;--body:#dedfdf;--dim:#a5a8a8;--line:#ffffff1a;--hov:#ffffff12;--ac:#21c063;--on:#103529;--onfg:#d9fdd3;--link:#53bdeb;color-scheme:dark}
+.all{position:absolute;inset:0;display:flex;flex-direction:column}
+.wr,.ear{--pane:#fff;--up:#f4f2ef;--fg:#0a0a0a;--body:#2b2b2b;--dim:#636261;--line:#0000001a;--hov:#0000000a;--ac:#178c50;--on:#d9fdd3;--onfg:#15603e;--link:#027eb5;color-scheme:light;background:var(--pane);color:var(--fg);font:15px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",sans-serif;-webkit-font-smoothing:antialiased;container-type:inline-size;filter:var(--wr-transcript-idle-filter,none)}
+.wr{position:relative;flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.wr[data-theme=dark],.ear[data-theme=dark]{--pane:#1d1f1f;--up:#2e2f2f;--fg:#fafafa;--body:#dedfdf;--dim:#a5a8a8;--line:#ffffff1a;--hov:#ffffff12;--ac:#21c063;--on:#103529;--onfg:#d9fdd3;--link:#53bdeb;color-scheme:dark}
 *{box-sizing:border-box}[hidden]{display:none!important}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer;text-align:start;padding:0}
 button:focus-visible,a:focus-visible,input:focus-visible{outline:2px solid var(--ac);outline-offset:1px}.scroll:focus{outline:none}
@@ -701,6 +704,13 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
 .linkcard{display:block;width:100%;border-radius:12px;background:var(--up);padding:14px 16px;margin:4px 0 20px}.linkcard b{display:block;font-weight:600;overflow-wrap:anywhere}.linkcard small{font-size:14px;overflow-wrap:anywhere}
 .menu{position:absolute;top:58px;right:16px;width:300px;padding:8px;border-radius:14px;background:var(--pane);border:1px solid var(--line);box-shadow:0 8px 28px #0006;z-index:3}.menu button{display:flex;align-items:center;gap:12px;width:100%;min-height:44px;padding:8px 14px;border-radius:8px;font-size:14px}.menu button:hover{background:var(--hov)}.menu span{flex:1}.menu.here{right:auto;width:auto;white-space:nowrap}.menu button:disabled{opacity:.5;cursor:default}.sw{width:36px;height:20px;border-radius:10px;background:var(--dim);position:relative;flex:none}.sw::after{content:"";position:absolute;top:2px;left:2px;width:16px;height:16px;border-radius:50%;background:#fff}.sw.on{background:var(--ac)}.sw.on::after{left:18px}
 .veil{position:absolute;inset:0;background:#0007;z-index:4;display:flex;align-items:center;justify-content:center}.pick{width:min(420px,calc(100% - 32px));max-height:min(560px,calc(100% - 48px));background:var(--pane);border-radius:16px;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 16px 48px #0008}.pick h3{margin:0;font-size:17px;padding:18px 20px 12px}.pick .find{flex:none;margin:0 16px 8px}.pick .names{flex:1;overflow:auto;padding:0 8px;min-height:120px}.pick label{display:flex;align-items:center;gap:12px;padding:0 12px;min-height:44px;border-radius:8px;cursor:pointer}.pick label:hover{background:var(--hov)}.pick label span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.pick input[type=checkbox]{width:18px;height:18px;accent-color:var(--ac);flex:none}.pick footer{display:flex;align-items:center;gap:8px;justify-content:flex-end;padding:12px 16px;border-top:1px solid var(--line)}.pick footer p{flex:1;margin:0;font-size:13px;color:var(--dim)}
+.ear{flex:none;border-top:1px solid var(--line)}.deck{display:flex;align-items:center;gap:14px;padding:10px 16px}.art{width:72px;height:72px;border-radius:8px;background:var(--on);color:var(--onfg);display:flex;align-items:center;justify-content:center;overflow:hidden;flex:none;filter:var(--wr-transcript-preview-filter,none)}.art img{width:100%;height:100%;object-fit:cover}.art:hover,.track:hover{filter:none}
+.lines{flex:1;min-width:0}.line{display:flex;align-items:center;gap:4px;min-height:36px}.track{flex:1;min-width:0;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;filter:var(--wr-transcript-preview-filter,none)}
+.ear select{font:inherit;font-size:13px;color:var(--fg);background:var(--up);border:0;border-radius:8px;height:30px;padding:0 6px;max-width:170px;margin-inline-start:6px}.ear label{display:flex;align-items:center;gap:7px;font-size:13px;color:var(--dim);white-space:nowrap;margin-inline-start:12px;cursor:pointer}.ear input[type=checkbox]{width:16px;height:16px;margin:0;accent-color:var(--ac)}
+.ear .ib{width:36px;height:36px;color:var(--fg)}.ear .ib.go{background:var(--ac);color:var(--pane);margin:0 4px}.ear .ib.go:hover{background:var(--ac);filter:brightness(1.08)}.jump{position:relative}.jump b{position:absolute;inset:3px 0 0;display:flex;align-items:center;justify-content:center;font-size:8px;font-weight:700}.jump.on svg{transform:scaleX(-1)}
+.ear input[type=range]{flex:1;min-width:60px;margin:0 8px;accent-color:var(--ac);height:20px;cursor:pointer}.ear time{font-size:12px;color:var(--dim);font-variant-numeric:tabular-nums;min-width:34px;text-align:center}.ear .say{font-size:13px;color:var(--dim)}
+@container (max-width:800px){.line.top1{flex-wrap:wrap}.line.top1 .track{flex:1 0 calc(100% - 44px);order:-2}.line.top1 .shut{order:-1}.line.top1 label{margin-inline-start:6px;margin-inline-end:auto}}
+@container (max-width:480px){.art{display:none}.deck{padding:8px 12px}.line{flex-wrap:wrap;justify-content:center}.ear input[type=range]{flex:1 0 calc(100% - 110px)}}
 @container (max-width:620px){header{padding:12px}.bar{padding:10px 4px 4px}.scroll{padding:0 4px 24px}.magazine .pic{width:104px;height:78px}.story h2{font-size:24px}.expanded .t{font-size:20px}.act.fold span{display:none}.act.fold{padding:0 12px}}
 @container (max-width:860px){.bar .fold span{display:none}.bar .fold{padding:0 12px}}
 @media (prefers-reduced-motion:no-preference){.tools{transition:opacity .1s}}`;
@@ -1258,6 +1268,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     cutHoles(box);
     const now = theme();
     if (view.frame.dataset.theme !== now) view.frame.dataset.theme = now;
+    if (ear) ear.bar.dataset.theme = now;
     // A WhatsApp dialog must stay reachable. Most open above the reader.
     const covers = [...doc.querySelectorAll("[role='dialog'], [data-animate-modal-popup]")].some(node => {
       if (node.closest("[id^='__whatrust']") || !node.getClientRects().length) return false;
@@ -1286,8 +1297,10 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     listClick = null;
     const host = el("div", { id: HOST_ID, role: "region", "aria-label": L("Leitor de notícias", "News reader") });
     const shadow = host.attachShadow({ mode: "open" });
-    const frame = el("div", { class: "wr" });
-    shadow.append(el("style", { text: CSS }), frame);
+    const frame = el("div", { class: "wr" }), all = el("div", { class: "all" }, frame);
+    shadow.append(el("style", { text: CSS }), all);
+    // A video or voice message started here takes over from the story being read.
+    frame.addEventListener("play", pauseListening, true);
     frame.addEventListener("click", closeMenu, true);
     // WhatsApp must not treat typing or clicks here as its own.
     ["click", "dblclick", "pointerdown", "mousedown", "pointerup", "mouseup", "contextmenu"].forEach(name => host.addEventListener(name, event => {
@@ -1328,6 +1341,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     if (!view) return;
     const old = view;
     closePhoto();
+    stopListening();
     // After a lock or an account change the marks have nowhere safe to go.
     if (gone) skimmed = []; else { passed(old); sendPassed(); }
     view = null;
@@ -1762,7 +1776,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     const { saved, read } = marks(item, node);
     node.append(el("div", { class: "head" }, el("h3", { class: "t", dir: "auto", text: text.title }), el("span", { class: "dot", "aria-hidden": "true" })),
       el("div", { class: "foot" }, el("span", { class: "when by", text: clock(item.sent_at) + (item.author ? " · " + item.author : "") }),
-        el("div", { class: "tools" }, saved, iconButton("copy", L("Copiar mensagem", "Copy message"), () => copy(item)), iconButton("mail", L("Enviar por e-mail", "Share by email"), () => email(item)), iconButton("fwd", L("Encaminhar no WhatsApp", "Forward on WhatsApp"), () => forward(item)), read)));
+        el("div", { class: "tools" }, listenButton(item, true), saved, iconButton("copy", L("Copiar mensagem", "Copy message"), () => copy(item)), iconButton("mail", L("Enviar por e-mail", "Share by email"), () => email(item)), iconButton("fwd", L("Encaminhar no WhatsApp", "Forward on WhatsApp"), () => forward(item)), read)));
     storyBody(item, text, node);
     return node;
   }
@@ -1793,7 +1807,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     const top = el("div", { class: "top" }, button("act bare", "", closeStory, icon("back", 20), L("Notícias", "Stories")), el("i"), saved, read, el("u"), ...now.nav);
     article.append(el("h2", { class: "t", dir: "auto", text: text.title }),
       el("div", { class: "meta by", text: dayName(item.sent_at) + L(" às ", " at ") + clock(item.sent_at) + (item.author ? " · " + item.author : "") }),
-      el("div", { class: "acts" }, button("act", "", () => copy(item), icon("copy", 18), L("Copiar mensagem", "Copy message")), button("act", "", () => email(item), icon("mail", 18), L("Enviar por e-mail", "Share by email")),
+      el("div", { class: "acts" }, listenButton(item), button("act", "", () => copy(item), icon("copy", 18), L("Copiar mensagem", "Copy message")), button("act", "", () => email(item), icon("mail", 18), L("Enviar por e-mail", "Share by email")),
         button("act", "", () => forward(item), icon("fwd", 18), L("Encaminhar no WhatsApp", "Forward on WhatsApp"))));
     storyBody(item, text, article);
     now.scroll = el("div", { class: "scroll", tabindex: "-1" }, article);
@@ -1867,6 +1881,359 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       if (!done) popOut(now);
     });
     box.append(button("pop", L("Abrir em outra janela", "Open in separate window"), () => popOut(state()), icon("pop", 18)));
+  }
+
+  // ---- Listening ---------------------------------------------------------
+
+  /* The app turns a story into recordings a few sentences long, with a voice
+   * of the system. The first starts playing at once. Whenever playback reaches
+   * the end of what it has, it goes on with everything made since, so the
+   * whole story can be rewound like one recording. */
+  const SKIP = 15, SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5];
+  let ear = null;
+  function spoken(item) {
+    const lines = item.text ? emailText(item).split("\n") : [];
+    if (item.link_title && headline(item).title === item.link_title) lines.unshift(item.link_title);
+    return lines.map(line => line.replace(URL_RE, " ").replace(/[\p{Extended_Pictographic}\p{Regional_Indicator}\u{1F3FB}-\u{1F3FF}\u200d\ufe0f\u20e3]/gu, " ").replace(/[*_~`|<>#^=•▪►▶➤■□●○◆━─═]+/g, " ").replace(/\s+/g, " ").trim())
+      .filter(line => /[\p{L}\p{N}]/u.test(line))
+      // A headline has no full stop, and would run into the text.
+      .map(line => /[\p{L}\p{N})"'״”’»]$/u.test(line) ? line + "." : line).join("\n");
+  }
+  // Whole sentences, the first few words soon and then larger parts.
+  function portions(text) {
+    const out = [];
+    let part = "";
+    (text.match(/[^]*?(?:[.!?…]+["'”’»)]*(?=\s|$)|[。！？]|\n|$)\s*/g) || []).forEach(sentence => {
+      for (let rest = sentence; rest; ) {
+        let piece = rest.slice(0, 1500);
+        if (piece.length < rest.length) piece = piece.slice(0, piece.lastIndexOf(" ") + 1) || piece;
+        rest = rest.slice(piece.length);
+        if (part && part.length + piece.length > (out.length ? 700 : 260)) { out.push(part); part = ""; }
+        part += piece;
+      }
+    });
+    if (part.trim()) out.push(part);
+    return out;
+  }
+  const native = (command, args) => root.__TAURI__.core.invoke(command, args);
+  const interrupt = event => { try { native("media_interruption_event", { event, id: "news" }).catch(() => {}); } catch (_) {} };
+
+  function speechOf(item) {
+    const parts = portions(spoken(item)), sound = [];
+    const speech = { id: item.id, info: null, made: 0, done: false, error: "", stopped: false, changed: () => {}, length: () => 0, total: () => 0, blob: null, first: null };
+    let rate = 0, bytes = 0, letters = 0;
+    const all = parts.join("").length;
+    speech.length = () => rate ? bytes / 2 / rate : 0;
+    speech.total = () => speech.done || !letters ? speech.length() : speech.length() * all / letters;
+    speech.blob = () => {
+      const head = new DataView(new ArrayBuffer(44)), word = (at, text) => [...text].forEach((letter, i) => head.setUint8(at + i, letter.charCodeAt(0)));
+      word(0, "RIFF"); head.setUint32(4, 36 + bytes, true); word(8, "WAVEfmt "); head.setUint32(16, 16, true); head.setUint16(20, 1, true); head.setUint16(22, 1, true);
+      head.setUint32(24, rate, true); head.setUint32(28, rate * 2, true); head.setUint16(32, 2, true); head.setUint16(34, 16, true); word(36, "data"); head.setUint32(40, bytes, true);
+      return new Blob([head, ...sound], { type: "audio/wav" });
+    };
+    const take = file => {
+      const data = new DataView(file.buffer);
+      let at = 12;
+      while (at + 8 <= file.length && String.fromCharCode(...file.subarray(at, at + 4)) !== "data") at += 8 + data.getUint32(at + 4, true) + data.getUint32(at + 4, true) % 2;
+      if (at + 8 >= file.length || data.getUint16(22, true) !== 1 || data.getUint16(34, true) !== 16) throw new Error("sound");
+      rate = data.getUint32(24, true);
+      const samples = file.subarray(at + 8, at + 8 + Math.min(data.getUint32(at + 4, true), file.length - at - 8) & ~1);
+      sound.push(samples);
+      bytes += samples.length;
+    };
+    const work = async some => {
+      try {
+        if (!speech.info) speech.info = await native("news_listen", { text: spoken(item).slice(0, 4000), save: null });
+        if (!speech.info.voice) throw new Error("voice");
+        while (speech.made < parts.length && !speech.stopped && (!some || !speech.made)) {
+          const text = parts[speech.made], file = await native("news_speak", { text, voice: speech.info.voice });
+          if (speech.stopped) return;
+          take(Uint8Array.from(root.atob(file), letter => letter.charCodeAt(0)));
+          letters += text.length;
+          speech.made++;
+          speech.done = speech.made === parts.length;
+          speech.changed();
+        }
+      } catch (error) {
+        speech.error = String(error && error.message) === "voice" ? "voice" : "failed";
+        speech.changed();
+      }
+    };
+    // One at a time: the start of a story made ahead, then the rest of it.
+    let last = Promise.resolve();
+    speech.make = some => { last = last.then(() => speech.done || speech.error || speech.stopped ? null : work(some)); return last; };
+    return speech;
+  }
+
+  function listenButton(item, small) {
+    if (!spoken(item)) return null;
+    const node = small ? iconButton("listen", " ", () => listenTo(item)) : button("act", "", () => listenTo(item), icon("listen", 18), el("span"));
+    node.dataset.listen = item.id;
+    paintListen(node);
+    return node;
+  }
+  function paintListen(node) {
+    const mine = ear && ear.item.id === node.dataset.listen, playing = mine && ear.wanted;
+    const label = playing ? L("Pausar a leitura", "Pause reading") : mine ? L("Continuar a leitura", "Resume reading") : L("Ouvir a notícia", "Listen to story");
+    const words = node.querySelector("span");
+    if (words) words.textContent = playing ? L("Pausar", "Pause") : mine ? L("Continuar", "Resume") : L("Ouvir", "Listen");
+    node.title = label;
+    node.setAttribute("aria-label", label);
+    node.querySelector("svg").replaceWith(icon(playing ? "pause" : "listen", words ? 18 : 20));
+    node.classList.toggle("on", !!mine);
+  }
+  const time = seconds => { seconds = Math.max(0, Math.round(seconds)); const s = String(seconds % 60).padStart(2, "0"), m = Math.floor(seconds / 60); return m < 60 ? m + ":" + s : Math.floor(m / 60) + ":" + String(m % 60).padStart(2, "0") + ":" + s; };
+
+  function listenTo(item) {
+    if (ear && ear.item.id === item.id) { ear.toggle(); return; }
+    if (!ear) openPlayer();
+    ear.read(item);
+  }
+  function pauseListening() { if (ear) ear.pause(); }
+  root.__wrNewsPause = pauseListening;
+  root.addEventListener("pagehide", () => { if (ear) interrupt("end"); });
+  function stopListening() {
+    if (!ear) return;
+    const old = ear;
+    ear = null;
+    old.close();
+    if (view) view.frame.querySelectorAll("[data-listen]").forEach(paintListen);
+  }
+
+  function openPlayer() {
+    // Not in the page: a list that is drawn again would stop it.
+    const audio = doc.createElement("audio");
+    const now = ear = { item: null, wanted: false };
+    let speech = null, ahead = null, turn = 0, url = "", loaded = 0, waiting = false, ended = false, dragging = false, known = false, prefs = { rate: 1, auto_next: false, voices: {} };
+
+    const art = el("span", { class: "art", "aria-hidden": "true" }), track = button("track", "", () => { if (view && now.item) openStory(now.item); });
+    track.dir = "auto";
+    const auto = el("input", { type: "checkbox", on: { change: () => { prefs.auto_next = auto.checked; keep(); } } });
+    const speed = el("select", { "aria-label": L("Velocidade", "Speed"), title: L("Velocidade", "Speed"), on: { change: () => { prefs.rate = Number(speed.value); audio.defaultPlaybackRate = audio.playbackRate = prefs.rate; keep(); place(); } } }, ...SPEEDS.map(value => el("option", { value, text: value.toLocaleString(lang()) + "×" })));
+    const voice = el("select", { "aria-label": L("Voz", "Voice"), title: L("Voz", "Voice"), on: { change: () => {
+      if (voice.value === "more") {
+        voice.value = speech.info.voice;
+        toast(L("Para vozes melhores, abra Ajustes do Sistema, Acessibilidade, Conteúdo Falado, e baixe uma voz Premium em Voz do Sistema. Ela aparece aqui depois.", "For better voices, open System Settings, Accessibility, Spoken Content, and download a Premium voice under System Voice. It then appears here."), null, 15000);
+        return;
+      }
+      prefs.voices = Object.assign({}, prefs.voices, { [speech.info.lang]: voice.value });
+      drop(ahead);
+      ahead = null;
+      // The story starts again in the new voice once that choice is saved.
+      keep().then(() => { if (ear === now) now.read(now.item, true); });
+    } } });
+    const jump = (label, by, cls) => { const node = iconButton("turn", label, () => seek(audio.currentTime + by), 24); node.classList.add("jump"); if (cls) node.classList.add(cls); node.append(el("b", { text: String(SKIP), "aria-hidden": "true" })); return node; };
+    const before = iconButton("before", L("Notícia anterior", "Previous story"), () => step(-1)), after = iconButton("after", L("Próxima notícia", "Next story"), () => step(1));
+    const go = iconButton("play", " ", () => now.toggle());
+    go.classList.add("go");
+    const at = el("time"), full = el("time"), slide = el("input", { type: "range", min: 0, max: 1, step: "any", value: 0, "aria-label": L("Posição", "Position"), on: {
+      input: () => { dragging = true; at.textContent = time(Number(slide.value)); },
+      change: () => { dragging = false; seek(Number(slide.value)); } } });
+    const shut = iconButton("close", L("Parar de ouvir", "Stop listening"), stopListening, 18), say = el("span", { class: "say", role: "status" });
+    shut.classList.add("shut");
+    now.bar = el("section", { class: "ear", "aria-label": L("Leitura em voz alta", "Reading aloud"), "data-theme": theme() }, el("div", { class: "deck" }, art, el("div", { class: "lines" },
+      el("div", { class: "line top1" }, track, say, el("label", {}, auto, L("Seguir para a próxima", "Continue to next story")), speed, voice, shut),
+      el("div", { class: "line" }, before, jump(L("Voltar 15 segundos", "Back 15 seconds"), -SKIP), go, jump(L("Avançar 15 segundos", "Forward 15 seconds"), SKIP, "on"), after, at, slide, full))));
+    view.frame.after(now.bar);
+
+    const keep = () => native("news_listen", { text: "", save: prefs }).catch(failed);
+    const drop = old => { if (old) { old.stopped = true; old.changed = () => {}; } };
+    const media = root.navigator.mediaSession;
+    const controls = { play: () => now.play(), pause: () => now.pause(), stop: stopListening, previoustrack: () => step(-1), nexttrack: () => step(1),
+      seekbackward: ask => seek(audio.currentTime - (ask && ask.seekOffset || SKIP)), seekforward: ask => seek(audio.currentTime + (ask && ask.seekOffset || SKIP)), seekto: ask => seek(ask.seekTime) };
+    const control = on => Object.entries(controls).forEach(([name, run]) => { try { media.setActionHandler(name, on ? run : null); } catch (_) { /* Not every engine has them all. */ } });
+
+    function place() {
+      const total = speech ? Math.max(speech.total(), audio.currentTime) : 0;
+      if (!dragging) { slide.max = total || 1; slide.value = audio.currentTime; at.textContent = time(audio.currentTime); }
+      full.textContent = time(total);
+      try { if (total) media.setPositionState({ duration: total, position: Math.min(total, audio.currentTime), playbackRate: audio.playbackRate || 1 }); } catch (_) {}
+    }
+    function paint() {
+      go.replaceChildren(icon(now.wanted ? "pause" : "play", 20));
+      go.title = now.wanted ? L("Pausar", "Pause") : L("Reproduzir", "Play");
+      go.setAttribute("aria-label", go.title);
+      say.textContent = now.wanted && (waiting || !loaded) ? L("Preparando…", "Getting ready…") : "";
+      try { media.playbackState = now.wanted ? "playing" : "paused"; } catch (_) {}
+      if (view) view.frame.querySelectorAll("[data-listen]").forEach(paintListen);
+      place();
+    }
+    function voices() {
+      const { info } = speech, better = info.voices.length && info.voices[0].quality < 3 && onMac();
+      // Later ones can be older than a change made here.
+      if (!known) prefs = info.prefs;
+      known = true;
+      auto.checked = prefs.auto_next;
+      if (!SPEEDS.includes(prefs.rate)) prefs.rate = 1;
+      speed.value = prefs.rate;
+      audio.defaultPlaybackRate = audio.playbackRate = prefs.rate;
+      const places = new Set(info.voices.map(one => one.lang));
+      voice.replaceChildren(...info.voices.map(one => el("option", { value: one.id, text: one.name + (places.size > 1 ? " · " + one.lang : "") })), ...(better ? [el("option", { value: "more", text: L("Vozes melhores…", "Better voices…") })] : []));
+      voice.value = info.voice;
+    }
+    // Play what there is by now, from this second on.
+    function attach(from) {
+      const old = url;
+      waiting = false;
+      loaded = speech.length();
+      url = URL.createObjectURL(speech.blob());
+      audio.src = url;
+      if (from > 0) audio.addEventListener("loadedmetadata", () => { audio.currentTime = Math.min(from, loaded); place(); }, { once: true });
+      if (old) URL.revokeObjectURL(old);
+      if (now.wanted) start();
+    }
+    function start() { audio.play().catch(error => { if (ear === now && String(error && error.name) !== "AbortError") { now.wanted = false; paint(); } }); }
+    function seek(to) {
+      if (!speech || !loaded || !Number.isFinite(to)) return;
+      to = Math.max(0, Math.min(speech.length(), to));
+      ended = false;
+      if (to > loaded - 0.05 && speech.length() > loaded) { attach(to); paint(); return; }
+      audio.currentTime = Math.min(to, loaded);
+      if (now.wanted && audio.paused) start();
+      place();
+    }
+    function heard() {
+      if (ear !== now) return;
+      if (speech.length() > loaded + 0.01) { attach(loaded); paint(); return; }
+      if (speech.error) { now.pause(); toast(L("A leitura parou. Tente de novo.", "The reading stopped. Try again.")); return; }
+      if (!speech.done) { waiting = true; paint(); return; }
+      ended = true;
+      if (prefs.auto_next) { step(1, true); return; }
+      finish();
+    }
+    function finish() { ended = true; now.wanted = false; interrupt("end"); paint(); }
+
+    // The nearest story with something to read, also after the list changed.
+    function neighbour(by) {
+      const items = view.items, here = items.findIndex(item => item.id === now.item.id), way = oldestFirst(view) ? 1 : -1;
+      const order = by > 0 ? items : items.slice().reverse();
+      const rest = here >= 0 ? order.slice((by > 0 ? here : items.length - 1 - here) + 1) : order.filter(item => compare(item, now.item) * way * by > 0);
+      return rest.find(item => spoken(item));
+    }
+    async function step(by, alone) {
+      if (!view) return;
+      const mine = ++turn, showing = view;
+      let next = neighbour(by);
+      // Older stories are loaded a page at a time.
+      for (let tries = 0; !next && by > 0 && showing.more && tries < 20; tries++) {
+        if (showing.busy) await new Promise(done => setTimeout(done, 200)); else await load(false);
+        if (ear !== now || mine !== turn || view !== showing) return;
+        next = neighbour(by);
+      }
+      if (next) { now.read(next); return; }
+      if (alone) finish();
+      else toast(by > 0 ? L("Não há mais notícias", "No more stories") : L("Esta é a primeira notícia", "This is the first story"));
+    }
+    // The page follows the voice, unless the person is looking at another story.
+    function follow(item) {
+      const from = now.item;
+      if (view.story) { if (from && view.story.id === from.id) { openStory(item); return; } }
+      else if (readable(view)) {
+        const row = [...view.scroll.querySelectorAll(".row")].find(node => node.dataset.story === item.id);
+        if (from && row) view.scroll.scrollTop += row.getBoundingClientRect().top - view.scroll.getBoundingClientRect().top;
+      }
+      if (!item.read) setRead(item, true, true);
+    }
+    async function describe(item, mine) {
+      const title = headline(item).title, name = chatName(view.chat) || L("Notícias", "News");
+      track.textContent = track.title = title;
+      const show = (picture, square) => {
+        art.replaceChildren(picture ? el("img", { src: picture, alt: "" }) : icon("news", 28));
+        try { media.metadata = new root.MediaMetadata({ title, artist: name, album: L("Notícias", "News"), artwork: square ? [{ src: square, sizes: "512x512", type: "image/jpeg" }] : picture ? [{ src: picture }] : [] }); } catch (_) {}
+      };
+      control(true);
+      show(view.picture, "");
+      if (!hasPicture(item)) return;
+      try {
+        let picture = pictures.get(item.id) || "";
+        if (!picture && item.kind === "image") picture = await photo(item).catch(() => "");
+        if (!picture) picture = preview(await bounded(root.WPP.chat.getMessageById(item.id), 15000));
+        if (!picture) return;
+        // Media controls show a square, and may ask for it after ours is gone.
+        const img = new Image();
+        await new Promise((done, fail) => { img.onload = done; img.onerror = fail; img.src = picture; });
+        const canvas = doc.createElement("canvas"), side = Math.min(img.naturalWidth, img.naturalHeight);
+        canvas.width = canvas.height = 512;
+        canvas.getContext("2d").drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, 512, 512);
+        const square = canvas.toDataURL("image/jpeg", 0.85);
+        if (ear === now && mine === turn) show(square, square);
+      } catch (_) { /* The chat's own picture stays. */ }
+    }
+
+    now.read = (item, again) => {
+      const mine = ++turn;
+      drop(speech);
+      audio.pause();
+      loaded = 0;
+      waiting = ended = dragging = false;
+      if (!again) follow(item);
+      // A video on the page would talk over the story.
+      view.frame.querySelectorAll("video, audio").forEach(node => node.pause());
+      now.item = item;
+      now.wanted = true;
+      // Before the sound starts, so that what is paused can't be this.
+      interrupt("begin");
+      if (ahead && ahead.id === item.id) speech = ahead; else { drop(ahead); speech = speechOf(item); }
+      ahead = null;
+      const own = speech;
+      describe(item, mine);
+      own.changed = () => {
+        if (ear !== now || speech !== own) return;
+        if (own.error && !own.made) {
+          log("listen ok=false reason=" + own.error);
+          now.wanted = false;
+          interrupt("end");
+          paint();
+          toast(own.error === "voice" ? L("Este computador não tem uma voz para o idioma desta notícia.", "This computer has no voice for this story's language.") : L("Não foi possível ler esta notícia em voz alta.", "Could not read this story aloud."));
+          return;
+        }
+        if (!loaded && own.made) { voices(); attach(0); log("listen ok=true voice=" + (own.info.voices.find(one => one.id === own.info.voice) || {}).quality); }
+        else if (waiting) { if (own.error) heard(); else attach(loaded); }
+        paint();
+        // The start of the next story is made ahead, so it follows at once.
+        if (own.done && prefs.auto_next && !ahead && view) { const next = neighbour(1); if (next) { ahead = speechOf(next); ahead.make(true); } }
+      };
+      if (own.made || own.error) own.changed();
+      own.make();
+      paint();
+    };
+    now.play = () => {
+      if (!now.item || now.wanted) return;
+      // After an error the story is made again from the start.
+      if (!speech || speech.error) { now.read(now.item, true); return; }
+      now.wanted = true;
+      interrupt("begin");
+      control(true);
+      if (ended) { ended = false; audio.currentTime = 0; }
+      if (loaded) start();
+      paint();
+    };
+    now.pause = () => {
+      if (!now.wanted) return;
+      now.wanted = false;
+      audio.pause();
+      interrupt("pause");
+      paint();
+    };
+    now.toggle = () => { if (now.wanted) now.pause(); else now.play(); };
+    now.close = () => {
+      turn++;
+      drop(speech);
+      drop(ahead);
+      audio.pause();
+      audio.removeAttribute("src");
+      audio.load();
+      if (url) URL.revokeObjectURL(url);
+      control(false);
+      try { media.metadata = null; media.playbackState = "none"; } catch (_) {}
+      interrupt("end");
+      now.bar.remove();
+    };
+    audio.addEventListener("timeupdate", place);
+    audio.addEventListener("ended", heard);
+    // The system can pause it too, such as when headphones are unplugged.
+    audio.addEventListener("pause", () => { if (ear === now && now.wanted && !audio.ended && loaded && !audio.seeking) setTimeout(() => { if (ear === now && now.wanted && audio.paused && !audio.ended && !waiting && loaded) now.pause(); }, 300); });
+    audio.addEventListener("error", () => { if (ear === now && audio.getAttribute("src")) { log("listen player error"); now.pause(); } });
   }
 
   // ---- Actions -----------------------------------------------------------
@@ -2227,7 +2594,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
   function toast(message, undo, ms) {
     hideToast();
     const box = view ? view.host.getBoundingClientRect() : { left: 0, width: root.innerWidth };
-    const node = el("div", { id: "__whatrust_news_toast", role: "status", style: "position:fixed;z-index:100010;bottom:24px;left:" + Math.round(box.left + box.width / 2) + "px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;min-height:44px;max-width:min(520px,calc(100vw - 32px));box-sizing:border-box;padding:8px 16px;border-radius:10px;background:#233138;color:#fff;font:14px/1.4 -apple-system,'Segoe UI',Roboto,sans-serif;box-shadow:0 4px 18px #0005" }, el("span", { text: message }));
+    const node = el("div", { id: "__whatrust_news_toast", role: "status", style: "position:fixed;z-index:100010;bottom:" + (24 + (ear ? ear.bar.offsetHeight : 0)) + "px;left:" + Math.round(box.left + box.width / 2) + "px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;min-height:44px;max-width:min(520px,calc(100vw - 32px));box-sizing:border-box;padding:8px 16px;border-radius:10px;background:#233138;color:#fff;font:14px/1.4 -apple-system,'Segoe UI',Roboto,sans-serif;box-shadow:0 4px 18px #0005" }, el("span", { text: message }));
     if (undo) node.append(el("button", { type: "button", text: L("Desfazer", "Undo"), style: "border:0;background:none;color:#21c063;font:inherit;font-weight:700;cursor:pointer;padding:6px 8px", on: { click: () => { hideToast(); undo(); } } }));
     doc.body.append(node);
     toastTimer = setTimeout(hideToast, ms || (undo ? 7000 : 3000));

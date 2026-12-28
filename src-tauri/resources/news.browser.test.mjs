@@ -469,3 +469,56 @@ test("a video's picture still opens its story", options, () => run(`
   models[NEWS].history.push(message(NEWS, 60, "", { type: "video", caption: "A video" })); models[NEWS].unreadCount = 1; ${tagged}
   ui().querySelector(".row .pic").click(); check(ui().querySelector(".story") && !document.getElementById("__whatrust_news_photo"), "no story");
 `));
+
+/* Sound does not run on the clock these tests use, so a stand-in player moves
+ * only when told to. */
+const player = `
+  let sound = null; const proto = HTMLAudioElement.prototype, state = new WeakMap(), of = node => { if (!state.has(node)) state.set(node, { at: 0, long: 0, paused: true, url: "" }); return state.get(node); };
+  const fire = (node, name) => node.dispatchEvent(new Event(name));
+  Object.defineProperties(proto, { paused: { get() { return of(this).paused; } }, ended: { get() { return of(this).long > 0 && of(this).at >= of(this).long; } }, seeking: { get: () => false },
+    currentTime: { get() { return of(this).at; }, set(value) { of(this).at = Math.min(value, of(this).long); setTimeout(() => fire(this, "timeupdate"), 0); } },
+    src: { get() { return of(this).url; }, set(value) { sound = this; Object.assign(of(this), { url: value, at: 0, long: 0 }); this.setAttribute("data-src", value); fetch(value).then(reply => reply.arrayBuffer()).then(file => { of(this).long = (file.byteLength - 44) / 200; fire(this, "loadedmetadata"); }); } } });
+  proto.play = async function () { const mine = of(this); if (mine.paused) { mine.paused = false; fire(this, "play"); } }; proto.pause = function () { const mine = of(this); if (!mine.paused) { mine.paused = true; fire(this, "pause"); } }; proto.load = function () {};
+  const forward = seconds => { const mine = of(sound); if (mine.paused) throw new Error("not playing"); mine.at = Math.min(mine.long, mine.at + seconds); fire(sound, "timeupdate"); if (mine.at >= mine.long) { mine.paused = true; fire(sound, "ended"); } };
+  const session = {}, handlers = {}; Object.defineProperty(navigator, "mediaSession", { value: { setActionHandler: (name, run) => { handlers[name] = run; }, setPositionState: value => { session.place = value; }, set metadata(value) { session.data = value; }, set playbackState(value) { session.state = value; } } });
+  window.MediaMetadata = class { constructor(values) { Object.assign(this, values); } };
+  const bar = () => ui().querySelector(".ear"), track = () => bar().querySelector(".track").textContent, playing = () => sound && !of(sound).paused && of(sound).long > 0;
+  const near = (a, b, what) => check(Math.abs(a - b) < 0.2, what + ": " + a + " is not " + b);
+  const openRow = text => [...ui().querySelectorAll(".row .t")].find(node => node.textContent === text).click();`;
+
+test("a story is read aloud, and the next one follows and is marked read", options, () => run(`${player}${tagged}
+  openRow("Story number 6"); await until(() => count() === "2 unread stories", "opened"); byText("Listen").click(); await until(playing, "no sound"); await until(() => byText("Pause"), "button");
+  check(calls.speak[0][0] === "ava" && calls.speak[0][1] === "Story number 6.\\nDetails of story 6 with more words.", "read " + JSON.stringify(calls.speak[0])); check(calls.interrupt[0] === "begin", "other players not paused first");
+  check(track() === "Story number 6" && session.data.title === "Story number 6" && session.data.artist === "Harbor City News" && session.state === "playing", "media controls " + JSON.stringify(session));
+  const long = calls.speak[0][1].length / 10; near(session.place.duration, long, "length"); forward(2); near(session.place.position, 2, "position"); byLabel("Forward 15 seconds").click(); near(sound.currentTime, Math.min(long, 17) , "forward"); if (!playing() || sound.ended) byLabel("Back 15 seconds").click(); 
+  byLabel("Back 15 seconds").click(); near(sound.currentTime, 0, "back"); byText("Pause").click(); check(!playing() && calls.interrupt.at(-1) === "pause" && byText("Resume"), "pause"); handlers.play(); await until(playing, "media key");
+  byLabel("Next story", bar()).click(); await until(() => track() === "Story number 5" && playing(), "next"); check(ui().querySelector(".story h2").textContent === "Story number 5" && count() === "1 unread story", "the page did not follow, or it was not marked read");
+  forward(99); await wait(100); check(!playing() && track() === "Story number 5" && calls.interrupt.at(-1) === "end", "went on without being asked");
+  const auto = bar().querySelector("input[type=checkbox]"); auto.click(); await until(() => speech.prefs.auto_next, "saved"); byLabel("Play", bar()).click(); await until(playing, "again"); near(sound.currentTime, 0, "from the start");
+  forward(99); await until(() => track() === "Story number 4" && playing(), "auto"); check(count() === "No unread stories", count()); handlers.previoustrack(); await until(() => track() === "Story number 5" && playing(), "previous");
+  byText("Stories").click(); await until(() => !ui().querySelector(".story"), "list"); check(playing() && bar(), "going back stopped it"); handlers.nexttrack(); await until(() => track() === "Story number 4" && playing(), "from the list"); check(!ui().querySelector(".story"), "a story opened by itself");
+  handlers.nexttrack(); await until(() => toastText().includes("No more stories") || track() !== "Story number 4", "end"); 
+  window.__wrNewsPause(); check(!playing(), "a WhatsApp message did not pause it"); byLabel("Stop listening").click(); check(!bar() && handlers.play === null && session.data === null, "stop"); key("Escape"); check(!host(), "closed");
+`));
+
+test("a long story starts before all of it is ready and can be moved through", options, () => run(`${player}
+  models[NEWS].history.push(message(NEWS, 60, "Long read 📰\\n" + Array.from({ length: 40 }, (_, n) => "Sentence " + n + " of *this* long story goes on for a while, see https://example.com/" + n + " for more.").join(" "))); models[NEWS].unreadCount = 1; speech.delay = 400; ${tagged}
+  openRow("Long read 📰"); await until(() => byText("Listen"), "button"); byText("Listen").click(); await until(() => bar().textContent.includes("Getting ready"), "no word on waiting"); await until(playing, "sound"); const first = of(sound).long; check(calls.speak.length < 5 && first < 40, "waited for all of it: " + first);
+  check(!calls.speak.some(([, text]) => /https|\\*|📰/.test(text)), "read " + calls.speak[0][1]); check(session.place.duration > first * 2, "length so far only");
+  forward(first); await until(() => playing() && of(sound).long > first, "stopped at the end of the first part", 8000); check(sound.currentTime >= first - 0.1, "started over"); await until(() => calls.speak.length >= 5, "the rest", 8000); await wait(900);
+  const words = calls.speak.map(([, text]) => text).join("").length / 10; near(session.place.duration, words, "whole length"); handlers.seekto({ seekTime: words - 5 }); await until(() => Math.abs(sound.currentTime - words + 5) < 0.2, "seek to the end"); handlers.seekbackward({}); near(sound.currentTime, words - 20, "15 back");
+  const speed = bar().querySelector("select[aria-label=Speed]"); speed.value = "1.5"; speed.dispatchEvent(new Event("change")); check(sound.playbackRate === 1.5 && speech.prefs.rate === 1.5, "speed");
+  const voice = bar().querySelector("select[aria-label=Voice]"); check(voice.options[0].textContent === "Ava (Premium)", "voices"); voice.value = "sam"; voice.dispatchEvent(new Event("change")); await until(() => calls.speak.at(-1)[0] === "sam" && playing(), "voice"); check(speech.prefs.voices.en === "sam" && sound.playbackRate === 1.5, "choices");
+`));
+
+test("a story that cannot be read says why", options, () => run(`${player}
+  models[NEWS].history.push(message(NEWS, 60, "חדשות הערב מירושלים"), message(NEWS, 61, "", { type: "image" })); models[NEWS].unreadCount = 3; ${tagged}
+  openRow("Photo"); await until(() => ui().querySelector(".story"), "photo"); check(!byText("Listen"), "nothing to read"); byText("Stories").click();
+  openRow("חדשות הערב מירושלים"); byText("Listen").click(); await until(() => toastText().includes("no voice for this story"), "no voice"); check(byLabel("Play", bar()), "still playing"); speech.voices.he = [{ id: "carmit", name: "Carmit", lang: "he-IL", quality: 1 }];
+  byLabel("Play", bar()).click(); await until(playing, "after installing one"); check(calls.speak.at(-1)[0] === "carmit", "voice"); speech.fail = true; byLabel("Next story", bar()).click(); await until(() => toastText().includes("Could not read"), "failure"); check(!playing() && calls.interrupt.at(-1) === "end", "after a failure");
+`));
+
+test("in the expanded list the voice moves down the page", options, () => run(`${player}${tagged}
+  byLabel("Expanded").click(); await until(() => ui().querySelector(".expanded"), "expanded"); ui().querySelector("[data-listen]").click(); await until(playing, "sound"); check(ui().querySelector(".row").classList.contains("read"), "not read");
+  byLabel("Next story", bar()).click(); await until(() => track() === "Story number 5" && playing(), "next"); const second = ui().querySelectorAll(".row")[1]; check(second.classList.contains("read"), "second not read"); check(ui().querySelectorAll("[data-listen].on").length === 1 && second.querySelector("[data-listen].on"), "button");
+`));

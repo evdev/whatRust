@@ -17,6 +17,8 @@
   let pageEpoch = 0;
 
   function report(event, id) {
+    // A story being read aloud gives way to a message, like any other player.
+    if (event === "begin") window.__wrNewsPause?.();
     window.__TAURI__?.core?.invoke("media_interruption_event", { event, id }).catch(() => {});
   }
 

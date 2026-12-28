@@ -62,6 +62,8 @@
     "allow-bookmarks",
     "allow-news",
     "allow-news-email",
+    "allow-news-listen",
+    "allow-news-speak",
     "allow-todo-list",
     "allow-todo-bind-identity",
     "allow-attention-list",

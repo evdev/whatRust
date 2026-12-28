@@ -125,6 +125,8 @@ fn main() {
             "bookmarks",
             "news",
             "news_email",
+            "news_listen",
+            "news_speak",
             "todo_list",
             "todo_bind_identity",
             "attention_bind_identity",

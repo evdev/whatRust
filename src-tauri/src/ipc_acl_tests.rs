@@ -60,6 +60,8 @@ const PAGE_COMMANDS: &[&str] = &[
     "bookmarks",
     "news",
     "news_email",
+    "news_listen",
+    "news_speak",
     "attention_list",
     "attention_bind_identity",
     "attention_suspend",

@@ -112,7 +112,7 @@ pub(crate) fn media_interruption_event(
     if !matches!(event.as_str(), "begin" | "end" | "pause" | "abandon") {
         return Err("invalid media event".into());
     }
-    if event == "pause" && id != "voice" {
+    if event == "pause" && !matches!(id.as_str(), "voice" | "news") {
         return Err("invalid media event".into());
     }
     if id == "view" && event != "abandon" {
@@ -146,7 +146,7 @@ pub(crate) fn media_interruption_event(
 
 fn valid_source_id(label: &str, id: &str) -> bool {
     if label.starts_with("wa-") {
-        return matches!(id, "voice" | "video" | "view");
+        return matches!(id, "voice" | "video" | "news" | "view");
     }
     if label.starts_with("mention-") {
         return id == "voice"
@@ -271,7 +271,9 @@ impl Coordinator {
     pub fn begin(&mut self, source: Source) -> Option<Effect> {
         if let Some(generation) = self.current {
             let state = self.generations.get_mut(&generation)?;
-            if source.id == "voice" || source.id == "video" || source.id.starts_with("video-") {
+            if matches!(source.id.as_str(), "voice" | "video" | "news")
+                || source.id.starts_with("video-")
+            {
                 // Newly played WhatsApp media takes over from paused notes,
                 // including notes in another account or notification window.
                 // Playing notes and video viewers remain independently active.
@@ -339,7 +341,7 @@ impl Coordinator {
     /// A manual pause holds the interruption until another voice starts or
     /// this same note eventually ends, or until the hold expires.
     fn pause_voice(&mut self, source: &Source, now: Instant) {
-        if source.id != "voice" {
+        if !matches!(source.id.as_str(), "voice" | "news") {
             return;
         }
         if let Some(state) = self
@@ -535,6 +537,8 @@ mod tests {
     fn media_views_may_only_report_their_expected_sources() {
         assert!(valid_source_id("wa-default", "voice"));
         assert!(valid_source_id("wa-default", "video"));
+        assert!(valid_source_id("wa-default", "news"));
+        assert!(!valid_source_id("mention-1", "news"));
         assert!(!valid_source_id("wa-default", "video-99"));
         assert!(valid_source_id("mention-1", "video-99"));
         assert!(!valid_source_id("mention-1", "video-unbounded"));
