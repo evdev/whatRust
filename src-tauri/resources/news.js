@@ -1891,10 +1891,11 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
    * whole story can be rewound like one recording. */
   const SKIP = 15, SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2, 2.5], AFTER_TITLE = 0.6, AFTER_STORY = 0.8;
   let ear = null;
-  // Also those written without https, such as t.me/news.
-  const LINK_RE = new RegExp(URL_RE.source + "|(?<![\\p{L}\\p{N}@.-])(?:[a-z0-9-]+\\.)+[a-z]{2,}/[^\\s<>\"]*", "giu");
+  // Also those written without https, such as t.me/news. What stands before
+  // one is matched too: WebKit before macOS 13.3 cannot look behind.
+  const LINK_RE = new RegExp(URL_RE.source + "|(^|[^\\p{L}\\p{N}@.-])(?:[a-z0-9-]+\\.)+[a-z]{2,}/[^\\s<>\"]*", "giu");
   function unlinked(line) {
-    const rest = line.replace(LINK_RE, " ");
+    const rest = line.replace(LINK_RE, (_, before) => (before || "") + " ");
     // "Read more:" has nothing to say without its link.
     return rest !== line && rest.length < 60 && /[:：]\s*$/.test(rest) ? "" : rest;
   }
@@ -2001,6 +2002,8 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
   }
   function pauseListening() { if (ear) ear.pause(); }
   root.__wrNewsPause = pauseListening;
+  root.__wrNewsListening = () => !!ear && ear.wanted;
+  root.__wrNewsPrivacyChanged = () => { if (ear && ear.announce) ear.announce(); };
   root.addEventListener("pagehide", () => { if (ear) interrupt("end"); });
   function stopListening() {
     if (!ear) return;
@@ -2014,7 +2017,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     // Not in the page: a list that is drawn again would stop it.
     const audio = doc.createElement("audio");
     const now = ear = { item: null, wanted: false };
-    let speech = null, ahead = null, turn = 0, url = "", loaded = 0, waiting = false, ended = false, dragging = false, known = false, early = {}, prefs = { rate: 1, auto_next: false, voices: {} };
+    let speech = null, ahead = null, turn = 0, url = "", loaded = 0, waiting = false, ended = false, between = false, dragging = false, known = false, early = {}, prefs = { rate: 1, auto_next: false, voices: {} };
 
     const art = el("span", { class: "art", "aria-hidden": "true" }), track = button("track", "", () => { if (view && now.item) openStory(now.item); });
     track.dir = "auto";
@@ -2101,11 +2104,14 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     function seek(to) {
       if (!speech || !loaded || !Number.isFinite(to)) return;
       to = Math.max(0, Math.min(speech.length(), to));
-      ended = false;
+      ended = between = false;
       if (to > loaded - 0.05 && speech.length() > loaded) { attach(to); paint(); return; }
       audio.currentTime = Math.min(to, loaded);
+      // At the end of what there is, the next part starts the sound again.
+      if (waiting && to > loaded - 0.05) { place(); return; }
+      waiting = false;
       if (now.wanted && audio.paused) start();
-      place();
+      paint();
     }
     function heard() {
       if (ear !== now) return;
@@ -2116,7 +2122,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       if (prefs.auto_next) { step(1, true); return; }
       finish();
     }
-    function finish() { ended = true; now.wanted = false; interrupt("end"); paint(); }
+    function finish() { ended = true; between = false; now.wanted = false; interrupt("end"); paint(); }
 
     // The start of the next story is made ahead, so it follows at once.
     function prepare() {
@@ -2134,11 +2140,14 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     async function step(by, alone) {
       if (!view) return;
       const mine = ++turn, showing = view;
+      between = !!alone;
       let next = neighbour(by);
       // Older stories are loaded a page at a time.
       for (let tries = 0; !next && by > 0 && showing.more && tries < 20; tries++) {
         if (showing.busy) await new Promise(done => setTimeout(done, 200)); else await load(false);
         if (ear !== now || mine !== turn || view !== showing) return;
+        // Paused meanwhile: Play goes on from here.
+        if (alone && !now.wanted) return;
         next = neighbour(by);
       }
       if (next) { now.read(next); return; }
@@ -2151,7 +2160,11 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       if (view.story) { if (from && view.story.id === from.id) { openStory(item); return; } }
       else if (readable(view)) {
         const row = [...view.scroll.querySelectorAll(".row")].find(node => node.dataset.story === item.id);
-        if (from && row) view.scroll.scrollTop += row.getBoundingClientRect().top - view.scroll.getBoundingClientRect().top;
+        if (from && row) {
+          view.scroll.scrollTop += row.getBoundingClientRect().top - view.scroll.getBoundingClientRect().top;
+          // The stories jumped over were not read.
+          settle();
+        }
       }
       if (!item.read) setRead(item, true, true);
     }
@@ -2160,7 +2173,13 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       track.textContent = track.title = title;
       const show = (picture, square) => {
         art.replaceChildren(picture ? el("img", { src: picture, alt: "" }) : icon("news", 28));
-        try { media.metadata = new root.MediaMetadata({ title, artist: name, album: L("Notícias", "News"), artwork: square ? [{ src: square, sizes: "512x512", type: "image/jpeg" }] : picture ? [{ src: picture }] : [] }); } catch (_) {}
+        now.announce = () => announce(picture, square);
+        now.announce();
+      };
+      // The system shows this outside the page, where nothing can blur it.
+      const announce = (picture, square) => {
+        const hidden = !!(root.__whatrustPrivacy && root.__whatrustPrivacy.masksNotifications());
+        try { media.metadata = new root.MediaMetadata({ title: hidden ? L("Notícia", "News story") : title, artist: hidden ? "WhatRust" : name, album: L("Notícias", "News"), artwork: hidden ? [] : square ? [{ src: square, sizes: "512x512", type: "image/jpeg" }] : picture ? [{ src: picture }] : [] }); } catch (_) {}
       };
       control(true);
       show(view.picture, "");
@@ -2186,10 +2205,13 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       drop(speech);
       audio.pause();
       loaded = 0;
-      waiting = ended = dragging = false;
+      waiting = ended = between = dragging = false;
       if (!again) follow(item);
       // A video on the page would talk over the story.
       view.frame.querySelectorAll("video, audio").forEach(node => node.pause());
+      // So would a voice message, or a video in its own window.
+      if (root.__wrMediaInterruption) root.__wrMediaInterruption.pauseVoice();
+      if (root.__wrVideoPopoutPause) root.__wrVideoPopoutPause();
       now.item = item;
       now.wanted = true;
       // Before the sound starts, so that what is paused can't be this.
@@ -2222,10 +2244,11 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       // After an error the story is made again from the start.
       if (!speech || speech.error) { now.read(now.item, true); return; }
       now.wanted = true;
+      if (between) { step(1, true); paint(); return; }
       interrupt("begin");
       control(true);
       if (ended) { ended = false; audio.currentTime = 0; }
-      if (loaded) start();
+      if (loaded && !waiting) start();
       paint();
     };
     now.pause = () => {
@@ -2639,7 +2662,9 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     if (view.picker || view.clip) return;
     const focus = doc.activeElement;
     if (focus && focus !== view.host && (focus.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(focus.tagName))) return;
-    if (view.search && view.host.shadowRoot.activeElement === view.search) return;
+    const inner = view.host.shadowRoot.activeElement;
+    // Letters typed in a menu of the player choose from it.
+    if (inner && (inner === view.search || inner.tagName === "SELECT")) return;
     const key = event.key.length === 1 ? event.key.toLowerCase() : event.key, story = currentStory(), whole = readable(view);
     if (key === "Escape") { if (view.here) closeHere(); else if (view.menu) toggleMenu(); else if (view.story) closeStory(); else closeReader(); }
     else if (whole && (key === "j" || key === "k")) stepList(key === "j" ? 1 : -1);

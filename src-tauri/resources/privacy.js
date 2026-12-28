@@ -85,6 +85,8 @@
     }, 2000);
   }
   function syncNotificationPrivacy(masked) {
+    // The media controls name the news story that is being read aloud.
+    if (typeof window.__wrNewsPrivacyChanged === "function") window.__wrNewsPrivacyChanged();
     var tauri = window.__TAURI__;
     if (!tauri || !tauri.core || typeof tauri.core.invoke !== "function") { retryNotificationPrivacy(); return; }
     privacySync = privacySync.then(function () {

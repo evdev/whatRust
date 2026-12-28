@@ -60,6 +60,20 @@ test("pausing a voice is reported without releasing the interruption", () => {
   assert.deepEqual(h.calls.map(call => call.event), ["begin", "pause", "begin", "end"]);
 });
 
+test("a story read aloud pauses a playing note, and says so before its own start", () => {
+  const h = harness(), note = new h.Audio();
+  h.window.__wrMediaInterruption.pauseVoice();
+  assert.deepEqual(h.calls, []);
+  h.setVoice(true);
+  note.play(); note.emit("playing");
+  note.pause = () => { note.paused = true; };
+  h.window.__wrMediaInterruption.pauseVoice();
+  assert.equal(note.paused, true);
+  assert.deepEqual(h.calls.map(call => call.event), ["begin", "pause"]);
+  h.window.__wrMediaInterruption.pauseVoice();
+  assert.equal(h.calls.length, 2, "a paused note is left alone");
+});
+
 test("voice continuation keeps external media paused until the last message ends", () => {
   const h = harness();
   const first = new h.Audio(), second = new h.Audio();

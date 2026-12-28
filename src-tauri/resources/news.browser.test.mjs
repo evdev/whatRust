@@ -527,6 +527,37 @@ test("a story that cannot be read says why", options, () => run(`${player}
   byLabel("Play", bar()).click(); await until(playing, "after installing one"); check(calls.speak.at(-1)[0] === "carmit", "voice"); speech.fail = true; byLabel("Next story", bar()).click(); await until(() => toastText().includes("Could not read"), "failure"); check(!playing() && calls.interrupt.at(-1) === "end", "after a failure");
 `));
 
+test("moving to the next story in the expanded list leaves the ones in between unread", options, () => run(`${player}
+  models[NEWS].history.length = 0; for (let n = 1; n <= 15; n++) models[NEWS].history.push(message(NEWS, n, "Story number " + n + "\\n" + "Long words here. ".repeat(60))); models[NEWS].unreadCount = 15; ${tagged}
+  byLabel("Expanded").click(); await until(() => ui().querySelector(".expanded"), "expanded"); await wait(300); const rows = ui().querySelectorAll(".row"), page = ui().querySelector(".scroll");
+  rows[9].querySelector("[data-listen]").click(); await until(playing, "sound"); page.scrollTop = 0; await wait(600); const before = count(); check(before === "14 unread stories", before);
+  byLabel("Next story", bar()).click(); await until(() => track() === "Story number 5", "next"); await wait(1500); const unread = saved[who][NEWS].items.filter(item => !item.read).length; check(unread === 13, "skipped ones were marked, unread: " + unread);
+`));
+
+test("rewinding while the next part gets ready keeps the place", options, () => run(`${player}
+  models[NEWS].history.push(message(NEWS, 60, "Long\\n" + "This is one sentence of a long story. ".repeat(60))); models[NEWS].unreadCount = 1; speech.delay = 2500; ${tagged}
+  openRow("Long"); await until(() => byText("Listen"), "button"); byText("Listen").click(); await until(playing, "sound", 9000); forward(999); await until(() => playing() && of(sound).long > 20, "second part", 9000); forward(999); await until(() => bar().textContent.includes("Getting ready"), "no word on waiting");
+  const end = sound.currentTime; byLabel("Forward 15 seconds", bar()).click(); await wait(50); near(sound.currentTime, end, "forward at the end started over"); byLabel("Pause", bar()).click(); byLabel("Play", bar()).click(); await wait(50); near(sound.currentTime, end, "play started over");
+  byLabel("Back 15 seconds", bar()).click(); near(sound.currentTime, end - 15, "back"); check(playing() && !bar().textContent.includes("Getting ready"), "not playing"); await until(() => calls.speak.length >= 4, "third part", 9000); await wait(200); near(sound.currentTime, end - 15, "thrown forward");
+  forward(15); await until(() => playing() && of(sound).long > end + 1, "did not go on"); near(sound.currentTime, end, "went on from");
+`));
+
+test("a pause between two stories holds, and Play goes on to the next", options, () => run(`${player}
+  models[NEWS].history.length = 0; for (let n = 1; n <= 90; n++) models[NEWS].history.push(message(NEWS, n, "Story number " + n)); models[NEWS].unreadCount = 90; speech.prefs.auto_next = true; ${tagged}
+  const { view } = window.__wrNewsApi.state(); await until(() => !view.busy && view.items.length < 90, "a first page"); const last = view.items[view.items.length - 1], name = last.text;
+  ui().querySelector('.row[data-story="' + last.id + '"] [data-listen], .row[data-story="' + last.id + '"] .t').click(); await until(() => byText("Listen"), "button"); check(view.more, "all loaded already"); delayReply = request => request.action === "list" ? 1500 : 0; byText("Listen").click();
+  await until(playing, "sound"); await until(() => calls.speak.length, "speech"); await wait(300); forward(999); await wait(300); check(track() === name, "went on early"); byLabel("Pause", bar()).click(); await wait(3500); check(track() === name && !playing() && byLabel("Play", bar()), "the pause was lost");
+  byLabel("Play", bar()).click(); await until(() => track() !== name && playing(), "did not go on");
+`));
+
+test("the player keeps its keys, pauses what plays in WhatsApp, and hides names from the system when asked", options, () => run(`${player}
+  let asked = 0, masked = false; window.__wrMediaInterruption = { pauseVoice: () => { asked++; } }; window.__wrVideoPopoutPause = () => { asked++; }; window.__whatrustPrivacy = { masksNotifications: () => masked }; ${tagged}
+  check(!window.__wrNewsListening(), "listening already"); openRow("Story number 6"); await until(() => byText("Listen"), "button"); byText("Listen").click(); await until(playing, "sound"); check(asked === 2 && window.__wrNewsListening(), "other sound not paused");
+  const voice = bar().querySelector("select[aria-label=Voice]"); voice.focus(); for (const name of ["s", "m", "k", "Escape"]) { const event = new KeyboardEvent("keydown", { key: name, bubbles: true, composed: true, cancelable: true }); voice.dispatchEvent(event); check(!event.defaultPrevented, name + " was taken"); } check(!calls.star.length && track() === "Story number 6", "a key acted");
+  check(session.data.title === "Story number 6", "title"); masked = true; window.__wrNewsPrivacyChanged(); check(!JSON.stringify(session.data).includes("Story") && !JSON.stringify(session.data).includes("Harbor") && !session.data.artwork.length, "still named " + JSON.stringify(session.data)); masked = false; window.__wrNewsPrivacyChanged(); check(session.data.title === "Story number 6", "name not back");
+  byText("Pause").click(); check(!window.__wrNewsListening(), "paused");
+`));
+
 test("in the expanded list the voice moves down the page", options, () => run(`${player}${tagged}
   byLabel("Expanded").click(); await until(() => ui().querySelector(".expanded"), "expanded"); ui().querySelector("[data-listen]").click(); await until(playing, "sound"); check(ui().querySelector(".row").classList.contains("read"), "not read");
   byLabel("Next story", bar()).click(); await until(() => track() === "Story number 5" && playing(), "next"); const second = ui().querySelectorAll(".row")[1]; check(second.classList.contains("read"), "second not read"); check(ui().querySelectorAll("[data-listen].on").length === 1 && second.querySelector("[data-listen].on"), "button");

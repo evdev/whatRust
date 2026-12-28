@@ -134,6 +134,13 @@
     popoutOpened() { popoutOpen = true; clearTimeout(videoCloseTimer); videoCloseTimer = 0; },
     popoutPlaying() { startVideo(true); },
     popoutClosed() { popoutOpen = false; checkVideoClosed(); },
+    // For a story about to be read aloud. Reported at once, so that the story
+    // takes over from the note instead of the other way round.
+    pauseVoice() {
+      if (!currentVoiceAudio || currentVoiceAudio.paused) return;
+      report("pause", "voice");
+      currentVoiceAudio.pause();
+    },
     voicePlaying: () => voiceIsPlaying() || !!(currentVoiceAudio && !currentVoiceAudio.paused && !currentVoiceAudio.ended),
   };
   new MutationObserver(checkVideoClosed).observe(document, { childList: true, subtree: true });

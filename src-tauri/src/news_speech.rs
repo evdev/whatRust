@@ -79,10 +79,18 @@ pub struct Listening {
 }
 
 fn primary(lang: &str) -> String {
-    lang.split(['-', '_'])
+    let code = lang
+        .split(['-', '_'])
         .next()
         .unwrap_or_default()
-        .to_ascii_lowercase()
+        .to_ascii_lowercase();
+    // Some systems use another name for these.
+    match code.as_str() {
+        "cmn" => "zh".into(),
+        "fil" => "tl".into(),
+        "no" => "nb".into(),
+        _ => code,
+    }
 }
 
 /// The language as voices name it. `home` is used for text too short to tell.
@@ -136,7 +144,37 @@ fn language(text: &str, home: &str) -> String {
         Lang::Nob => "nb",
         Lang::Fin => "fi",
         Lang::Cat => "ca",
-        other => other.code(),
+        Lang::Epo => "eo",
+        Lang::Kat => "ka",
+        Lang::Amh => "am",
+        Lang::Jav => "jv",
+        Lang::Bel => "be",
+        Lang::Mar => "mr",
+        Lang::Kan => "kn",
+        Lang::Srp => "sr",
+        Lang::Mkd => "mk",
+        Lang::Lit => "lt",
+        Lang::Lav => "lv",
+        Lang::Est => "et",
+        Lang::Guj => "gu",
+        Lang::Uzb => "uz",
+        Lang::Pan => "pa",
+        Lang::Aze => "az",
+        Lang::Mal => "ml",
+        Lang::Ori => "or",
+        Lang::Mya => "my",
+        Lang::Nep => "ne",
+        Lang::Sin => "si",
+        Lang::Khm => "km",
+        Lang::Tuk => "tk",
+        Lang::Aka => "ak",
+        Lang::Zul => "zu",
+        Lang::Sna => "sn",
+        Lang::Afr => "af",
+        Lang::Lat => "la",
+        Lang::Tgl => "tl",
+        Lang::Hye => "hy",
+        Lang::Cym => "cy",
     }
     .to_string()
 }
@@ -773,6 +811,22 @@ mod tests {
             "he"
         );
         assert_eq!(language("Губернатор объявил о новых мерах", "en-US"), "ru");
+    }
+
+    #[test]
+    fn every_language_is_named_as_voices_name_it() {
+        for (text, code, spoken) in [
+            ("ಇಂದು ಬೆಂಗಳೂರಿನಲ್ಲಿ ಭಾರೀ ಮಳೆ", "kn", "kn-IN"),
+            (
+                "Vyriausybė šiandien paskelbė naują biudžeto projektą, kuris bus svarstomas Seime kitą savaitę.",
+                "lt",
+                "lt-LT",
+            ),
+            ("政府今天宣布了新的预算方案，议会将于下周审议。", "zh", "cmn"),
+        ] {
+            assert_eq!(language(text, "en-US"), code);
+            assert_eq!(names(vec![voice("V", spoken, 1)], code, "en-US"), ["V"]);
+        }
     }
 
     #[test]

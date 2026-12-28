@@ -643,6 +643,7 @@ test("a reload never interrupts what the user is doing", async () => {
       return () => { page.target.document.querySelector = () => null; }; },
     detached: (page) => { let on = true; page.target.__wrMediaInterruption = { voicePlaying: () => on }; return () => { on = false; }; },
     playback: (page) => { page.nodes = [{ paused: false }]; return () => { page.nodes = [{ paused: true }]; }; },
+    listening: (page) => { page.target.__wrNewsListening = () => true; return () => { page.target.__wrNewsListening = () => false; }; },
     microphone: (page) => { page.stream = live; page.target.navigator.mediaDevices.getUserMedia(); return () => { live.getTracks = () => [{ readyState: "ended" }]; }; },
   };
   for (const [name, start] of Object.entries(cases)) {
