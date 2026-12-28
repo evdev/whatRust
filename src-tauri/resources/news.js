@@ -710,7 +710,7 @@ h2{margin:18px 12px 6px;font-size:14px;font-weight:600;color:var(--dim)}
 .empty{padding:96px 20px;text-align:center}.empty b{font-size:22px;font-weight:600}.empty p{margin:8px 0 20px;color:var(--dim)}.wait{padding:28px;text-align:center;color:var(--dim);font-size:14px}
 .top{display:flex;align-items:center;gap:2px;padding:8px 16px;flex:none}.top i{flex:1}.top u{width:1px;height:22px;background:var(--line);margin:0 8px}
 article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{margin:8px 0 10px;font-size:29px;line-height:1.2;font-weight:700;letter-spacing:-.01em;color:var(--fg);text-wrap:balance;overflow-wrap:anywhere;user-select:text;-webkit-user-select:text}
-.meta{font-size:14px;color:var(--dim);margin-bottom:16px}.acts{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px}
+.meta{font-size:14px;color:var(--dim);margin-bottom:16px}.acts{display:flex;gap:6px;margin:-6px 0 16px}.acts .act{height:30px;padding:0 11px;gap:6px;font-size:13px}
 .story .pic,.expanded .pic{width:100%;min-height:180px;border-radius:12px;margin-bottom:22px}.story .pic img,.expanded .pic img{position:static;height:auto;max-height:70vh;object-fit:contain}.story .pic .badge,.expanded .pic .badge{position:absolute;width:60px;height:60px;inset:0;margin:auto}.story .pic video,.story .pic audio,.expanded .pic video,.expanded .pic audio{width:100%;max-height:70vh}.story .pic.sound,.expanded .pic.sound{min-height:72px}
 /* Clear of the engines' own buttons in the corners. */
 .pic .pop{position:absolute;z-index:1;top:8px;inset-inline-end:60px;width:36px;height:36px;border-radius:50%;background:#0009;color:#fff;display:flex;align-items:center;justify-content:center;opacity:0;transition:opacity .15s}.pic:hover .pop,.pic .pop:focus-visible{opacity:1}
@@ -726,6 +726,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
 @container (max-width:800px){.line.top1{flex-wrap:wrap}.line.top1 .track{flex:1 0 calc(100% - 44px);order:-2}.line.top1 .shut{order:-1}.line.top1 label{margin-inline-start:6px;margin-inline-end:auto}}
 @container (max-width:480px){.art{display:none}.deck{padding:8px 12px}.line{flex-wrap:wrap;justify-content:center}.ear input[type=range]{flex:1 0 calc(100% - 110px)}}
 @container (max-width:620px){header{padding:12px}.bar{padding:10px 4px 4px}.scroll{padding:0 4px 24px}.magazine .pic{width:104px;height:78px}.story h2{font-size:24px}.expanded .t{font-size:20px}.act.fold span{display:none}.act.fold{padding:0 12px}}
+@container (max-width:470px){.acts .act span{display:none}.acts .act{padding:0 10px}}
 @container (max-width:860px){.bar .fold span{display:none}.bar .fold{padding:0 12px}}
 @media (prefers-reduced-motion:no-preference){.tools{transition:opacity .1s}}`;
 
@@ -1821,13 +1822,15 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
   function storyPage() {
     const now = view, item = now.story, text = headline(item);
     const article = el("article", { class: "story" });
+    // One line at any width: short words, and only the icons when it is narrow.
+    const act = (name, word, label, run) => { const node = button("act", "", run, icon(name, 16), el("span", { text: word })); node.title = label; node.setAttribute("aria-label", label); return node; };
     const { saved, read } = marks(item, el("div"));
     now.nav = [iconButton("up", L("Notícia anterior (K)", "Previous story (K)"), () => step(-1)), iconButton("down", L("Próxima notícia (J)", "Next story (J)"), () => step(1))];
     const top = el("div", { class: "top" }, button("act bare", "", closeStory, icon("back", 20), L("Notícias", "Stories")), el("i"), saved, read, el("u"), ...now.nav);
     article.append(el("h2", { class: "t", dir: "auto", text: text.title }),
       el("div", { class: "meta by", text: dayName(item.sent_at) + L(" às ", " at ") + clock(item.sent_at) + (item.author ? " · " + item.author : "") }),
-      el("div", { class: "acts" }, listenButton(item), button("act", "", () => copy(item), icon("copy", 18), L("Copiar mensagem", "Copy message")), button("act", "", () => email(item), icon("mail", 18), L("Enviar por e-mail", "Share by email")),
-        button("act", "", () => forward(item), icon("fwd", 18), L("Encaminhar no WhatsApp", "Forward on WhatsApp"))));
+      el("div", { class: "acts" }, listenButton(item), act("copy", L("Copiar", "Copy"), L("Copiar mensagem", "Copy message"), () => copy(item)), act("mail", L("E-mail", "Email"), L("Enviar por e-mail", "Share by email"), () => email(item)),
+        act("fwd", L("Encaminhar", "Forward"), L("Encaminhar no WhatsApp", "Forward on WhatsApp"), () => forward(item))));
     storyBody(item, text, article);
     now.scroll = el("div", { class: "scroll", tabindex: "-1" }, article);
     setTimeout(() => { if (view === now) paintStoryNav(); }, 0);
@@ -1997,7 +2000,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
 
   function listenButton(item, small) {
     if (!spoken(item)) return null;
-    const node = small ? iconButton("listen", " ", () => listenTo(item)) : button("act", "", () => listenTo(item), icon("listen", 18), el("span"));
+    const node = small ? iconButton("listen", " ", () => listenTo(item)) : button("act", "", () => listenTo(item), icon("listen", 16), el("span"));
     node.dataset.listen = item.id;
     paintListen(node);
     return node;
@@ -2009,7 +2012,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     if (words) words.textContent = playing ? L("Pausar", "Pause") : mine ? L("Continuar", "Resume") : L("Ouvir", "Listen");
     node.title = label;
     node.setAttribute("aria-label", label);
-    node.querySelector("svg").replaceWith(icon(playing ? "pause" : "listen", words ? 18 : 20));
+    node.querySelector("svg").replaceWith(icon(playing ? "pause" : "listen", words ? 16 : 20));
     node.classList.toggle("on", !!mine);
   }
   const time = seconds => { seconds = Math.max(0, Math.round(seconds)); const s = String(seconds % 60).padStart(2, "0"), m = Math.floor(seconds / 60); return m < 60 ? m + ":" + s : Math.floor(m / 60) + ":" + String(m % 60).padStart(2, "0") + ":" + s; };
