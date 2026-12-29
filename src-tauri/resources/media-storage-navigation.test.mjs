@@ -167,3 +167,22 @@ test("opening rejects results from a replaced connection or chat API", async () 
     assert.equal(await pending, false, replace);
   }
 });
+
+test("the news reader knows the account from WhatsApp's own storage when WA-JS is missing or not connected", () => {
+  const { root } = fixture(), connected = root.WPP;
+  let side = {}, code = null, stored = '"123:7@c.us"';
+  root.document = { getElementById: id => id === "side" ? side : null, querySelector: () => code };
+  root.localStorage = { getItem: key => key === "last-wid-md" ? stored : null };
+  assert.equal(root.__wrNewsAccountIdentity(), "123@c.us");
+  root.WPP = undefined;
+  assert.equal(root.__wrNewsAccountIdentity(), "123@c.us");
+  assert.equal(root.__wrMediaAccountIdentity(), "", "other features still wait for WhatsApp");
+  side = null; assert.equal(root.__wrNewsAccountIdentity(), "", "no chat list"); side = {};
+  code = {}; assert.equal(root.__wrNewsAccountIdentity(), "", "a code to scan"); code = null;
+  root.__whatrustLocked = true; assert.equal(root.__wrNewsAccountIdentity(), "", "locked"); root.__whatrustLocked = false;
+  for (const bad of [null, "not json", '"789@lid"', '{"a":1}']) { stored = bad; assert.equal(root.__wrNewsAccountIdentity(), "", String(bad)); }
+  stored = '"123:7@c.us"';
+  root.WPP = connected; connected.conn.isAuthenticated = () => false;
+  assert.equal(root.__wrNewsAccountIdentity(), "123@c.us", "registered but not connected yet");
+  connected.whatsapp.Socket.state = "UNPAIRED"; assert.equal(root.__wrNewsAccountIdentity(), "", "signed out");
+});

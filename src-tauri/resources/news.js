@@ -66,9 +66,11 @@
     return match ? chatId(match[1]) : "";
   }
   function identity() {
-    try { return typeof root.__wrMediaAccountIdentity === "function" ? root.__wrMediaAccountIdentity() || "" : ""; }
+    try { return typeof root.__wrNewsAccountIdentity === "function" ? root.__wrNewsAccountIdentity() || "" : ""; }
     catch (_) { return ""; }
   }
+  // Enough for the stories saved here. ready() is for work that needs WhatsApp.
+  const usable = () => !root.__whatrustLocked && !!identity();
   function ready() { return !!(root.WPP && root.WPP.isReady && root.WPP.chat && !root.__whatrustLocked && identity()); }
   function model(id) { try { return root.WPP.chat.get(id) || null; } catch (_) { return null; } }
   function activeChat() { try { return chatId(root.WPP.chat.getActiveChat()); } catch (_) { return ""; } }
@@ -240,6 +242,7 @@
   const filling = new Map(), MOST_FILLED = 20000;
   function fill(chat) {
     if (filling.has(chat)) return filling.get(chat);
+    if (!root.WPP) return Promise.resolve();
     const at = epoch;
     const work = (async () => {
       const target = chats.get(chat).filled_to;
@@ -377,6 +380,23 @@
     return chain;
   }
 
+  /* WhatsApp's data can turn up long after the saved stories were shown. Then
+   * bring in what is new, once for each time it does. */
+  let filledWith = null;
+  function connected() {
+    if (!loadedFor || !ready() || filledWith === root.WPP) return;
+    filledWith = root.WPP;
+    nameCache = { at: 0, names: new Map() };
+    channelCheck = Date.now();
+    if (view) {
+      putAway(view);
+      // Older history could not be asked for until now.
+      view.olderDone = false;
+      if (view.items.length && !view.query && /^(?:all|read)$/.test(view.filter)) view.more = true;
+    }
+    fillAll();
+  }
+
   // ---- Lifecycle ---------------------------------------------------------
 
   function reset() {
@@ -385,6 +405,7 @@
     hidePill();
     chats = new Map();
     loadedFor = "";
+    filledWith = null;
     retryAt = 0;
     countBeforeOpen = null;
     queue.clear();
@@ -403,17 +424,17 @@
     // WhatsApp can lose its identity for a moment while it reconnects. Another
     // account, or no chat list, means this one is gone.
     if (loadedFor && (root.__whatrustLocked || (who && who !== loadedFor) || !doc.getElementById("side"))) reset();
-    if (!ready()) return;
-    listen();
+    if (!usable()) return;
+    if (ready()) listen();
     if (!loadedFor && !loading && Date.now() >= retryAt) {
       loading = true;
       call("chats").then(() => {
         loadedFor = who;
-        channelCheck = Date.now();
-        if (chats.size) log("chats=" + chats.size);
-        fillAll();
+        if (chats.size) log("chats=" + chats.size + (ready() ? "" : " from=saved"));
+        connected();
       }).catch(() => { retryAt = Date.now() + 15000; }).finally(() => { loading = false; });
     }
+    connected();
     if (!chats.size) return;
     if (Date.now() - channelCheck > CHANNEL_CHECK_MS) { channelCheck = Date.now(); fillAll(isChannel); }
     notice();
@@ -425,8 +446,8 @@
   /* Turn a chat into news and show it. Called from the chat's own menu. */
   let starting = false;
   async function start(chat) {
-    if (!eligible(chat) || !ready()) return;
     if (chats.has(chat)) { openReader(chat); return; }
+    if (!eligible(chat) || !ready()) return;
     if (starting) return;
     listen();
     starting = true;
@@ -495,6 +516,12 @@
         if (list) list.getModelsArray().forEach(raw => { if (chatName("", raw) === name) found.push(chatId(raw)); });
       });
     } catch (_) { found = []; }
+    // Without WhatsApp's lists, a tagged chat whose name only one row shows.
+    if (!root.WPP) {
+      found = [...chats.values()].filter(chat => chat.name === name).map(chat => chat.chat_id);
+      const same = [...doc.querySelectorAll("#side span[title]")].filter(node => (node.getAttribute("title") || "").replace(/\s+/g, " ").trim() === name);
+      if (new Set(same.map(node => node.closest(ROW))).size !== 1) return "";
+    }
     const id = found.length === 1 ? found[0] : "";
     nameCache.names.set(name, id);
     return id;
@@ -1306,7 +1333,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
   }
 
   function openReader(chat, row) {
-    if (!chats.has(chat) || !ready()) return;
+    if (!chats.has(chat) || !usable()) return;
     if (view && view.chat === chat) { if (view.story) { view.story = null; render(); } return; }
     closeReader();
     hidePill();
@@ -1327,15 +1354,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     }));
     const now = view = { chat, host, frame, column: column(row), filter: "unread", query: "", items: [], more: false, busy: false, story: null,
       under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "", cards: new WeakMap(), stories: new WeakMap(), fresh: new Set() };
-    // An open group behind the reader could take what is typed. The channel
-    // being read has no message box, and can stay.
-    const active = activeChat();
-    if (active) {
-      view.under = active;
-      if (active !== chat || !isChannel(chat)) {
-        try { Promise.resolve(root.WPP.chat.closeChat()).then(() => { log("closed open chat=" + (activeChat() !== active) + ", " + kindOf(active)); if (view === now) place(); }, () => {}); } catch (_) {}
-      }
-    }
+    putAway(now);
     if (typeof root.IntersectionObserver === "function") {
       view.seen = new root.IntersectionObserver(entries => {
         entries.forEach(entry => {
@@ -1354,6 +1373,15 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     paintRows();
     setTimeout(() => { if (view === now) place(); }, 300);
     load(true).then(() => fill(chat)).then(() => clearCount(chat));
+  }
+  // An open group behind the reader could take what is typed. The channel
+  // being read has no message box, and can stay.
+  function putAway(now) {
+    const active = activeChat();
+    if (!active) return;
+    now.under = active;
+    if (active === now.chat && isChannel(active)) return;
+    try { Promise.resolve(root.WPP.chat.closeChat()).then(() => { log("closed open chat=" + (activeChat() !== active) + ", " + kindOf(active)); if (view === now) place(); }, () => {}); } catch (_) {}
   }
   function closeReader(gone) {
     if (!view) return;

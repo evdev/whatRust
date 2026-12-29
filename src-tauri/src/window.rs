@@ -149,11 +149,10 @@ pub(crate) fn push_news_video_frames(app: &AppHandle, enabled: bool) {
 }
 
 /// WA-JS at document start breaks WhatsApp's login page (the QR never paints).
-/// Run it only after the chat list exists.
+/// wajs-start.js runs it once the chat list exists.
 fn wajs_when_ready() -> String {
-    let mut script = String::from(
-        r#"(function(){function start(){if(!document.getElementById("pane-side")){setTimeout(start,500);return;}"#,
-    );
+    let mut script = String::from(include_str!("../resources/wajs-start.js"));
+    script.push_str("\nwindow.__wrWajsStart(function(){\n");
     script.push_str(include_str!("../resources/wppconnect-wa.js"));
     // conn.main_init is listened for, not replayed. A second account often
     // reaches main ready while this script is still evaluating, so isReady
@@ -161,6 +160,7 @@ fn wajs_when_ready() -> String {
     // The chat API is already on the page once the loader has injected.
     script.push_str(
         r#"
+},function(){
 window.__wrScheduleDeliveryStart?.();
 (function releaseStuckLoader(){
   try{
@@ -174,7 +174,7 @@ window.__wrScheduleDeliveryStart?.();
   try{if(window.WPP&&window.WPP.isReady){window.dispatchEvent(new Event("whatrust-calendar-source-ready"));return;}}catch(e){}
   setTimeout(releaseStuckLoader,500);
 })();
-}start();})();"#,
+});"#,
     );
     script
 }

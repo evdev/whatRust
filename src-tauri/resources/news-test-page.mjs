@@ -49,7 +49,7 @@ function drawRows() {
     pane.append(row);
   }
 }
-window.__wrMediaAccountIdentity = () => who;
+window.__wrNewsAccountIdentity = () => who;
 window.WPP = { isReady: true, on: (name, run) => (listeners[name] ||= []).push(run), chat: {
   get: id => models[id], getActiveChat: () => models[active], closeChat: async () => { closeChat(); return true; },
   getMessages: async (id, options) => { historyReads++; const all = models[id].history; const end = options.id ? all.findIndex(item => item.id._serialized === options.id) : all.length; return all.slice(Math.max(0, end - options.count), end); },

@@ -68,6 +68,21 @@
   }
 
   root.__wrMediaAccountIdentity = () => identity(false, true);
+  /* The account of the news reader. Its stories and read marks are WhatRust's
+   * own, so it must also work while WA-JS is missing or the connection is
+   * down. WhatsApp keeps the linked phone in local storage and removes it on
+   * logout. It only counts beside a chat list, never on the login page. */
+  root.__wrNewsAccountIdentity = () => {
+    const live = identity(false, true);
+    if (live || root.__whatrustLocked) return live;
+    try {
+      const doc = root.document, wpp = root.WPP;
+      if (!doc.getElementById("side") || doc.querySelector("[data-testid='qrcode'], [data-testid='link-device-qrcode'], [data-testid='qr-code']")) return "";
+      if (wpp?.isReady && (wpp.conn?.getStreamData?.()?.mode === "QR" || /^UNPAIRED/.test(String(wpp.whatsapp?.Socket?.state)))) return "";
+      const id = chatKey(JSON.parse(root.localStorage.getItem("last-wid-md")));
+      return id.endsWith("@c.us") ? id : "";
+    } catch { return ""; }
+  };
   // Stand-in is a background feature and may continue while the window is
   // locked, but it must still stop if WhatsApp signs out or changes account.
   root.__wrStandinAccountIdentity = () => identity(true, true);
