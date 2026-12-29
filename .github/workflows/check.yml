@@ -127,7 +127,7 @@ jobs:
 
       - name: sync status tests — offline button after idle
         if: matrix.js
-        run: node --test src-tauri/resources/sync-status.test.mjs
+        run: node --test src-tauri/resources/sync-status.test.mjs src-tauri/resources/wajs-start.test.mjs
 
       - name: offline recovery tests — what a reconnect brings back
         if: matrix.js

@@ -166,6 +166,17 @@ test("stories missed while offline are filled in, even behind a newer live one",
   emit("conn.main_ready"); await until(() => count() === "133 unread stories", "gap: " + count());
 `));
 
+test("saved stories open and can be marked while WhatsApp is offline", options, () => run(`${tagged}
+  key("Escape"); check(!host(), "still open"); calls.opened.length = 0;
+  const offline = async () => { throw new Error("offline"); };
+  Object.assign(WPP.chat, { getMessages: offline, getMessageById: offline, downloadMedia: offline, starMessage: offline, closeChat: offline, markIsRead: () => new Promise(() => {}) });
+  press(row(NEWS)); await until(() => ui() && titles().length === 3, "reader");
+  check(!calls.opened.length, "the ordinary chat opened");
+  byText("Story number 5Details of story 5 with more words.").click();
+  await until(() => count() === "2 unread stories", "marked read");
+  key("Escape"); byText("All").click(); await until(() => titles().length === 6, "all saved stories");
+`));
+
 test("late replies do not bring back old counts or undo a mark", options, () => run(`${tagged}
   await wait(2500);
   delayReply = request => request.action === "list" ? 900 : 0;

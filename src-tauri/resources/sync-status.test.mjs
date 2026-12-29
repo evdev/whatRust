@@ -658,4 +658,16 @@ test("a reload never interrupts what the user is doing", async () => {
   for (let i = 0; i < 20; i++) { await typing.run(1); typing.listeners.keydown.forEach((fn) => fn()); }
   assert.equal(typing.reloads, 0);
   await typing.run(3); assert.equal(typing.reloads, 1);
+  const reading = reconnectPage(); reading.socket.state = 2;
+  for (let i = 0; i < 20; i++) { await reading.run(1); reading.listeners.wheel.forEach((fn) => fn()); }
+  assert.equal(reading.reloads, 0, "scrolling");
+  await reading.run(3); assert.equal(reading.reloads, 1);
+});
+
+test("a page without WA-JS asks for it on every check until it is there", async () => {
+  const page = reconnectPage(); let asked = 0;
+  page.target.__wrWajsCheck = () => { asked++; };
+  await page.run(1); assert.equal(asked, 0);
+  page.target.WPP = undefined;
+  await page.run(2); assert.equal(asked, 4);
 });

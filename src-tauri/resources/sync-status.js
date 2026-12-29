@@ -641,8 +641,9 @@
         return opened;
       };
     } catch (mediaErr) {}
-    ["keydown", "pointerdown"].forEach(function (type) {
-      if (target.addEventListener) target.addEventListener(type, function () { lastInput = Date.now(); }, true);
+    // Scrolling too: someone reading a long story may touch nothing else.
+    ["keydown", "pointerdown", "wheel"].forEach(function (type) {
+      if (target.addEventListener) target.addEventListener(type, function () { lastInput = Date.now(); }, { capture: true, passive: true });
     });
     function reloadsTried(value) {
       try {
@@ -734,6 +735,9 @@
       catch (e) { return false; }
     }
     function check() {
+      // Without WA-JS there is no reading, and the features that need it are
+      // missing. Its own start can be lost while the page loads.
+      if (!target.WPP && typeof target.__wrWajsCheck === "function") target.__wrWajsCheck();
       bindWpp();
       var now = Date.now();
       var gap = state.lastTick == null ? 0 : now - state.lastTick;
