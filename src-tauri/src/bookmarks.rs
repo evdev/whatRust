@@ -65,9 +65,23 @@ fn require_profile(
 }
 
 pub(crate) async fn identity(window: &Webview) -> Result<(String, Option<String>), String> {
+    identity_from(window, "(() => { const a=window.__wrMediaAccountIdentity?.() || ''; const lid=window.__wrLegacyAccountIdentity?.() || ''; return a && a === window.__wrMediaAccountIdentity?.() ? a+'|'+lid : ''; })()").await
+}
+
+/// The news reader's account, which is also known while WhatsApp is offline.
+/// Only for its own stories and marks: everything else uses `identity`.
+pub(crate) async fn news_identity(window: &Webview) -> Result<(String, Option<String>), String> {
+    identity_from(
+        window,
+        "(() => { const a=window.__wrNewsAccountIdentity?.() || ''; return a ? a+'|' : ''; })()",
+    )
+    .await
+}
+
+async fn identity_from(window: &Webview, script: &str) -> Result<(String, Option<String>), String> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     window
-        .eval_with_callback("(() => { const a=window.__wrMediaAccountIdentity?.() || ''; const lid=window.__wrLegacyAccountIdentity?.() || ''; return a && a === window.__wrMediaAccountIdentity?.() ? a+'|'+lid : ''; })()", move |value| {
+        .eval_with_callback(script, move |value| {
             let _ = tx.try_send(value);
         })
         .map_err(|_| "identity_unavailable")?;

@@ -738,10 +738,10 @@ pub async fn news(
 ) -> Result<NewsReply, String> {
     let generation = lock::unlocked_generation(&app)?;
     let account = bookmarks::profile(&window, &app)?;
-    let who = bookmarks::identity(&window).await?;
+    let who = bookmarks::news_identity(&window).await?;
     if who.0 != request.expected_identity
         || bookmarks::profile(&window, &app)? != account
-        || bookmarks::identity(&window).await? != who
+        || bookmarks::news_identity(&window).await? != who
     {
         return Err("bad_request".into());
     }

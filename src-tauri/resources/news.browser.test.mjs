@@ -177,6 +177,19 @@ test("saved stories open and can be marked while WhatsApp is offline", options, 
   key("Escape"); byText("All").click(); await until(() => titles().length === 6, "all saved stories");
 `));
 
+for (const known of [true, false]) test("saved stories open without WhatsApp's data, and new ones follow once it is there" + (known ? "" : ", rows known by name"), options, () => run(`${tagged}
+  key("Escape"); const wpp = window.WPP; window.WPP = undefined; rowsKnow = ${known}; drawRows();
+  if (!${known}) document.querySelectorAll("#side span[title]").forEach(node => { delete node["__reactFiber$test"]; });
+  window.__whatrustLocked = true; window.__wrNewsLockChanged(); window.__whatrustLocked = false; window.__wrNewsLockChanged();
+  await until(() => row(NEWS).querySelector("[data-wr-news-chip]"), "mark in the chat list"); calls.opened.length = 0;
+  press(row(NEWS)); await until(() => ui() && titles().length === 3, "reader"); check(!calls.opened.length, "the ordinary chat opened");
+  byText("Story number 5Details of story 5 with more words.").click(); await until(() => count() === "2 unread stories", "marked read"); key("Escape");
+  byText("All").click(); await until(() => titles().length === 6, "all saved stories");
+  models[NEWS].history.push(message(NEWS, 99, "Breaking\\nJust in")); active = GROUP; window.WPP = wpp;
+  await until(() => titles()[0] === "Breaking", "new story", 8000); check(host() && active === "", "the group behind the reader stayed open");
+  check(logs.some(line => /chats=1 from=saved/.test(line)), "not logged");
+`));
+
 test("late replies do not bring back old counts or undo a mark", options, () => run(`${tagged}
   await wait(2500);
   delayReply = request => request.action === "list" ? 900 : 0;
