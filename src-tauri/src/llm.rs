@@ -1116,7 +1116,7 @@ fn line_rank(line: &str) -> (u8, &str) {
     (rank, line)
 }
 
-fn path_encode(value: &str) -> String {
+pub(crate) fn path_encode(value: &str) -> String {
     let mut out = String::new();
     for byte in value.bytes() {
         match byte {
@@ -2265,55 +2265,66 @@ pub fn list_antigravity_models(
         .collect())
 }
 
-/// Read the selected model's context size from an empty ACP session. No prompt
-/// is sent. Older CLIs and signed-out installations return None; callers must
-/// use their conservative fallback. The process is always stopped on timeout.
-pub fn antigravity_context_size(program: &Path, model: &str) -> Option<(usize, String)> {
-    use std::io::{BufRead, BufReader, Read, Write};
-    use std::process::Stdio;
-    use std::sync::mpsc;
-    use std::time::{Duration, Instant};
-
-    let temp = tempfile::Builder::new()
-        .prefix("whatrust-agy-context-")
-        .tempdir()
-        .ok()?;
-    let mut command = hidden_command(program);
-    contain_cli(&mut command);
-    command
-        .args([
-            "acp",
-            "--stdio",
-            "--include-default-customizations=false",
-            "--disable-telemetry=true",
-        ])
-        .current_dir(temp.path())
-        .env_remove("GEMINI_API_KEY")
-        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = command.spawn().ok()?;
+/// An `agy acp` process and its parsed output lines. It is stopped on drop.
+struct AcpProcess {
+    child: std::process::Child,
+    stdin: std::process::ChildStdin,
+    events: std::sync::mpsc::Receiver<Value>,
+    dir: tempfile::TempDir,
     #[cfg(windows)]
-    let _job = match crate::geniex::own_process(&child) {
-        Ok(job) => job,
-        Err(_) => {
+    _job: std::os::windows::io::OwnedHandle,
+}
+
+impl AcpProcess {
+    /// Start the program in an empty folder. `max_line` bounds one output line.
+    fn start(program: &Path, max_line: u64) -> Option<Self> {
+        use std::io::{BufRead, BufReader, Read};
+        use std::process::Stdio;
+
+        let dir = tempfile::Builder::new()
+            .prefix("whatrust-agy-acp-")
+            .tempdir()
+            .ok()?;
+        let mut command = hidden_command(program);
+        contain_cli(&mut command);
+        command
+            .args([
+                "acp",
+                "--stdio",
+                "--include-default-customizations=false",
+                "--disable-telemetry=true",
+            ])
+            .current_dir(dir.path())
+            .env_remove("GEMINI_API_KEY")
+            .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = command.spawn().ok()?;
+        #[cfg(windows)]
+        let _job = match crate::geniex::own_process(&child) {
+            Ok(job) => job,
+            Err(_) => {
+                stop_cli(&mut child);
+                return None;
+            }
+        };
+        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
             stop_cli(&mut child);
             return None;
-        }
-    };
-    let result = (|| {
-        let mut stdin = child.stdin.take()?;
-        let stdout = child.stdout.take()?;
-        let (tx, rx) = mpsc::sync_channel(64);
+        };
+        let (tx, events) = std::sync::mpsc::sync_channel(64);
         std::thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut line = Vec::new();
-                let Ok(read) = (&mut reader).take(1_000_001).read_until(b'\n', &mut line) else {
+                let Ok(read) = (&mut reader)
+                    .take(max_line + 1)
+                    .read_until(b'\n', &mut line)
+                else {
                     break;
                 };
-                if read == 0 || line.len() > 1_000_000 {
+                if read == 0 || line.len() as u64 > max_line {
                     break;
                 }
                 if let Ok(value) = serde_json::from_slice::<Value>(&line) {
@@ -2323,95 +2334,274 @@ pub fn antigravity_context_size(program: &Path, model: &str) -> Option<(usize, S
                 }
             }
         });
-        let send = |input: &mut std::process::ChildStdin, value: Value| -> Option<()> {
-            writeln!(input, "{value}").ok()?;
-            input.flush().ok()
-        };
-        send(
-            &mut stdin,
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}),
-        )?;
-        let deadline = Instant::now() + Duration::from_secs(12);
-        let mut session = String::new();
-        let mut current = String::new();
-        let mut select_sent = false;
-        let mut select_ack = false;
-        while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-            let event = rx.recv_timeout(remaining).ok()?;
-            if event.get("id").and_then(Value::as_u64) == Some(1) {
-                if event.get("error").is_some() {
+        Some(Self {
+            child,
+            stdin,
+            events,
+            dir,
+            #[cfg(windows)]
+            _job,
+        })
+    }
+
+    fn send(&mut self, value: &Value) -> Option<()> {
+        use std::io::Write;
+        writeln!(self.stdin, "{value}").ok()?;
+        self.stdin.flush().ok()
+    }
+
+    fn initialize(&mut self) -> Option<()> {
+        self.send(&json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"clientCapabilities":{}}}))
+    }
+
+    fn new_session(&mut self) -> Option<()> {
+        let cwd = self.dir.path().to_path_buf();
+        self.send(&json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":cwd,"mcpServers":[]}}))
+    }
+
+    fn select_model(&mut self, session: &str, model: &str) -> Option<()> {
+        self.send(&json!({"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{"sessionId":session,"modelId":model}}))
+    }
+}
+
+impl Drop for AcpProcess {
+    fn drop(&mut self) {
+        stop_cli(&mut self.child);
+    }
+}
+
+/// Read the selected model's context size from an empty ACP session. No prompt
+/// is sent. Older CLIs and signed-out installations return None; callers must
+/// use their conservative fallback. The process is always stopped on timeout.
+pub fn antigravity_context_size(program: &Path, model: &str) -> Option<(usize, String)> {
+    use std::time::Instant;
+
+    let mut acp = AcpProcess::start(program, 1_000_000)?;
+    acp.initialize()?;
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut session = String::new();
+    let mut current = String::new();
+    let mut select_sent = false;
+    let mut select_ack = false;
+    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+        let event = acp.events.recv_timeout(remaining).ok()?;
+        if event.get("id").and_then(Value::as_u64) == Some(1) {
+            if event.get("error").is_some() {
+                return None;
+            }
+            acp.new_session()?;
+        } else if event.get("id").and_then(Value::as_u64) == Some(2) {
+            let result = event.get("result")?;
+            session = result.get("sessionId")?.as_str()?.to_string();
+            current = result
+                .pointer("/models/currentModelId")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if !model.is_empty() && model != current {
+                let available = result.pointer("/models/availableModels")?.as_array()?;
+                if !available
+                    .iter()
+                    .any(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model))
+                {
                     return None;
                 }
-                send(
-                    &mut stdin,
-                    json!({"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":temp.path(),"mcpServers":[]}}),
-                )?;
-            } else if event.get("id").and_then(Value::as_u64) == Some(2) {
-                let result = event.get("result")?;
-                session = result.get("sessionId")?.as_str()?.to_string();
-                current = result
-                    .pointer("/models/currentModelId")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                if !model.is_empty() && model != current {
-                    let available = result.pointer("/models/availableModels")?.as_array()?;
-                    if !available
-                        .iter()
-                        .any(|entry| entry.get("modelId").and_then(Value::as_str) == Some(model))
+            }
+        } else if event.get("id").and_then(Value::as_u64) == Some(3) {
+            if event.get("error").is_some() {
+                return None;
+            }
+            select_ack = true;
+        } else if event.get("method").and_then(Value::as_str) == Some("session/update") {
+            let params = event.get("params")?;
+            if params.get("sessionId").and_then(Value::as_str) != Some(session.as_str()) {
+                continue;
+            }
+            let update = params.get("update")?;
+            if update.get("sessionUpdate").and_then(Value::as_str) != Some("usage_update") {
+                continue;
+            }
+            if !model.is_empty() && model != current && !select_sent {
+                acp.select_model(&session, model)?;
+                select_sent = true;
+                continue;
+            }
+            if select_sent && !select_ack {
+                continue;
+            }
+            let size = usize::try_from(update.get("size")?.as_u64()?).ok()?;
+            let actual_model = if model.is_empty() {
+                current.clone()
+            } else {
+                model.to_string()
+            };
+            if actual_model.is_empty() {
+                return None;
+            }
+            // Close the metadata-only session; it never receives chat text.
+            let _ = acp.send(
+                &json!({"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":session}}),
+            );
+            let _ = acp.events.recv_timeout(Duration::from_millis(250));
+            return (16_384..=10_000_000)
+                .contains(&size)
+                .then_some((size, actual_model));
+        }
+    }
+    None
+}
+
+/// The lowest-cost model in Antigravity's list that takes audio, or `None` to
+/// stay on the program's own default.
+fn antigravity_audio_model<'a>(ids: &[&'a str]) -> Option<&'a str> {
+    ["flash-lite", "flash"].into_iter().find_map(|family| {
+        let mut found = ids.iter().copied().filter(|id| id.contains(family));
+        let first = found.clone().next()?;
+        Some(found.find(|id| id.contains("low")).unwrap_or(first))
+    })
+}
+
+/// Send one recording to Antigravity CLI and return the words in it. Its
+/// one-shot mode only takes text, so this uses the ACP mode. The recording is
+/// someone else's speech, so the run ends if the model reaches for a tool.
+pub(crate) fn antigravity_transcribe(
+    program: &Path,
+    model: &str,
+    mime: &str,
+    audio: &str,
+    prompt: &str,
+) -> Result<String, &'static str> {
+    use std::time::Instant;
+
+    // A signed-out ACP session can open a browser. This check cannot.
+    list_antigravity_models(program, &std::env::temp_dir(), None).map_err(|err| {
+        match err.as_str() {
+            "cli_auth" => "cli_auth",
+            "timeout" => "cli_timeout",
+            _ => "cli_failed",
+        }
+    })?;
+    let mut acp = AcpProcess::start(program, 32_000_000).ok_or("cli_failed")?;
+    acp.initialize().ok_or("cli_failed")?;
+    let deadline = Instant::now() + Duration::from_secs(150);
+    let mut session = String::new();
+    let mut answer = String::new();
+    let request = |session: &str| {
+        json!({"jsonrpc":"2.0","id":4,"method":"session/prompt","params":{"sessionId":session,"prompt":[
+            {"type":"text","text":prompt},
+            {"type":"audio","mimeType":mime,"data":audio}
+        ]}})
+    };
+    loop {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .ok_or("cli_timeout")?;
+        let event = acp
+            .events
+            .recv_timeout(remaining)
+            .map_err(|err| match err {
+                std::sync::mpsc::RecvTimeoutError::Timeout => "cli_timeout",
+                std::sync::mpsc::RecvTimeoutError::Disconnected => "cli_failed",
+            })?;
+        if let Some(method) = event.get("method").and_then(Value::as_str) {
+            if event.get("id").is_some() {
+                // A permission or file request. Transcribing needs neither.
+                crate::dlog::log("voice: agy asked for access while transcribing");
+                return Err("cli_failed");
+            }
+            let update = event.pointer("/params/update");
+            if method != "session/update"
+                || session.is_empty()
+                || event.pointer("/params/sessionId").and_then(Value::as_str)
+                    != Some(session.as_str())
+            {
+                continue;
+            }
+            match update
+                .and_then(|update| update.get("sessionUpdate"))
+                .and_then(Value::as_str)
+            {
+                Some("agent_message_chunk") => {
+                    if let Some(text) = event
+                        .pointer("/params/update/content/text")
+                        .and_then(Value::as_str)
                     {
-                        return None;
+                        answer.push_str(text);
                     }
                 }
-            } else if event.get("id").and_then(Value::as_u64) == Some(3) {
-                if event.get("error").is_some() {
-                    return None;
+                Some("tool_call") => {
+                    crate::dlog::log("voice: agy used a tool while transcribing");
+                    return Err("cli_failed");
                 }
-                select_ack = true;
-            } else if event.get("method").and_then(Value::as_str) == Some("session/update") {
-                let params = event.get("params")?;
-                if params.get("sessionId").and_then(Value::as_str) != Some(session.as_str()) {
-                    continue;
-                }
-                let update = params.get("update")?;
-                if update.get("sessionUpdate").and_then(Value::as_str) != Some("usage_update") {
-                    continue;
-                }
-                if !model.is_empty() && model != current && !select_sent {
-                    send(
-                        &mut stdin,
-                        json!({"jsonrpc":"2.0","id":3,"method":"session/set_model","params":{"sessionId":session,"modelId":model}}),
-                    )?;
-                    select_sent = true;
-                    continue;
-                }
-                if select_sent && !select_ack {
-                    continue;
-                }
-                let size = usize::try_from(update.get("size")?.as_u64()?).ok()?;
-                let actual_model = if model.is_empty() {
-                    current.clone()
-                } else {
-                    model.to_string()
-                };
-                if actual_model.is_empty() {
-                    return None;
-                }
-                // Close the metadata-only session; it never receives chat text.
-                let _ = send(
-                    &mut stdin,
-                    json!({"jsonrpc":"2.0","id":4,"method":"session/close","params":{"sessionId":session}}),
-                );
-                let _ = rx.recv_timeout(Duration::from_millis(250));
-                return (16_384..=10_000_000)
-                    .contains(&size)
-                    .then_some((size, actual_model));
+                _ => {}
             }
+            continue;
         }
-        None
-    })();
-    stop_cli(&mut child);
-    result
+        let failed = event.get("error").is_some();
+        match event.get("id").and_then(Value::as_u64) {
+            Some(1) => {
+                if failed {
+                    return Err("cli_failed");
+                }
+                if event
+                    .pointer("/result/agentCapabilities/promptCapabilities/audio")
+                    .and_then(Value::as_bool)
+                    != Some(true)
+                {
+                    return Err("cli_no_audio");
+                }
+                acp.new_session().ok_or("cli_failed")?;
+            }
+            Some(2) => {
+                if failed {
+                    return Err("cli_auth");
+                }
+                session = event
+                    .pointer("/result/sessionId")
+                    .and_then(Value::as_str)
+                    .ok_or("cli_failed")?
+                    .to_string();
+                let current = event
+                    .pointer("/result/models/currentModelId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let ids: Vec<&str> = event
+                    .pointer("/result/models/availableModels")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|entry| entry.get("modelId")?.as_str())
+                    .collect();
+                let wanted = if model.is_empty() {
+                    antigravity_audio_model(&ids).unwrap_or(current)
+                } else if ids.contains(&model) || model == current {
+                    model
+                } else {
+                    return Err("cloud_model");
+                };
+                if wanted == current {
+                    acp.send(&request(&session)).ok_or("cli_failed")?;
+                } else {
+                    acp.select_model(&session, wanted).ok_or("cli_failed")?;
+                }
+            }
+            Some(3) => {
+                if failed {
+                    return Err("cloud_model");
+                }
+                acp.send(&request(&session)).ok_or("cli_failed")?;
+            }
+            Some(4) => {
+                let ended = event.pointer("/result/stopReason").and_then(Value::as_str);
+                return if ended == Some("end_turn") {
+                    Ok(answer)
+                } else {
+                    Err("cli_failed")
+                };
+            }
+            _ => {}
+        }
+    }
 }
 
 fn antigravity_cli_response(raw: &str) -> Option<String> {
@@ -3939,5 +4129,53 @@ echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"test","u
             Some((1_000_000, "claude-opus-5-5-high".into()))
         );
         assert_eq!(antigravity_context_size(&script, "missing-model"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn antigravity_transcribes_with_a_low_cost_model_and_refuses_tools() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mock = |name: &str, audio: bool, turn: &str| {
+            let script = dir.path().join(name);
+            let body = r##"#!/bin/sh
+if [ "$1" = models ]; then echo 'gemini-4-neon-high Neon'; exit 0; fi
+read -r init || exit 1
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"audio":AUDIO}}}}'
+read -r new || exit 1
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s","models":{"currentModelId":"gemini-4-neon-high","availableModels":[{"modelId":"gemini-4-neon-high"},{"modelId":"gemini-3.5-flash-lite-high"},{"modelId":"gemini-3.5-flash-lite-low"}]}}}'
+read -r select || exit 1
+case "$select" in *'"modelId":"gemini-3.5-flash-lite-low"'*) ;; *) exit 2;; esac
+echo '{"jsonrpc":"2.0","id":3,"result":{}}'
+read -r prompt || exit 1
+case "$prompt" in *'"mimeType":"audio/ogg"'*) ;; *) exit 2;; esac
+TURN
+"##
+            .replace("AUDIO", &audio.to_string())
+            .replace("TURN", turn);
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            script
+        };
+        let run = |script: &Path, model: &str| {
+            antigravity_transcribe(script, model, "audio/ogg", "T2dn", "Write it down.")
+        };
+        let words = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"hel"}}}}'
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"lo"}}}}'
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'"#;
+        let good = mock("good", true, words);
+        assert_eq!(run(&good, ""), Ok("hello".into()));
+        assert_eq!(run(&good, "missing-model"), Err("cloud_model"));
+        assert_eq!(run(&mock("old", false, words), ""), Err("cli_no_audio"));
+        let tool = r#"echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call","toolCallId":"1","title":"read"}}}'"#;
+        assert_eq!(
+            run(&mock("tool", true, &format!("{tool}\n{words}")), ""),
+            Err("cli_failed")
+        );
+        let ask = r#"echo '{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{"sessionId":"s"}}'"#;
+        assert_eq!(
+            run(&mock("ask", true, &format!("{ask}\n{words}")), ""),
+            Err("cli_failed")
+        );
     }
 }

@@ -26,7 +26,7 @@ commands.allow = [
   "add_account", "remove_account", "rename_account", "open_account", "set_default_account",
   "get_lock_status", "set_app_lock_password", "change_app_lock_password",
   "disable_app_lock", "set_app_lock_options", "set_biometric_enabled", "lock_app",
-  "fluidvoice_status", "set_ai_key", "list_ai_models", "clear_chat_summary_consent",
+  "fluidvoice_status", "test_cloud_transcription", "set_ai_key", "list_ai_models", "clear_chat_summary_consent",
   "autoreply_get_persona", "autoreply_save_persona", "autoreply_reset_persona",
   "autoreply_open_persona", "list_standin_cli_models", "standin_cli_status",
   "set_standin_secret", "standin_agent_status",

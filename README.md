@@ -82,13 +82,24 @@ Messages from the same chat and account share a popup; other chats get separate 
 
 ### Transcribe voice notes and videos
 
-In **Settings → Transcription**, turn on **Transcribe voice notes** to see the words under each note. New incoming and outgoing voice notes can start transcribing while whatRust is running, even before you open their chat. Enable **Transcribe videos** to add a **Transcribe** button to supported videos. whatRust transcribes the audio locally and keeps the transcripts on this computer, separately for each account.
+In **Settings → Transcription**, turn on **Transcribe voice notes** to see the words under each note. New incoming and outgoing voice notes can start transcribing while whatRust is running, even before you open their chat. Enable **Transcribe videos** to add a **Transcribe** button to supported videos. By default whatRust transcribes the audio locally. The transcripts stay on this computer, separately for each account.
 
 Needs Attention uses available voice transcripts to find items and to check whether later incoming or outgoing messages resolve them. Automatic clearing follows the Needs Attention settings. Transcripts used for these checks are sent to the configured Needs Attention provider.
 
 - **Windows x64:** Select transcription tools during installation to download Cohere Transcribe 2 Nano. Computers with at least 24 GB of installed RAM can instead choose the full 2B model; setup tests DirectML and uses Nano if the full model cannot run on the GPU. The full model requires about 2.4 GB of downloads and several GB of free disk space; Nano requires about 0.4 GB of downloads. On computers with NVIDIA GPUs, setup also downloads approximately 1.8 GB of CUDA runtime packages and enables CUDA only if a model inference test succeeds. Model weights and runtime packages are checksum-verified. The decoder runs on the CPU; if CUDA fails, transcription retries with DirectML when available or on the CPU. Existing transcription configurations are kept when upgrading.
 - **Windows ARM64:** Use the configured local Cohere Transcribe 2 bundle, or use **GenieX CLI** with **Qwen3-ASR 0.6B Q8** from Transcription settings. The GenieX setup requires a supported Snapdragon NPU and about 1.1 GiB for the model.
 - **Other builds that use FluidVoice:** Run FluidVoice with its local API enabled. The default port is `47733`.
+
+To use a cloud service instead, choose it under **Transcribe with**. The audio of voice notes and videos is then sent to that provider, and recordings longer than four minutes are sent in parts. **Test connection** sends a short built-in recording.
+
+| Service | Models | Key or sign-in |
+| --- | --- | --- |
+| OpenRouter API | Qwen ASR 3.1 Flash, Cohere Transcribe 2, Cohere Transcribe 2 Nano, or any [transcription model ID](https://openrouter.ai/collections/speech-to-text-models) | The OpenRouter key saved under **AI provider** |
+| OpenAI API | GPT Transcribe | The OpenAI key saved under **Needs Attention** |
+| Gemini API | Gemini 3.5 Flash-Lite | The Gemini key saved under **AI provider** |
+| Antigravity CLI | The lowest-cost Gemini Flash model your account offers | Your CLI sign-in; needs a version that accepts audio |
+
+Each service also accepts a custom model. Claude models do not take audio, and Codex takes it only with its largest model, so neither is offered.
 
 To repair an existing Windows x64 transcription setup, change its model, or try CUDA after upgrading, rerun the installer and select both transcription tools and **Repair or replace existing transcription setup**. The prior configuration remains in place until the new setup succeeds.
 
@@ -164,7 +175,7 @@ Use the saved provider API key, a signed-in Claude Code, Grok, Codex, or Antigra
 
 ## What stays on your computer
 
-Transcription audio is processed locally. The resulting transcripts, saved summaries, news stories and their read marks, to-dos, reply watches, and stand-in instructions are stored on this computer. A saved chat summary is a card inside whatRust and won't appear on your phone or in the conversation.
+Transcription audio is processed locally unless you choose a cloud service under **Settings → Transcription → Transcribe with**. The resulting transcripts, saved summaries, news stories and their read marks, to-dos, reply watches, and stand-in instructions are stored on this computer. A saved chat summary is a card inside whatRust and won't appear on your phone or in the conversation.
 
 Message actions read text locally. When you open an address or start a call, email, or calendar event, whatRust passes the corresponding details to the selected app or service. Calendar exports contain the reviewed title and times, without the chat transcript or invitees.
 

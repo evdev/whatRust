@@ -85,6 +85,14 @@ pub struct Settings {
     /// Transcribe WhatsApp videos with the local FluidVoice API.
     /// Off until the user turns it on, including settings saved by an older build.
     pub video_transcribe: bool,
+    /// Where audio is transcribed: `local`, or a provider in [`crate::cloud_asr`].
+    /// Local until the user picks a provider, since a provider receives the audio.
+    pub transcribe_backend: String,
+    pub transcribe_model_openrouter: String,
+    pub transcribe_model_openai: String,
+    pub transcribe_model_gemini: String,
+    /// Empty picks the lowest-cost model the program offers that takes audio.
+    pub transcribe_model_antigravity: String,
     /// FluidVoice local API port. `47733` is FluidVoice's own default.
     pub fluidvoice_port: u16,
     /// Retained for compatibility with older settings; automatic transcript translation is retired.
@@ -252,6 +260,11 @@ impl Default for Settings {
             language: crate::i18n::EN.to_string(),
             voice_transcribe: true,
             video_transcribe: false,
+            transcribe_backend: crate::cloud_asr::LOCAL.into(),
+            transcribe_model_openrouter: crate::cloud_asr::DEFAULT_OPENROUTER.into(),
+            transcribe_model_openai: crate::cloud_asr::DEFAULT_OPENAI.into(),
+            transcribe_model_gemini: crate::cloud_asr::DEFAULT_GEMINI.into(),
+            transcribe_model_antigravity: String::new(),
             fluidvoice_port: FLUIDVOICE_PORT_DEFAULT,
             translate_enabled: false,
             translate_replace_original: false,
@@ -799,6 +812,16 @@ impl Settings {
         }
     }
 
+    /// Model used by the selected cloud transcription provider.
+    pub fn transcribe_model(&self) -> &str {
+        match self.transcribe_backend.as_str() {
+            crate::cloud_asr::OPENAI => &self.transcribe_model_openai,
+            crate::cloud_asr::GEMINI => &self.transcribe_model_gemini,
+            crate::cloud_asr::ANTIGRAVITY => &self.transcribe_model_antigravity,
+            _ => &self.transcribe_model_openrouter,
+        }
+    }
+
     pub fn cli_bin(&self, backend: crate::llm::CliBackend) -> &str {
         match backend {
             crate::llm::CliBackend::Claude => &self.standin_claude_bin,
@@ -880,6 +903,20 @@ impl Settings {
         }
         self.language = crate::i18n::sanitize_code(&self.language);
         self.fluidvoice_port = sanitize_port(self.fluidvoice_port);
+        self.transcribe_backend = crate::cloud_asr::sanitize_backend(&self.transcribe_backend);
+        self.transcribe_model_openrouter = sanitize_model(
+            &self.transcribe_model_openrouter,
+            crate::cloud_asr::DEFAULT_OPENROUTER,
+        );
+        self.transcribe_model_openai = sanitize_model(
+            &self.transcribe_model_openai,
+            crate::cloud_asr::DEFAULT_OPENAI,
+        );
+        self.transcribe_model_gemini = sanitize_model(
+            &self.transcribe_model_gemini,
+            crate::cloud_asr::DEFAULT_GEMINI,
+        );
+        self.transcribe_model_antigravity = sanitize_model(&self.transcribe_model_antigravity, "");
         self.translate_target_lang = sanitize_label(&self.translate_target_lang, "English");
         self.ai_provider = sanitize_provider(&self.ai_provider);
         if !cli_backends_allowed()
@@ -2326,6 +2363,21 @@ mod tests {
         assert!(on.video_transcribe);
         let portuguese: Settings = serde_json::from_str(r#"{"language":"pt-BR"}"#).unwrap();
         assert_eq!(portuguese.sanitized().language, "pt-BR");
+    }
+
+    #[test]
+    fn cloud_transcription_is_off_until_chosen() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.transcribe_backend, "local");
+        let s: Settings = serde_json::from_str(
+            r#"{"transcribe_backend":"openrouter","transcribe_model_openrouter":" cohere/transcribe-2 "}"#,
+        )
+        .unwrap();
+        let s = s.sanitized();
+        assert_eq!(s.transcribe_backend, "openrouter");
+        assert_eq!(s.transcribe_model(), "cohere/transcribe-2");
+        let s: Settings = serde_json::from_str(r#"{"transcribe_backend":"nope"}"#).unwrap();
+        assert_eq!(s.sanitized().transcribe_backend, "local");
     }
 
     #[test]

@@ -225,6 +225,7 @@ fn main() {
             "unlock_biometric",
             "reset_app_lock",
             "fluidvoice_status",
+            "test_cloud_transcription",
             "open_fluidvoice_windows",
             "geniex_download",
             "geniex_test",

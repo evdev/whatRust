@@ -67,8 +67,8 @@
 
   // Mono 16 kHz PCM WAV, as required by GenieX. No audio leaves this webview
   // until it is sent to the local application.
-  function pcmWav(samples) {
-    if (samples.length * 2 + 44 > MAX_WAV_BYTES) throw new Error("too_large");
+  function pcmWav(samples, maxBytes) {
+    if (samples.length * 2 + 44 > (maxBytes || MAX_WAV_BYTES)) throw new Error("too_large");
     var buffer = new ArrayBuffer(44 + samples.length * 2);
     var view = new DataView(buffer);
     function tag(at, text) { for (var i = 0; i < text.length; i++) view.setUint8(at + i, text.charCodeAt(i)); }
@@ -84,7 +84,7 @@
     return new Uint8Array(buffer);
   }
 
-  function checkAudioDuration(buffer) {
+  function checkAudioDuration(buffer, maxBytes) {
     return new Promise(function (resolve, reject) {
       var media = root.document.createElement("audio");
       var url = root.URL.createObjectURL(new Blob([buffer]));
@@ -101,7 +101,7 @@
       media.onloadedmetadata = function () {
         var seconds = media.duration;
         if (!isFinite(seconds) || seconds <= 0) return finish("audio_decode");
-        if (Math.ceil(seconds * 16000) * 2 + 44 > MAX_WAV_BYTES) return finish("too_large");
+        if (Math.ceil(seconds * 16000) * 2 + 44 > maxBytes) return finish("too_large");
         finish();
       };
       media.onerror = function () { finish("audio_decode"); };
@@ -109,23 +109,24 @@
     });
   }
 
-  async function toWav(buffer) {
+  async function toWav(buffer, maxBytes) {
+    maxBytes = maxBytes || MAX_WAV_BYTES;
     var Context = root.AudioContext || root.webkitAudioContext;
     var Offline = root.OfflineAudioContext || root.webkitOfflineAudioContext;
     if (!Context || !Offline) throw new Error("audio_decode");
-    await checkAudioDuration(buffer);
+    await checkAudioDuration(buffer, maxBytes);
     var context = new Context();
     try {
       var decoded = await context.decodeAudioData(buffer);
       var frames = Math.ceil(decoded.duration * 16000);
-      if (!frames || frames * 2 + 44 > MAX_WAV_BYTES) throw new Error("too_large");
+      if (!frames || frames * 2 + 44 > maxBytes) throw new Error("too_large");
       var offline = new Offline(1, frames, 16000);
       var source = offline.createBufferSource();
       source.buffer = decoded;
       source.connect(offline.destination);
       source.start(0);
       var rendered = await offline.startRendering();
-      return pcmWav(rendered.getChannelData(0));
+      return pcmWav(rendered.getChannelData(0), maxBytes);
     } catch (e) {
       if (e && e.message === "too_large") throw e;
       throw new Error("audio_decode");
@@ -618,6 +619,14 @@
     if (text.indexOf("no_audio") !== -1) return L("Este vídeo não tem áudio para transcrever.", "This video has no audio to transcribe.");
     if (text.indexOf("too_large") !== -1) return L("Esta nota é longa demais para transcrever.", "This note is too long to transcribe.");
     if (text.indexOf("no_key") !== -1) return L("Falta a chave da API nas configurações.", "The API key is missing in Settings.");
+    if (text === "cloud_key") return L("O provedor de transcrição recusou a chave da API. Confira-a nas configurações.", "The transcription provider refused the API key. Check it in Settings.");
+    if (text === "cloud_credit") return L("A conta do provedor de transcrição está sem créditos.", "The transcription provider account is out of credit.");
+    if (text === "cloud_model") return L("O modelo de transcrição não foi encontrado. Confira-o em Configurações → Transcrição.", "The transcription model was not found. Check it in Settings → Transcription.");
+    if (text === "cloud_refused") return L("O provedor recusou este áudio ou o modelo escolhido.", "The transcription provider refused this audio or the chosen model.");
+    if (text === "cloud_busy") return L("O provedor de transcrição está ocupado. Tente de novo em instantes.", "The transcription provider is busy. Try again shortly.");
+    if (text === "cloud_offline") return L("Não foi possível contactar o provedor de transcrição.", "Could not reach the transcription provider.");
+    if (text.indexOf("cloud_") === 0) return L("O provedor de transcrição não respondeu corretamente.", "The transcription provider did not answer properly.");
+    if (text === "cli_no_audio") return L("Atualize o Antigravity CLI para uma versão que aceite áudio.", "Update Antigravity CLI to a version that accepts audio.");
     if (text === "cli_missing") return L("Programa não encontrado. Confira o caminho nas configurações.", "CLI executable not found. Check the program path in Settings.");
     if (text === "cli_auth") return L("Entre na sua conta no Antigravity CLI.", "Sign in to your account in Antigravity CLI.");
     if (text === "cli_flags") return L("Atualize o programa para usar o modo restrito.", "Update the CLI to use the required restricted mode.");
@@ -1171,7 +1180,11 @@
       return blob.arrayBuffer();
     }).then(function (buffer) {
       if (!buffer || !current()) return null;
-      return prefs.geniex ? toWav(buffer) : new Uint8Array(buffer);
+      if (prefs.geniex) return toWav(buffer);
+      if (!prefs.video_wav) return new Uint8Array(buffer);
+      // A video this webview cannot decode still goes to Rust, which cuts out
+      // the sound as M4A. Several cloud providers take that too.
+      return toWav(buffer, MAX_VIDEO_BYTES).catch(function () { return new Uint8Array(buffer); });
     }).then(function (bytes) {
       if (!bytes || !current()) return null;
       if (!bytes.length) throw new Error("bad_audio");
@@ -1797,7 +1810,7 @@
         && !!next.replace_original !== !!prefs.replace_original
         && !!next.enabled === prefs.enabled && !!next.video === prefs.video
         && !!next.translate === prefs.translate && (next.translation_key || "") === (prefs.translation_key || "")
-        && !!next.geniex === !!prefs.geniex && (next.target || "English") === prefs.target) {
+        && !!next.geniex === !!prefs.geniex && !!next.video_wav === !!prefs.video_wav && (next.target || "English") === prefs.target) {
       prefs.replace_original = !!next.replace_original;
       return;
     }
@@ -1813,6 +1826,7 @@
         replace_original: !!next.replace_original,
         translation_key: next.translation_key || "",
         geniex: !!next.geniex,
+        video_wav: !!next.video_wav,
         target: next.target || "English",
       };
     }

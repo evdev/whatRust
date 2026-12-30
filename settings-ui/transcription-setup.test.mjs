@@ -12,7 +12,7 @@ function harness(accept) {
     transcription_model_choice: { value: "full" }, transcription_repair: { disabled: false },
   };
   const context = {
-    hostPlatform: "windows", hostGeniex: false, hostCohere: true, transcriptionOfferPending: false,
+    hostPlatform: "windows", hostGeniex: false, hostCohere: true, transcribeShown: "local", transcriptionOfferPending: false,
     document: { getElementById: id => elements[id], querySelector: () => ({ click: () => calls.push("open-settings") }) },
     Dlg: { confirm: async () => accept },
     invoke: async (name, args) => { calls.push([name, args]); return name === "claim_transcription_offer"; },

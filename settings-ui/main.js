@@ -334,13 +334,6 @@ async function load() {
   setMacRows(s.platform === "macos");
   document.getElementById("pause_external_media_row").hidden = !["macos", "windows"].includes(s.platform);
   document.getElementById("pause_external_media_note").hidden = s.platform !== "macos";
-  document.getElementById("fluidvoice_install_row").hidden = s.platform !== "windows" || hostGeniex || hostCohere;
-  document.getElementById("fluidvoice_port_row").hidden = hostGeniex || hostCohere;
-  document.getElementById("geniex_install_row").hidden = !hostGeniex || hostCohere;
-  document.getElementById("geniex_model_row").hidden = !hostGeniex || hostCohere;
-  document.getElementById("transcription_setup_row").hidden = s.platform !== "windows" || (!hostGeniex && !hostCohere) || (hostGeniex && hostCohere);
-  document.getElementById("transcription_model_choice_row").hidden = !hostCohere || hostGeniex;
-  document.getElementById("transcription_repair_row").hidden = !hostCohere;
   // Title bar (Linux): auto hides it on tiling window managers like Hyprland.
   document.getElementById("theme").value = ["light", "dark"].includes(s.theme) ? s.theme : "system";
   document.getElementById("title_bar_row").hidden = s.platform !== "linux";
@@ -397,17 +390,23 @@ async function load() {
   document.getElementById("language").value = lang;
   if (I18n.lang() !== lang) I18n.setLang(lang);
   if (hostCohere) {
-    document.getElementById("voice_backend_desc").textContent = "Transcribes voice notes locally with Cohere Transcribe 2.";
-    document.getElementById("video_backend_desc").textContent = "Transcribes the audio of videos locally with Cohere Transcribe 2.";
     document.getElementById("test_fluidvoice").textContent = "Load model";
     void refreshTranscriptionStatus();
   } else if (hostGeniex) {
-    document.getElementById("voice_backend_desc").textContent = "Shows transcripts under voice notes using Qwen3-ASR Q8 locally on this computer.";
-    document.getElementById("video_backend_desc").textContent = "Shows a transcription button on videos using Qwen3-ASR Q8 locally.";
     document.getElementById("test_fluidvoice").textContent = "Test NPU";
     void refreshTranscriptionStatus();
   }
   document.getElementById("fluidvoice_port").value = String(s.fluidvoice_port || 47733);
+  transcribeModels = {
+    openrouter: s.transcribe_model_openrouter || "",
+    openai: s.transcribe_model_openai || "",
+    gemini: s.transcribe_model_gemini || "",
+    antigravity_cli: s.transcribe_model_antigravity || "",
+  };
+  const transcribeBackend = document.getElementById("transcribe_backend");
+  transcribeBackend.querySelector('[value="antigravity_cli"]').disabled = !s.standin_cli_available;
+  transcribeBackend.value = TRANSCRIBE_MODELS[s.transcribe_backend] ? s.transcribe_backend : "local";
+  openaiKey = !!s.ai_key_openai;
   document.getElementById("translate_target_lang").value = s.translate_target_lang || "English";
   translateModels = {
     openrouter: s.ai_model_openrouter || "",
@@ -470,6 +469,7 @@ async function load() {
     anthropic: !!s.ai_key_anthropic,
   };
   keyPreviews = s.ai_key_previews || {};
+  showTranscribeBackend();
   refreshKeyState();
   syncModelControls();
   menuBarIconChecked = document.getElementById("menu_bar_icon").checked;
@@ -579,6 +579,12 @@ async function save() {
   s.rendering = document.getElementById("rendering").value || "auto";
   s.language = document.getElementById("language").value;
   commitModelFields();
+  commitTranscribeModel();
+  s.transcribe_backend = document.getElementById("transcribe_backend").value;
+  s.transcribe_model_openrouter = transcribeModels.openrouter;
+  s.transcribe_model_openai = transcribeModels.openai;
+  s.transcribe_model_gemini = transcribeModels.gemini;
+  s.transcribe_model_antigravity = transcribeModels.antigravity_cli;
   s.fluidvoice_port = parseInt(document.getElementById("fluidvoice_port").value, 10) || 47733;
   s.translate_target_lang = document.getElementById("translate_target_lang").value.trim() || "English";
   s.ai_provider = shownProvider;
@@ -1162,6 +1168,25 @@ window.addEventListener("DOMContentLoaded", () => {
   aiBin.addEventListener("change", () => refreshCliModelCatalog(shownCli));
   standinBin.addEventListener("change", () => refreshCliModelCatalog(standinShown));
   document.getElementById("test_fluidvoice").addEventListener("click", testFluidVoice);
+  document.getElementById("transcribe_backend").addEventListener("change", () => {
+    commitTranscribeModel();
+    showTranscribeBackend();
+  });
+  document.getElementById("transcribe_model").addEventListener("change", () => {
+    const custom = document.getElementById("transcribe_model").value === CUSTOM_MODEL;
+    document.getElementById("transcribe_custom_row").hidden = !custom;
+    resetTranscribeStatus();
+    if (custom) document.getElementById("transcribe_custom").focus();
+  });
+  document.getElementById("transcribe_custom").addEventListener("input", resetTranscribeStatus);
+  document.getElementById("test_transcribe").addEventListener("click", testTranscribe);
+  // The OpenAI key is saved in the Needs Attention section.
+  window.addEventListener("whatrust-attention-settings-saved", () => {
+    invoke("get_settings").then((s) => {
+      openaiKey = !!s.ai_key_openai;
+      if (transcribeShown === "openai") resetTranscribeStatus();
+    }).catch(() => {});
+  });
   document.getElementById("setup_transcription").addEventListener("click", () => setupTranscription(false));
   document.getElementById("transcription_repair").addEventListener("click", () => setupTranscription(true));
   document.getElementById("install_fluidvoice").addEventListener("click", () => {
@@ -1179,12 +1204,12 @@ window.addEventListener("DOMContentLoaded", () => {
     finally { button.disabled = false; }
   });
   document.getElementById("voice_transcribe").addEventListener("change", () => {
-    if (hostPlatform === "windows" && !hostGeniex && !hostCohere && document.getElementById("voice_transcribe").checked) {
+    if (hostPlatform === "windows" && transcribeShown === "local" && !hostGeniex && !hostCohere && document.getElementById("voice_transcribe").checked) {
       offerFluidVoiceIfMissing();
     }
   });
   document.getElementById("video_transcribe").addEventListener("change", () => {
-    if (hostPlatform === "windows" && !hostGeniex && !hostCohere && document.getElementById("video_transcribe").checked) {
+    if (hostPlatform === "windows" && transcribeShown === "local" && !hostGeniex && !hostCohere && document.getElementById("video_transcribe").checked) {
       offerFluidVoiceIfMissing();
     }
   });
@@ -1564,6 +1589,7 @@ function paintKeyPreviews() {
 
 function updateSavedKey(provider, report) {
   keyFlags[provider] = !!report.stored;
+  if (TRANSCRIBE_MODELS[transcribeShown]) resetTranscribeStatus();
   keyPreviews[provider] = report.key_preview || null;
   paintKeyPreviews();
   window.dispatchEvent(new CustomEvent("whatrust-ai-key-changed", {
@@ -1594,6 +1620,131 @@ async function offerFluidVoiceInstall(missing) {
   }
 }
 
+// --- Where audio is transcribed ---
+const CUSTOM_MODEL = "custom";
+// The first model of each provider is its default.
+const TRANSCRIBE_MODELS = {
+  openrouter: [
+    ["qwen/qwen-audio-3.1-asr-flash", "Qwen ASR 3.1 Flash"],
+    ["cohere/transcribe-2", "Cohere Transcribe 2"],
+    ["cohere/transcribe-2-nano", "Cohere Transcribe 2 Nano"],
+  ],
+  openai: [["gpt-transcribe", "GPT Transcribe"]],
+  gemini: [["gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"]],
+  antigravity_cli: [["", "Lowest-cost Gemini model"]],
+};
+const TRANSCRIBE_NAMES = {
+  openrouter: "OpenRouter", openai: "OpenAI", gemini: "Google", antigravity_cli: "Google",
+};
+const TRANSCRIBE_ERRORS = {
+  no_key: "No API key is saved for this provider.",
+  cloud_key: "The provider refused the API key.",
+  cloud_credit: "The provider account is out of credit.",
+  cloud_model: "The provider does not know this model.",
+  cloud_refused: "The provider refused the audio or this model.",
+  cloud_busy: "The provider is busy. Try again shortly.",
+  cloud_offline: "Could not reach the provider.",
+  cli_missing: "Antigravity CLI was not found. Set its path under AI provider.",
+  cli_auth: "Sign in to Antigravity CLI first.",
+  cli_no_audio: "Update Antigravity CLI to a version that accepts audio.",
+  cli_timeout: "Antigravity CLI took too long to answer.",
+};
+let transcribeModels = {};
+let transcribeShown = "local";
+let transcribeCheck = 0;
+let openaiKey = false;
+
+function shownTranscribeModel() {
+  const choice = document.getElementById("transcribe_model").value;
+  return choice === CUSTOM_MODEL ? document.getElementById("transcribe_custom").value.trim() : choice;
+}
+
+function commitTranscribeModel() {
+  if (TRANSCRIBE_MODELS[transcribeShown]) transcribeModels[transcribeShown] = shownTranscribeModel();
+}
+
+function resetTranscribeStatus() {
+  transcribeCheck += 1;
+  const backend = document.getElementById("transcribe_backend").value;
+  const keyed = { openrouter: keyFlags.openrouter, gemini: keyFlags.gemini, openai: openaiKey }[backend];
+  document.getElementById("test_transcribe").disabled = false;
+  document.getElementById("transcribe_status").textContent = keyed !== false ? "Not checked yet."
+    : backend === "openai" ? "Save an OpenAI API key under Needs Attention first."
+    : t("Save a key first: choose {0} under AI provider below.", [backend === "gemini" ? "Gemini API" : "OpenRouter API"]);
+}
+
+function showTranscribeBackend() {
+  const backend = document.getElementById("transcribe_backend").value;
+  const models = TRANSCRIBE_MODELS[backend];
+  const cloud = !!models;
+  transcribeShown = backend;
+  const show = (id, shown) => { document.getElementById(id).hidden = !shown; };
+  show("transcribe_model_row", cloud);
+  show("transcribe_test_row", cloud);
+  show("fluidvoice_status_row", !cloud);
+  show("fluidvoice_install_row", !cloud && hostPlatform === "windows" && !hostGeniex && !hostCohere);
+  show("fluidvoice_port_row", !cloud && !hostGeniex && !hostCohere);
+  show("geniex_install_row", !cloud && hostGeniex && !hostCohere);
+  show("geniex_model_row", !cloud && hostGeniex && !hostCohere);
+  show("transcription_setup_row", !cloud && hostPlatform === "windows" && hostGeniex !== hostCohere);
+  show("transcription_model_choice_row", !cloud && hostCohere && !hostGeniex);
+  show("transcription_repair_row", !cloud && hostCohere);
+  document.getElementById("transcribe_backend_hint").textContent = cloud
+    ? t("The audio of voice notes and videos is sent to {0}.", [TRANSCRIBE_NAMES[backend]])
+    : "Audio stays on this computer.";
+  const [voice, video] = cloud
+    ? ["Shows the transcript under each voice note.", "Shows a button on each video."]
+    : hostCohere
+      ? ["Transcribes voice notes locally with Cohere Transcribe 2.", "Transcribes the audio of videos locally with Cohere Transcribe 2."]
+      : hostGeniex
+        ? ["Shows transcripts under voice notes using Qwen3-ASR Q8 locally on this computer.", "Shows a transcription button on videos using Qwen3-ASR Q8 locally."]
+        : ["Shows the transcript under each voice note. The audio stays on this computer and is transcribed by FluidVoice.", "Shows a button on each video. The audio stays on this computer and is transcribed by FluidVoice."];
+  document.getElementById("voice_backend_desc").textContent = voice;
+  document.getElementById("video_backend_desc").textContent = video;
+  if (!cloud) {
+    show("transcribe_custom_row", false);
+    return;
+  }
+  const select = document.getElementById("transcribe_model");
+  select.replaceChildren(...[...models, [CUSTOM_MODEL, "Custom model"]].map(([id, label]) => new Option(label, id)));
+  const saved = transcribeModels[backend] || models[0][0];
+  const listed = models.some(([id]) => id === saved);
+  select.value = listed ? saved : CUSTOM_MODEL;
+  document.getElementById("transcribe_custom").value = listed ? "" : saved;
+  document.getElementById("transcribe_custom_hint").textContent = backend === "openrouter"
+    ? "A transcription model from openrouter.ai, such as openai/whisper-large-v3-turbo."
+    : backend === "openai" ? "A transcription model from OpenAI."
+    : "A Gemini model that accepts audio.";
+  show("transcribe_custom_row", !listed);
+  resetTranscribeStatus();
+}
+
+async function testTranscribe() {
+  const button = document.getElementById("test_transcribe");
+  const status = document.getElementById("transcribe_status");
+  resetTranscribeStatus();
+  if (document.getElementById("transcribe_model").value === CUSTOM_MODEL && !shownTranscribeModel()) {
+    status.textContent = "Enter a model ID first.";
+    return;
+  }
+  const check = transcribeCheck;
+  button.disabled = true;
+  status.textContent = "Sending a short test recording…";
+  let result;
+  try {
+    const heard = await invoke("test_cloud_transcription", {
+      backend: document.getElementById("transcribe_backend").value,
+      model: shownTranscribeModel(),
+    });
+    result = heard ? t("Working. It heard: {0}", [heard]) : "The provider answered, but heard no words in the test recording.";
+  } catch (e) {
+    result = TRANSCRIBE_ERRORS[errorText(e)] || "The provider did not answer properly.";
+  }
+  if (check !== transcribeCheck) return;
+  status.textContent = result;
+  button.disabled = false;
+}
+
 async function testFluidVoice() {
   if (hostGeniex || hostCohere) {
     const status = document.getElementById("fluidvoice_status");
@@ -1613,7 +1764,7 @@ async function testFluidVoice() {
 
 let transcriptionOfferPending = false;
 async function offerTranscriptionSetup() {
-  if (hostPlatform !== "windows" || transcriptionOfferPending) return;
+  if (hostPlatform !== "windows" || transcribeShown !== "local" || transcriptionOfferPending) return;
   transcriptionOfferPending = true;
   try {
     if (!await invoke("claim_transcription_offer")) return;

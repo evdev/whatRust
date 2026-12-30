@@ -214,6 +214,117 @@ pub(crate) fn repair_opus(data: &[u8]) -> Option<Vec<u8>> {
     repair_empty_end_page(data)
 }
 
+/// How far back from a piece's limit a quieter place to cut is looked for.
+const CUT_WINDOW_SECONDS: usize = 15;
+
+/// Cut a recording into pieces of at most `max_seconds`, for services that
+/// refuse longer ones. Ogg Opus keeps its original packets, so nothing is
+/// encoded again. A format this cannot cut comes back whole.
+pub(crate) fn split_recording(data: Vec<u8>, max_seconds: usize) -> Vec<Vec<u8>> {
+    let pieces = if data.starts_with(b"OggS") {
+        split_ogg(&data, max_seconds)
+    } else if data.starts_with(b"RIFF") {
+        split_wav(&data, max_seconds)
+    } else {
+        None
+    };
+    pieces.unwrap_or_else(|| vec![data])
+}
+
+fn split_ogg(data: &[u8], max_seconds: usize) -> Option<Vec<Vec<u8>>> {
+    const SAMPLES: usize = 48_000;
+    let whole = || repair_opus(data).map(|repaired| vec![repaired]);
+    let packets = ogg_packets(data).ok()?;
+    let head = packets
+        .iter()
+        .find(|packet| packet.starts_with(b"OpusHead"))?;
+    let tags = packets
+        .iter()
+        .find(|packet| packet.starts_with(b"OpusTags"))?;
+    let mut frames = Vec::new();
+    for packet in &packets {
+        if packet.starts_with(b"OpusHead") || packet.starts_with(b"OpusTags") {
+            continue;
+        }
+        let Ok(split) = split_opus_packet(packet) else {
+            continue;
+        };
+        frames.extend(split.into_iter().filter(|frame| !frame.data.is_empty()));
+    }
+    let lengths: Vec<usize> = frames.iter().map(|frame| frame.samples as usize).collect();
+    // Opus spends fewer bytes on a pause than on speech.
+    let loudness: Vec<u64> = frames.iter().map(|frame| frame.data.len() as u64).collect();
+    let cuts = quiet_cuts(&lengths, &loudness, SAMPLES, max_seconds);
+    if cuts.len() < 2 {
+        return whole();
+    }
+    cuts.into_iter()
+        .map(|range| remux_opus(head, tags, &frames[range]).ok())
+        .collect()
+}
+
+fn split_wav(data: &[u8], max_seconds: usize) -> Option<Vec<Vec<u8>>> {
+    let (rate, channels, pcm) = wav_pcm(data).ok()?;
+    let samples = downmix(pcm.get(..pcm.len() - pcm.len() % (channels * 2))?, channels).ok()?;
+    let step = (rate as usize / 50).max(1);
+    let windows: Vec<&[i16]> = samples.chunks(step).collect();
+    let lengths: Vec<usize> = windows.iter().map(|window| window.len()).collect();
+    let loudness: Vec<u64> = windows
+        .iter()
+        .map(|window| window.iter().map(|s| u64::from(s.unsigned_abs())).sum())
+        .collect();
+    let cuts = quiet_cuts(&lengths, &loudness, rate as usize, max_seconds);
+    if cuts.len() < 2 {
+        return None;
+    }
+    Some(
+        cuts.into_iter()
+            .map(|range| {
+                let end = (range.end * step).min(samples.len());
+                pcm_wav(&samples[range.start * step..end], rate, 1)
+            })
+            .collect(),
+    )
+}
+
+/// Ranges of `lengths` that each last at most `max_seconds`, ending at the
+/// quietest entry near that limit.
+fn quiet_cuts(
+    lengths: &[usize],
+    loudness: &[u64],
+    rate: usize,
+    max_seconds: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let limit = max_seconds * rate;
+    let window = limit.saturating_sub(CUT_WINDOW_SECONDS * rate);
+    let mut remaining: usize = lengths.iter().sum();
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    while remaining > limit {
+        let mut used = 0;
+        let mut best: Option<(u64, usize, usize)> = None;
+        for index in start..lengths.len() {
+            if used + lengths[index] > limit {
+                break;
+            }
+            used += lengths[index];
+            if used >= window && best.is_none_or(|(quietest, _, _)| loudness[index] <= quietest) {
+                best = Some((loudness[index], index + 1, used));
+            }
+        }
+        let Some((_, end, used)) = best else {
+            break;
+        };
+        ranges.push(start..end);
+        remaining -= used;
+        start = end;
+    }
+    if start < lengths.len() {
+        ranges.push(start..lengths.len());
+    }
+    ranges
+}
+
 /// Move the end marker from a standalone empty page to the last audio page.
 /// Keep every original packet and the audio page's granule position.
 fn repair_empty_end_page(data: &[u8]) -> Option<Vec<u8>> {
@@ -919,5 +1030,59 @@ mod tests {
             i = start + payload;
         }
         packets
+    }
+
+    #[test]
+    fn a_long_note_is_cut_at_a_pause_without_losing_audio() {
+        // 30 seconds of tone with a pause from 11 to 12 seconds.
+        let rate = 16_000usize;
+        let samples: Vec<i16> = (0..30 * rate)
+            .map(|i| {
+                let quiet = (11 * rate..12 * rate).contains(&i);
+                if quiet {
+                    0
+                } else {
+                    ((i as f32 * 0.17).sin() * 9_000.0) as i16
+                }
+            })
+            .collect();
+        let wav = pcm_wav(&samples, rate as u32, 1);
+        let seconds = |wav: &[u8]| {
+            let (rate, channels, pcm) = wav_pcm(wav).unwrap();
+            pcm.len() as f32 / (rate as usize * channels * 2) as f32
+        };
+
+        let pieces = split_recording(wav.clone(), 20);
+        assert_eq!(pieces.len(), 2);
+        assert!((11.0..=12.0).contains(&seconds(&pieces[0])));
+        let total: f32 = pieces.iter().map(|piece| seconds(piece)).sum();
+        assert!((total - 30.0).abs() < 0.01);
+
+        let ogg = ogg_opus_from_wav(&wav).unwrap();
+        let pieces = split_recording(ogg.clone(), 20);
+        assert_eq!(pieces.len(), 2);
+        let packets = |ogg: &[u8]| ogg_packets(ogg).unwrap().len() - 2;
+        let mut total = 0.0;
+        for piece in &pieces {
+            assert_pages_crc(piece);
+            let length = seconds(&wav_from_ogg(piece).unwrap());
+            assert!(length <= 20.0);
+            total += length;
+        }
+        assert!((total - seconds(&wav_from_ogg(&ogg).unwrap())).abs() < 0.1);
+        assert_eq!(
+            packets(&ogg),
+            pieces.iter().map(|piece| packets(piece)).sum::<usize>()
+        );
+    }
+
+    #[test]
+    fn a_short_or_unknown_recording_stays_whole() {
+        let ogg = tone_ogg();
+        assert_eq!(split_recording(ogg.clone(), 60), vec![ogg]);
+        assert_eq!(
+            split_recording(b"other".to_vec(), 60),
+            vec![b"other".to_vec()]
+        );
     }
 }

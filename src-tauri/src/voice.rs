@@ -2,7 +2,7 @@
 //!
 //! `voice.js` frames each decrypted note as `[u16 id length][id][u64 message
 //! time][audio]` and `invoke`s it as raw bytes. Audio is posted to FluidVoice on
-//! `127.0.0.1`. Translation and summaries go out from here, so the page never
+//! `127.0.0.1`, unless the user chose a provider in [`crate::cloud_asr`]. Translation and summaries go out from here, so the page never
 //! holds an API key. The text is stored per account in [`crate::transcript_store`].
 
 use crate::i18n::tr;
@@ -128,6 +128,9 @@ pub struct VoicePrefs {
     pub enabled: bool,
     pub summary_configured: bool,
     pub geniex: bool,
+    /// Whether the page should turn a video into WAV. Not every cloud
+    /// provider takes the M4A that is otherwise cut out of it here.
+    pub video_wav: bool,
     pub video: bool,
     pub translate: bool,
     pub replace_original: bool,
@@ -188,6 +191,7 @@ fn prefs_for(app: &AppHandle, settings: &Settings) -> VoicePrefs {
         summary_configured: crate::lock::is_unlocked(app)
             && TextBackend::load(app, settings).is_ok(),
         geniex: cfg!(windows),
+        video_wav: settings.transcribe_backend != crate::cloud_asr::LOCAL,
         video: settings.video_transcribe && crate::lock::is_unlocked(app),
         translate: settings.translate_enabled,
         replace_original: settings.translate_replace_original,
@@ -456,7 +460,11 @@ pub async fn transcribe_video(
         return Ok(disabled(framed.id));
     }
     #[cfg(not(windows))]
-    let audio = crate::mp4audio::aac_m4a(&framed.audio).map_err(|err| err.code().to_string())?;
+    let audio = if framed.audio.starts_with(b"RIFF") {
+        framed.audio
+    } else {
+        crate::mp4audio::aac_m4a(&framed.audio).map_err(|err| err.code().to_string())?
+    };
     #[cfg(windows)]
     let audio = framed.audio;
     // The await below keeps every live local. Drop the picture before waiting
@@ -1227,6 +1235,32 @@ pub async fn geniex_test(window: Webview, app: AppHandle) -> Result<(), String> 
     }
 }
 
+/// Transcribe a short built-in clip with the provider and model on the page,
+/// before they are saved. Returns what the provider heard.
+#[tauri::command]
+pub async fn test_cloud_transcription(
+    window: Webview,
+    app: AppHandle,
+    backend: String,
+    model: String,
+) -> Result<String, String> {
+    settings_window(&window, &app)?;
+    let mut settings = settings::load(&app);
+    match backend.as_str() {
+        crate::cloud_asr::OPENAI => settings.transcribe_model_openai = model,
+        crate::cloud_asr::GEMINI => settings.transcribe_model_gemini = model,
+        crate::cloud_asr::ANTIGRAVITY => settings.transcribe_model_antigravity = model,
+        _ => settings.transcribe_model_openrouter = model,
+    }
+    settings.transcribe_backend = backend;
+    let settings = settings.sanitized();
+    let job = crate::cloud_asr::load(&app, &settings)?.ok_or("cloud_failed")?;
+    tauri::async_runtime::spawn_blocking(move || job.test())
+        .await
+        .map_err(|_| "cloud_failed".to_string())?
+        .map_err(str::to_string)
+}
+
 fn fluidvoice_windows_setup_url() -> Result<tauri::Url, ()> {
     FLUIDVOICE_WINDOWS_SETUP.parse().map_err(|_| ())
 }
@@ -1600,7 +1634,11 @@ async fn transcribe_locked(
             let bytes = audio.len();
             #[cfg(windows)]
             let backend_app = app.clone();
+            let cloud = crate::cloud_asr::load(app, settings);
             let mut worker = tauri::async_runtime::spawn_blocking(move || {
+                if let Some(job) = cloud? {
+                    return job.transcribe(audio);
+                }
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
                     let _ = (port, filename);
