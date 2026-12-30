@@ -389,9 +389,9 @@ pub async fn mention_video_popout(
                 .visible(false)
                 .on_navigation(integration::local_url)
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny);
-                let (builder, opening) = crate::video_placement::restore(&handle, builder);
+                let (builder, opening) = crate::video_placement::VIDEO.restore(&handle, builder);
                 let win = builder.build().map_err(|_| ERROR.to_string())?;
-                crate::video_placement::track(&handle, &win, opening);
+                crate::video_placement::VIDEO.track(&handle, &win, opening);
                 let closed_app = handle.clone();
                 let closed_label = label.clone();
                 win.on_window_event(move |event| {

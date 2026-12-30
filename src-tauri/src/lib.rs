@@ -228,6 +228,7 @@ pub fn run() {
                         !label.starts_with("mention-")
                             && !window::is_call_popout_window(label)
                             && !window::is_video_popout_window(label)
+                            && !window::is_news_popout_window(label)
                     })
                     .build(),
             )
@@ -320,6 +321,7 @@ pub fn run() {
             sync_status::gap_recovery_report,
             window::close_video_popout,
             window::open_video_popout,
+            window::news_popout,
             window::load_pdf_preview,
             media_interruption::media_interruption_event,
             commands::zoom_step,

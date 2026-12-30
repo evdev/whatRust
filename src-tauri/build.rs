@@ -93,6 +93,7 @@ fn main() {
             "gap_recovery_report",
             "close_video_popout",
             "open_video_popout",
+            "news_popout",
             "media_interruption_event",
             "zoom_step",
             "voice_prefs",

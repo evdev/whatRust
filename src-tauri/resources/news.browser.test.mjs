@@ -659,3 +659,64 @@ test("in the expanded list the voice moves down the page", options, () => run(`$
   byLabel("Expanded").click(); await until(() => ui().querySelector(".expanded"), "expanded"); ui().querySelector("[data-listen]").click(); await until(playing, "sound"); check(ui().querySelector(".row").classList.contains("read"), "not read");
   byLabel("Next story", bar()).click(); await until(() => track() === "Story number 5" && playing(), "next"); const second = ui().querySelectorAll(".row")[1]; check(second.classList.contains("read"), "second not read"); check(ui().querySelectorAll("[data-listen].on").length === 1 && second.querySelector("[data-listen].on"), "button");
 `));
+
+// The reader in a window of its own, opened with its button.
+const ownWindow = `${tagged}
+  const inOwn = name => ownDoc().body.dispatchEvent(new own.frame.contentWindow.KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
+  const ownTitles = () => [...ownUi().querySelectorAll(".row .t")].map(node => node.textContent), ownCount = () => ownUi().querySelector(".count").textContent;
+  const popped = async () => { byLabel("Open the reader in its own window").click(); await until(() => ownUi() && ownUi().querySelector(".row, .story"), "own window"); };`;
+
+test("the reader moves to its own window and leaves WhatsApp free for other chats", options, () => run(`${ownWindow}
+  await popped(); check(!host(), "still in the page as well"); check(ownTitles().length === 3 && ownDoc().title === "Harbor City News", "window: " + ownDoc().title);
+  const box = ownDoc().getElementById("__whatrust_news").getBoundingClientRect(); check(box.width === 860 && box.height === 700, "does not fill the window");
+  await until(() => active === "", "the channel stayed open behind"); press(row(FRIEND)); check(active === FRIEND, "another chat did not open"); await wait(4500);
+  check(ownUi() && active === FRIEND, "the reader and the chat are not both open"); press(document.getElementById("calls")); key("Escape"); key("j"); check(ownUi() && !ownUi().querySelector(".story"), "keys in the chats reached the reader");
+  inOwn("j"); check(ownUi().querySelector(".story h2").textContent === "Story number 6", "J in the window"); await until(() => ownCount() === "2 unread stories", "marked read");
+  await until(() => row(NEWS).querySelector("[data-wr-news-chip]").textContent === "2", "count in the chat list"); inOwn("Escape"); inOwn("Escape"); check(ownUi() && ownTitles().length === 3, "Escape closed the window");
+  const fresh = message(NEWS, 99, "Breaking\\nJust in"); models[NEWS].history.push(fresh); models[NEWS].unreadCount = 1; emit("chat.new_message", fresh); await until(() => ownTitles()[0] === "Breaking", "new story"); await until(() => !models[NEWS].unreadCount, "WhatsApp's count"); check(active === FRIEND, "the open chat was closed");
+  const first = ownUi().querySelector(".row"); byLabel("Copy message", first).click(); await until(() => calls.copied.length === 1, "copy"); await wait(); check(ownDoc().getElementById("__whatrust_news_toast") && !document.getElementById("__whatrust_news_toast"), "message shown in the wrong window");
+  byLabel("Share by email", first).click(); check(calls.mail[0].startsWith("mailto:"), "email");
+`));
+
+test("a click on a news chat uses the reader's own window", options, () => run(`${ownWindow}
+  await popped(); press(row(FRIEND)); inOwn("j"); press(row(NEWS)); await wait(); check(active === FRIEND && !host() && ownUi().querySelector(".story") && own.actions.at(-1) === "front", "the window was not brought forward as it was");
+  press(row(GROUP)); check(active === GROUP, "the group opens as a chat"); await window.__wrNews.start(GROUP); await until(() => ownDoc().title === "Building updates" && ownTitles().length, "the other news chat"); check(own.opened === 1 && !host() && active === GROUP, "opened another window");
+  press(row(NEWS)); await until(() => ownDoc().title === "Harbor City News" && ownTitles().length === 2, "back to the first"); check(own.opened === 1 && !own.actions.includes("close"), "the window was closed meanwhile");
+  ownUi().querySelector(".row .open").click(); byLabel("Chat view", ownUi()).click(); await until(() => active === NEWS, "chat view"); check(ownUi() && own.actions.includes("chats"), "the window closed"); await wait(2500); check(ownUi() && !host(), "the reader came back into the page");
+`));
+
+test("going to the window and back keeps the place, the story and the reading aloud", options, () => run(`
+  for (let n = 10; n <= 60; n++) models[NEWS].history.push(message(NEWS, n, "Item " + n + "\\nWords about it.")); models[NEWS].unreadCount = 51;
+  own.width = 864; ${player}${ownWindow}
+  const top = node => { const list = node.querySelector(".scroll"), edge = list.getBoundingClientRect().top; return [...list.querySelectorAll(".row")].find(one => one.getBoundingClientRect().bottom > edge).dataset.story; };
+  ui().querySelector(".scroll").scrollTop = 900; await wait(200); const place = top(ui()), unread = count(); await popped(); await wait(200); check(ownUi().querySelector(".scroll").scrollTop > 300 && top(ownUi()) === place, "lost the place"); check(ownCount() === unread, "moving marked stories");
+  byLabel("Put back in the WhatsApp window", ownUi()).click(); await until(() => ui() && !own.frame, "back"); await wait(200); check(top(ui()) === place && count() === unread, "lost the place on the way back"); check(own.actions.join() === "close,chats", own.actions.join());
+  const at = host().getBoundingClientRect(); check(at.left === 416 && at.right === innerWidth, "wrong place in the page " + at.left); check(document.elementFromPoint(800, 400) === host(), "covered");
+  ui().querySelector(".row .open").click(); const name = ui().querySelector(".story h2").textContent; byText("Listen").click(); await until(() => playing(), "listening"); await wait(300);
+  await popped(); check(ownUi().querySelector(".story h2").textContent === name && ownUi().querySelector(".ear"), "story or player lost"); check(playing() && window.__wrNewsListening(), "the reading stopped"); closeOwn(); check(!window.__wrNewsListening() && !host(), "still reading after the window closed");
+  press(row(NEWS)); await until(() => ui() && titles().length, "opens in the page again");
+`));
+
+test("closing the window, a lock and another account end the reader in it", options, () => run(`${ownWindow}
+  await popped(); closeOwn(); check(!host() && !window.__wrNewsApi.state().view && !sessionStorage.length, "left something behind"); check(!own.actions.length || own.actions.join() === "close", own.actions.join());
+  press(row(NEWS)); await until(() => ui() && titles().length === 3, "reader"); check(count() === "3 unread stories", "closing marked stories: " + count()); own.blocked = true; await popped(); check(own.actions.at(-1) === "open", "not asked for"); own.blocked = false;
+  window.__whatrustLocked = true; window.__wrNewsLockChanged(); await until(() => !own.frame, "open while locked"); window.__whatrustLocked = false; window.__wrNewsLockChanged(); await wait(300); check(!own.frame, "came back by itself");
+  await until(() => window.__wrNews.tagged(NEWS), "chats"); press(row(NEWS)); await until(() => ui() && titles().length === 3, "reader"); await popped(); who = "15558888@c.us"; await until(() => !own.frame && !host(), "other account");
+`));
+
+test("the window comes back after the page is loaded again", options, () => run(`${tagged}
+  key("Escape"); sessionStorage.setItem("__whatrust_news_window", NEWS); const again = document.createElement("script"); own.blocked = true;
+  again.textContent = [...document.scripts].map(node => node.textContent).find(text => text.includes("__wrNewsPopoutRetry =")); document.body.append(again);
+  await until(() => ownUi() && ownUi().querySelectorAll(".row").length === 3, "window", 6000); check(!host() && own.opened === 1 && logs.some(line => line.includes("own window back ok=true")), "not as it was");
+`));
+
+test("the window follows the privacy blur, keeps its page and opens photos inside", options, () => run(`${ownWindow}
+  let masked = false, seen = 0; window.__whatrustPrivacy = { css: () => "html[data-wr-privacy=on]{--wr-transcript-preview-filter:blur(8px)}", masksNotifications: () => masked, onActivity: () => { seen++; } };
+  document.documentElement.setAttribute("data-wr-privacy", "off"); await popped(); const blur = () => own.frame.contentWindow.getComputedStyle(ownUi().querySelector(".row .t")).filter; check(blur() === "none", blur());
+  masked = true; document.documentElement.setAttribute("data-wr-privacy", "on"); await until(() => blur() === "blur(8px)", "blur"); check(ownDoc().title === "News", "the title names the chat: " + ownDoc().title);
+  const inner = own.frame.contentWindow, send = (node, type, more) => { const event = new inner.Event(type, { bubbles: true, cancelable: true, composed: true }); Object.assign(event, more); node.dispatchEvent(event); return event.defaultPrevented; };
+  check(send(ownDoc().body, "keydown", { key: "F5" }) && send(ownDoc().body, "keydown", { key: "r", ctrlKey: true }), "can be loaded again"); check(seen >= 2 && window.__wrNewsInput > NOW, "activity"); check(send(ownUi().querySelector(".bar"), "contextmenu"), "engine menu");
+  const canvas = document.createElement("canvas"); canvas.width = canvas.height = 40; const shot = message(NEWS, 98, "", { type: "image", caption: "Pictured", picture: canvas.toDataURL("image/png") }); models[NEWS].history.push(shot); emit("chat.new_message", shot);
+  await until(() => ownUi().querySelector(".pic img"), "picture"); ownUi().querySelector(".pic.photo").click(); await wait(); check(ownDoc().getElementById("__whatrust_news_photo") && !document.getElementById("__whatrust_news_photo"), "photo in the wrong window"); inOwn("Escape"); check(!ownDoc().getElementById("__whatrust_news_photo") && ownUi(), "photo stayed");
+  send(ownDoc().body, "keydown", { key: "w", ctrlKey: true }); await until(() => !own.frame, "Ctrl+W");
+`));

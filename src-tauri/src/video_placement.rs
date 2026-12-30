@@ -1,4 +1,5 @@
-//! Remembers where a pop-out video was left, so the next one opens there.
+//! Remembers where a pop-out video was left, so the next one opens there. The
+//! news reader's own window is remembered the same way, in its own file.
 //!
 //! One placement is shared by every account and by notification videos. Only a
 //! move or resize replaces it: a window that was merely shifted to stay on
@@ -9,9 +10,31 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 use tauri::{AppHandle, Manager, Monitor, WebviewWindow, WebviewWindowBuilder, Wry};
 
-const FILE: &str = "video-popout.json";
-const DEFAULT_SIZE: (f64, f64) = (720.0, 480.0);
-const MIN_SIZE: (f64, f64) = (160.0, 90.0);
+/// One kind of window with a remembered placement.
+pub(crate) struct Place {
+    file: &'static str,
+    default: (f64, f64),
+    min: (f64, f64),
+    /// Whether a window label is of this kind.
+    mine: fn(&str) -> bool,
+    memory: LazyLock<Mutex<Memory>>,
+}
+
+pub(crate) static VIDEO: Place = Place {
+    file: "video-popout.json",
+    default: (720.0, 480.0),
+    min: (160.0, 90.0),
+    mine: crate::window::is_video_popout_window,
+    memory: LazyLock::new(Mutex::default),
+};
+pub(crate) static NEWS: Place = Place {
+    file: "news-popout.json",
+    default: (860.0, 760.0),
+    min: (360.0, 320.0),
+    mine: crate::window::is_news_popout_window,
+    memory: LazyLock::new(Mutex::default),
+};
+
 /// Part of the title bar that must be on screen for the window to be dragged.
 const GRIP: (f64, f64) = (80.0, 32.0);
 /// Shift between videos that are open at the same time.
@@ -93,8 +116,8 @@ fn desktop_unit(scale: f64) -> f64 {
 }
 
 /// Keep the placement unless its title bar would be out of reach. `areas` starts
-/// with the primary monitor. `others` videos are already open.
-fn fit(saved: Placement, areas: &[Area], others: usize) -> Placement {
+/// with the primary monitor. `others` windows of its kind are already open.
+fn fit(saved: Placement, areas: &[Area], others: usize, min: (f64, f64)) -> Placement {
     let covered = |area: &Area| {
         let (width, height) = area.overlap(
             saved.x,
@@ -116,8 +139,8 @@ fn fit(saved: Placement, areas: &[Area], others: usize) -> Placement {
     });
 
     let mut placed = Placement {
-        width: saved.width.max(MIN_SIZE.0).min(area.width / area.unit),
-        height: saved.height.max(MIN_SIZE.1).min(area.height / area.unit),
+        width: saved.width.max(min.0).min(area.width / area.unit),
+        height: saved.height.max(min.1).min(area.height / area.unit),
         ..saved
     };
     let (width, height) = (placed.width * area.unit, placed.height * area.unit);
@@ -152,39 +175,10 @@ struct Memory {
     last: Option<Placement>,
 }
 
-static MEMORY: LazyLock<Mutex<Memory>> = LazyLock::new(Mutex::default);
-
-fn path(app: &AppHandle) -> Option<PathBuf> {
-    app.path().app_config_dir().ok().map(|dir| dir.join(FILE))
-}
-
-fn last(app: &AppHandle) -> Option<Placement> {
-    let mut memory = crate::lock::guard(&MEMORY);
-    if !memory.loaded {
-        memory.loaded = true;
-        memory.last = path(app)
-            .and_then(|path| match jsonfile::read::<Placement>(&path) {
-                Loaded::Ok(placement) | Loaded::Recovered(placement) => Some(placement),
-                Loaded::Missing | Loaded::Corrupt => None,
-            })
-            .filter(Placement::valid);
-    }
-    memory.last
-}
-
-/// Write the last placement to disk if it changed.
+/// Write the last placements to disk if they changed.
 pub(crate) fn save(app: &AppHandle) {
-    let mut memory = crate::lock::guard(&MEMORY);
-    let (true, Some(placement), Some(path)) = (memory.unsaved, memory.last, path(app)) else {
-        return;
-    };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    match jsonfile::save(&path, &placement) {
-        Ok(()) => memory.unsaved = false,
-        Err(_) => crate::dlog::log("video: could not save the popout placement"),
-    }
+    VIDEO.save(app);
+    NEWS.save(app);
 }
 
 fn read(window: &WebviewWindow) -> Option<Placement> {
@@ -212,72 +206,116 @@ fn read(window: &WebviewWindow) -> Option<Placement> {
 /// The placement given to a new window, to be handed to [`track`].
 pub(crate) struct Opening(Option<Placement>);
 
-/// Give a pop-out video that is still being built the last size and position.
-pub(crate) fn restore<'a>(
-    app: &'a AppHandle,
-    builder: WebviewWindowBuilder<'a, Wry, AppHandle>,
-) -> (WebviewWindowBuilder<'a, Wry, AppHandle>, Opening) {
-    let Some(saved) = last(app) else {
-        return (
-            builder.inner_size(DEFAULT_SIZE.0, DEFAULT_SIZE.1),
-            Opening(None),
-        );
-    };
-    let areas: Vec<Area> = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .iter()
-        .chain(&app.available_monitors().unwrap_or_default())
-        .map(Area::of)
-        .collect();
-    let others = app
-        .webview_windows()
-        .keys()
-        .filter(|label| crate::window::is_video_popout_window(label))
-        .count();
-    let placed = fit(saved, &areas, others);
-    let builder = builder.inner_size(placed.width, placed.height);
-    // The builder takes logical positions only; `track` sets the physical one.
-    #[cfg(not(windows))]
-    let builder = builder.position(placed.x, placed.y);
-    (builder, Opening(Some(placed)))
-}
-
-/// Finish placing a hidden pop-out video, then remember where the user moves it.
-pub(crate) fn track(app: &AppHandle, window: &WebviewWindow, opening: Opening) {
-    #[cfg(windows)]
-    if let Some(placed) = opening.0 {
-        let _ = window.set_position(tauri::PhysicalPosition::new(
-            placed.x.round() as i32,
-            placed.y.round() as i32,
-        ));
-        // Again, now that the window has the scale of its monitor.
-        let _ = window.set_size(tauri::LogicalSize::new(placed.width, placed.height));
+impl Place {
+    fn path(&self, app: &AppHandle) -> Option<PathBuf> {
+        app.path()
+            .app_config_dir()
+            .ok()
+            .map(|dir| dir.join(self.file))
     }
-    let app = app.clone();
-    let view = window.clone();
-    let untouched = Mutex::new(opening.0);
-    window.on_window_event(move |event| match event {
-        tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
-            let Some(now) = read(&view) else { return };
-            let mut untouched = crate::lock::guard(&untouched);
-            if untouched.is_some_and(|placed| placed.near(&now)) {
-                return;
-            }
-            *untouched = None;
-            let mut memory = crate::lock::guard(&MEMORY);
-            memory.last = Some(now);
-            memory.unsaved = true;
+
+    fn last(&self, app: &AppHandle) -> Option<Placement> {
+        let mut memory = crate::lock::guard(&self.memory);
+        if !memory.loaded {
+            memory.loaded = true;
+            memory.last = self
+                .path(app)
+                .and_then(|path| match jsonfile::read::<Placement>(&path) {
+                    Loaded::Ok(placement) | Loaded::Recovered(placement) => Some(placement),
+                    Loaded::Missing | Loaded::Corrupt => None,
+                })
+                .filter(Placement::valid);
         }
-        tauri::WindowEvent::Destroyed => save(&app),
-        _ => {}
-    });
+        memory.last
+    }
+
+    fn save(&self, app: &AppHandle) {
+        let mut memory = crate::lock::guard(&self.memory);
+        let (true, Some(placement), Some(path)) = (memory.unsaved, memory.last, self.path(app))
+        else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        match jsonfile::save(&path, &placement) {
+            Ok(()) => memory.unsaved = false,
+            Err(_) => crate::dlog::log("video: could not save the popout placement"),
+        }
+    }
+
+    /// Give a window that is still being built the last size and position.
+    pub(crate) fn restore<'a>(
+        &self,
+        app: &'a AppHandle,
+        builder: WebviewWindowBuilder<'a, Wry, AppHandle>,
+    ) -> (WebviewWindowBuilder<'a, Wry, AppHandle>, Opening) {
+        let Some(saved) = self.last(app) else {
+            return (
+                builder.inner_size(self.default.0, self.default.1),
+                Opening(None),
+            );
+        };
+        let areas: Vec<Area> = app
+            .primary_monitor()
+            .ok()
+            .flatten()
+            .iter()
+            .chain(&app.available_monitors().unwrap_or_default())
+            .map(Area::of)
+            .collect();
+        let others = app
+            .webview_windows()
+            .keys()
+            .filter(|label| (self.mine)(label))
+            .count();
+        let placed = fit(saved, &areas, others, self.min);
+        let builder = builder.inner_size(placed.width, placed.height);
+        // The builder takes logical positions only; `track` sets the physical one.
+        #[cfg(not(windows))]
+        let builder = builder.position(placed.x, placed.y);
+        (builder, Opening(Some(placed)))
+    }
+
+    /// Finish placing a hidden window, then remember where the user moves it.
+    pub(crate) fn track(&'static self, app: &AppHandle, window: &WebviewWindow, opening: Opening) {
+        #[cfg(windows)]
+        if let Some(placed) = opening.0 {
+            let _ = window.set_position(tauri::PhysicalPosition::new(
+                placed.x.round() as i32,
+                placed.y.round() as i32,
+            ));
+            // Again, now that the window has the scale of its monitor.
+            let _ = window.set_size(tauri::LogicalSize::new(placed.width, placed.height));
+        }
+        let app = app.clone();
+        let view = window.clone();
+        let untouched = Mutex::new(opening.0);
+        window.on_window_event(move |event| match event {
+            tauri::WindowEvent::Moved(_) | tauri::WindowEvent::Resized(_) => {
+                let Some(now) = read(&view) else { return };
+                let mut untouched = crate::lock::guard(&untouched);
+                if untouched.is_some_and(|placed| placed.near(&now)) {
+                    return;
+                }
+                *untouched = None;
+                let mut memory = crate::lock::guard(&self.memory);
+                memory.last = Some(now);
+                memory.unsaved = true;
+            }
+            tauri::WindowEvent::Destroyed => self.save(&app),
+            _ => {}
+        });
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{fit, Area, Placement};
+    use super::{Area, Placement, NEWS, VIDEO};
+
+    fn fit(saved: Placement, areas: &[Area], others: usize) -> Placement {
+        super::fit(saved, areas, others, VIDEO.min)
+    }
 
     const LAPTOP: Area = Area {
         x: 0.0,
@@ -341,6 +379,12 @@ mod tests {
         assert_eq!((big.width, big.height), (1440.0, 875.0));
         let tiny = fit(at(10.0, 30.0, 1.0, 1.0), &[LAPTOP], 0);
         assert_eq!((tiny.width, tiny.height), (160.0, 90.0));
+    }
+
+    #[test]
+    fn a_news_window_stays_wide_enough_to_read() {
+        let tiny = super::fit(at(10.0, 30.0, 1.0, 1.0), &[LAPTOP], 0, NEWS.min);
+        assert_eq!((tiny.width, tiny.height), (360.0, 320.0));
     }
 
     #[test]
