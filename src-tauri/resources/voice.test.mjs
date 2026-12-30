@@ -1035,7 +1035,11 @@ assert(await cloudLive.__whatrustVoiceTranscript(translatedNote) === "words", "t
 const summarizedNote = await cloudNote("SUMMARIZE", 1_700_000_000);
 assert(await cloudLive.__whatrustVoiceSummarize(summarizedNote) === "point", "summarizing an older note sends it");
 // Notes waiting for the local service must not follow the switch to the cloud.
+const offeredNote = await cloudNote("OFFERED", 1_700_000_000);
+assert(cloudView(offeredNote).status === "offer", "an older note waits for a press while a cloud service is selected");
 cloudLive.__whatrustVoicePrefs({ enabled: true, cloud_since: 0 });
+await cloudNote("OFFERED", 1_700_000_000);
+assert(cloudView(offeredNote).text === "words", "after switching back to local, an older note that was only offered is transcribed by itself");
 let releaseDownload;
 holdDownload = new Promise(resolve => { releaseDownload = resolve; });
 const waitingNote = await cloudNote("WAITING", 1_700_000_000);
