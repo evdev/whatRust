@@ -431,7 +431,9 @@ macro_rules! account_webview {
                         .reset_privacy(view.label());
                     crate::media_interruption::abandon_view(view.label());
                     crate::scheduled_messages::forget_view(view.app_handle(), view.label());
-                    let popups = video_popouts(view.app_handle(), view.label());
+                    // What was drawn into them went with the old document.
+                    let mut popups = video_popouts(view.app_handle(), view.label());
+                    popups.extend(news_popouts(view.app_handle(), view.label()));
                     if !popups.is_empty() {
                         let _ = view.app_handle().run_on_main_thread(move || {
                             for popup in popups {
@@ -952,6 +954,8 @@ enum NewWindowRoute {
     CallPopout,
     /// The WhatsApp video floater renders into a separate desktop window.
     VideoPopout(String),
+    /// The news reader moves into a window of its own.
+    NewsPopout(String),
     /// A WhatsApp link: load the mapped WhatsApp Web page in the same window.
     InApp(tauri::Url),
     /// An ordinary link: the system's default browser / mail / phone handler.
@@ -963,6 +967,8 @@ enum NewWindowRoute {
 fn new_window_route(url: &tauri::Url) -> NewWindowRoute {
     if let Some(id) = video_popout_id(url) {
         NewWindowRoute::VideoPopout(id.to_owned())
+    } else if let Some(id) = news_popout_id(url) {
+        NewWindowRoute::NewsPopout(id.to_owned())
     } else if is_whatsapp_origin(url.as_str())
         && matches!(url.path(), "/call/popout" | "/call/popout/")
     {
@@ -998,6 +1004,24 @@ fn route_new_window(
                         let _ = window.destroy();
                     }
                     Err(_) => crate::dlog::log("video: could not create popout window"),
+                }
+            }
+        }
+        NewWindowRoute::NewsPopout(id) => {
+            if app.get_webview(label).is_some_and(|view| {
+                crate::integration::remote(&view).is_ok()
+                    && view.url().is_ok_and(|url| is_whatsapp_origin(url.as_str()))
+            }) && crate::lock::is_unlocked(app)
+                && !has_news_popout(app, label)
+            {
+                match build_news_popout(app, label, id, features) {
+                    Ok(window) => {
+                        if crate::lock::is_unlocked(app) && window.show().is_ok() {
+                            return NewWindowResponse::Create { window };
+                        }
+                        let _ = window.destroy();
+                    }
+                    Err(_) => crate::dlog::log("news: could not create reader window"),
                 }
             }
         }
@@ -1043,6 +1067,8 @@ fn route_new_window(
 const CALL_POPOUT_PREFIX: &str = "call-popout-";
 const VIDEO_POPOUT_PREFIX: &str = "video-popout-";
 const VIDEO_POPOUT_URL_PREFIX: &str = "about:blank#whatrust-video-popout-";
+const NEWS_POPOUT_PREFIX: &str = "news-popout-";
+const NEWS_POPOUT_URL_PREFIX: &str = "about:blank#whatrust-news-popout-";
 
 pub(crate) fn is_call_popout_window(label: &str) -> bool {
     label.starts_with(CALL_POPOUT_PREFIX)
@@ -1158,13 +1184,148 @@ fn build_video_popout(
     .on_navigation(move |url| url.as_str() == "about:blank" || url.as_str() == popup_url)
     .on_new_window(|_, _| NewWindowResponse::Deny);
     // After window_features, whose size would win otherwise.
-    let (builder, opening) = crate::video_placement::restore(app, builder);
+    let (builder, opening) = crate::video_placement::VIDEO.restore(app, builder);
     let window = builder.build()?;
-    crate::video_placement::track(app, &window, opening);
+    crate::video_placement::VIDEO.track(app, &window, opening);
 
     let handle = app.clone();
     let opener_label = opener_label.to_owned();
     let notify_close = format!("window.__wrVideoPopoutClosed?.('{id}')");
+    window.on_window_event(move |event| {
+        if matches!(event, tauri::WindowEvent::Destroyed) {
+            if let Some(opener) = handle.get_webview(&opener_label) {
+                let _ = opener.eval(&notify_close);
+            }
+        }
+    });
+    Ok(window)
+}
+
+pub(crate) fn is_news_popout_window(label: &str) -> bool {
+    label.starts_with(NEWS_POPOUT_PREFIX)
+}
+
+fn news_popout_id(url: &tauri::Url) -> Option<&str> {
+    let id = url.as_str().strip_prefix(NEWS_POPOUT_URL_PREFIX)?;
+    valid_video_popout_id(id).then_some(id)
+}
+
+fn news_popout_label(opener_label: &str, id: &str) -> String {
+    format!("{NEWS_POPOUT_PREFIX}{opener_label}-{id}")
+}
+
+fn news_popout_belongs_to(label: &str, opener_label: &str) -> bool {
+    label
+        .strip_prefix(NEWS_POPOUT_PREFIX)
+        .and_then(|tail| tail.rsplit_once('-'))
+        .is_some_and(|(opener, id)| opener == opener_label && valid_video_popout_id(id))
+}
+
+fn news_popouts(app: &AppHandle, opener_label: &str) -> Vec<WebviewWindow> {
+    app.webview_windows()
+        .into_iter()
+        .filter_map(|(label, popup)| news_popout_belongs_to(&label, opener_label).then_some(popup))
+        .collect()
+}
+
+pub(crate) fn has_news_popout(app: &AppHandle, opener_label: &str) -> bool {
+    app.webview_windows()
+        .keys()
+        .any(|label| news_popout_belongs_to(label, opener_label))
+}
+
+/// Close the windows an account's page draws into, before that page goes.
+pub(crate) fn destroy_page_popouts(app: &AppHandle, opener_label: &str) {
+    destroy_video_popout(app, opener_label);
+    for window in news_popouts(app, opener_label) {
+        let _ = window.destroy();
+    }
+}
+
+/// What the page can't do itself for the news reader's own window: open it when
+/// no click led to it directly (see [`open_video_popout`]), bring it to the
+/// front, close it, or show the account's chats again.
+#[tauri::command]
+pub fn news_popout(
+    window: tauri::Webview,
+    app: AppHandle,
+    action: String,
+    id: String,
+) -> Result<(), String> {
+    crate::integration::remote(&window)?;
+    if action != "close" {
+        crate::lock::require_unlocked(&app)?;
+    }
+    let label = window.label().to_owned();
+    match action.as_str() {
+        "open" => window.eval("window.__wrNewsPopoutRetry?.()"),
+        "chats" => {
+            let handle = app.clone();
+            app.run_on_main_thread(move || show_account(&handle, &label))
+        }
+        "front" | "close" => {
+            if !valid_video_popout_id(&id) {
+                return Err("invalid news popout id".into());
+            }
+            let Some(popup) = app.get_webview_window(&news_popout_label(&label, &id)) else {
+                return Ok(());
+            };
+            app.run_on_main_thread(move || {
+                if action == "close" {
+                    let _ = popup.destroy();
+                } else {
+                    let _ = popup.unminimize();
+                    let _ = popup.show();
+                    let _ = popup.set_focus();
+                }
+            })
+        }
+        _ => return Err("invalid news popout action".into()),
+    }
+    .map_err(|err| err.to_string())
+}
+
+fn build_news_popout(
+    app: &AppHandle,
+    opener_label: &str,
+    id: String,
+    features: NewWindowFeatures,
+) -> tauri::Result<WebviewWindow> {
+    let popup_url = format!("{NEWS_POPOUT_URL_PREFIX}{id}");
+    let links = app.clone();
+    let link_opener = opener_label.to_owned();
+    let builder = WebviewWindowBuilder::new(
+        app,
+        news_popout_label(opener_label, &id),
+        WebviewUrl::External("about:blank".parse().expect("valid URL")),
+    )
+    .title(crate::i18n::tr("Notícias"))
+    .visible(false)
+    .window_features(features)
+    .background_throttling(BackgroundThrottlingPolicy::Disabled)
+    .on_navigation(move |url| url.as_str() == "about:blank" || url.as_str() == popup_url)
+    // The page names the window after the chat being read.
+    .on_document_title_changed(|window, title| {
+        if !title.is_empty() && !title.starts_with("about:") {
+            let _ = window.set_title(&title);
+        }
+    })
+    // Links in a story go where they go from the chats, and nothing else opens.
+    .on_new_window(move |url, features| match new_window_route(&url) {
+        NewWindowRoute::External(_) | NewWindowRoute::InApp(_) => {
+            route_new_window(&links, &link_opener, url, features)
+        }
+        _ => NewWindowResponse::Deny,
+    });
+    // After window_features, whose size would win otherwise.
+    let (builder, opening) = crate::video_placement::NEWS.restore(app, builder);
+    let window = builder.build()?;
+    apply_zoom(&window, crate::settings::load(app).zoom);
+    crate::video_placement::NEWS.track(app, &window, opening);
+
+    let handle = app.clone();
+    let opener_label = opener_label.to_owned();
+    let notify_close = format!("window.__wrNewsPopoutClosed?.('{id}')");
     window.on_window_event(move |event| {
         if matches!(event, tauri::WindowEvent::Destroyed) {
             if let Some(opener) = handle.get_webview(&opener_label) {
@@ -1237,6 +1398,9 @@ pub fn apply_zoom_all(app: &AppHandle, zoom: f64) {
     for a in accounts::load(app).accounts {
         if let Some(w) = app.get_webview(&accounts::window_label(&a.id)) {
             let _ = w.set_zoom(crate::settings::sanitize_zoom(zoom));
+        }
+        for popup in news_popouts(app, &accounts::window_label(&a.id)) {
+            apply_zoom(&popup, zoom);
         }
     }
 }
@@ -1953,7 +2117,7 @@ fn register_focus_listener(app: &AppHandle, win: &WebviewWindow) {
             }
         }
         tauri::WindowEvent::Destroyed => {
-            destroy_video_popout(&app_handle, &label);
+            destroy_page_popouts(&app_handle, &label);
             crate::scheduled_messages::forget_view(&app_handle, &label);
             crate::sync_status::forget(&app_handle, &label);
         }
@@ -2672,7 +2836,7 @@ pub(crate) fn release_account_webview(app: &AppHandle, label: &str) {
         }
         return;
     }
-    destroy_video_popout(app, label);
+    destroy_page_popouts(app, label);
     crate::scheduled_messages::forget_view(app, label);
     #[cfg(target_os = "macos")]
     crate::menubar::forget_window(label);
@@ -3940,6 +4104,31 @@ mod tests {
         assert_ne!(old, new);
         assert!(video_popout_belongs_to(&old, "wa-account-extra"));
         assert!(!video_popout_belongs_to(&old, "wa-account"));
+    }
+
+    #[test]
+    fn the_news_window_has_its_own_marker_and_belongs_to_its_account() {
+        use super::{
+            is_video_popout_window, new_window_route, news_popout_belongs_to, news_popout_label,
+            NewWindowRoute, NEWS_POPOUT_URL_PREFIX,
+        };
+        let route = |url: &str| new_window_route(&url.parse().unwrap());
+        let id = "00112233445566778899aabbccddeeff";
+        assert_eq!(
+            route(&format!("{NEWS_POPOUT_URL_PREFIX}{id}")),
+            NewWindowRoute::NewsPopout(id.into())
+        );
+        for other in [
+            "about:blank#whatrust-news-popout-",
+            "about:blank#whatrust-news-popout-other",
+            "https://web.whatsapp.com/#whatrust-news-popout-00112233445566778899aabbccddeeff",
+        ] {
+            assert!(!matches!(route(other), NewWindowRoute::NewsPopout(_)));
+        }
+        let label = news_popout_label("wa-account-extra", id);
+        assert!(news_popout_belongs_to(&label, "wa-account-extra"));
+        assert!(!news_popout_belongs_to(&label, "wa-account"));
+        assert!(!is_video_popout_window(&label));
     }
 
     #[test]

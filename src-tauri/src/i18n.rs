@@ -148,6 +148,7 @@ static EN_TABLE: &[(&str, &str)] = &[
         "Saved settings could not be read. The files were preserved.",
     ),
     ("Vídeo do WhatsApp", "WhatsApp Video"),
+    ("Notícias", "News"),
     // download folder and app icon
     ("A pasta não existe.", "The folder does not exist."),
     ("Não é possível gravar nessa pasta.", "That folder is not writable."),

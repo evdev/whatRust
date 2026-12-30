@@ -937,7 +937,7 @@ fn choose_remaining(app: &AppHandle, exclude: Option<&str>) {
 /// `main` window stays; a detached owner is destroyed with its view.
 pub fn close_account_view(app: &AppHandle, id: &str) -> tauri::Result<()> {
     let label = accounts::window_label(id);
-    crate::window::destroy_video_popout(app, &label);
+    crate::window::destroy_page_popouts(app, &label);
     crate::scheduled_messages::forget_view(app, &label);
     crate::sync_status::forget(app, &label);
     let Some(v) = app.get_webview(&label) else {
@@ -981,6 +981,7 @@ pub fn sleep_idle(app: &AppHandle) {
             || shown.as_deref() == Some(label.as_str())
             || crate::window::is_scheduled_account(app, &label)
             || crate::window::has_video_popout(app, &label)
+            || crate::window::has_news_popout(app, &label)
             || crate::window::has_call_popout(app, &label)
         {
             continue;

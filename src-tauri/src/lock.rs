@@ -232,7 +232,9 @@ fn lock_on_main(app: &AppHandle, prompt: bool) {
     crate::voice::push_prefs(app, &crate::settings::load(app));
     let mut hidden = Vec::new();
     for (label, w) in app.windows() {
-        if crate::window::is_video_popout_window(&label) {
+        if crate::window::is_video_popout_window(&label)
+            || crate::window::is_news_popout_window(&label)
+        {
             let _ = w.destroy();
             continue;
         }

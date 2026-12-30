@@ -34,6 +34,11 @@
   let countBeforeOpen = null;
   let listClick = null;
   let nativeWanted = "";
+  /* The reader can stand in a window of its own, view.pop. That window is
+   * empty: this page draws into it, so everything here works there too. */
+  const home = () => view && view.pop ? view.pop.win : root;
+  const paper = () => view && view.pop ? view.pop.doc : doc;
+  const asleep = () => paper().hidden;
 
   // ---- WhatsApp helpers -------------------------------------------------
 
@@ -295,7 +300,7 @@
       try {
         const items = await save(chat, rows);
         reach(chat, rows);
-        if (items.length) { log("live " + kindOf(chat) + " saved=" + items.length); await refreshOpen(chat); if (view && view.chat === chat && !doc.hidden) clearCount(chat); }
+        if (items.length) { log("live " + kindOf(chat) + " saved=" + items.length); await refreshOpen(chat); if (view && view.chat === chat && !asleep()) clearCount(chat); }
       } catch (_) { /* The next fill reads the same messages from history. */ }
     }
   }
@@ -319,7 +324,7 @@
       if (old && (now.key !== old.key || now.at > old.at || now.unread > old.unread)) readNew(chat, now.at > old.at ? now.at : 0);
     });
     // A channel being read is also looked at every minute, whatever its chat says.
-    if (view && !doc.hidden && isChannel(view.chat) && Date.now() - openCheck > 60000) { openCheck = Date.now(); fill(view.chat); }
+    if (view && !asleep() && isChannel(view.chat) && Date.now() - openCheck > 60000) { openCheck = Date.now(); fill(view.chat); }
   }
   // `at` is the time of the message to look for, or 0 when that is not known.
   async function readNew(chat, at) {
@@ -338,7 +343,7 @@
         if (epoch !== started || !chats.has(chat)) return;
         if (chats.get(chat).unread > had) {
           log("noticed " + kindOf(chat) + " stories=" + (chats.get(chat).unread - had));
-          if (view && view.chat === chat && !doc.hidden) clearCount(chat);
+          if (view && view.chat === chat && !asleep()) clearCount(chat);
         }
         if (!at || reached.get(chat) >= at) break;
       }
@@ -389,7 +394,7 @@
     nameCache = { at: 0, names: new Map() };
     channelCheck = Date.now();
     if (view) {
-      putAway(view);
+      if (!view.pop) putAway(view);
       // Older history could not be asked for until now.
       view.olderDone = false;
       if (view.items.length && !view.query && /^(?:all|read)$/.test(view.filter)) view.more = true;
@@ -435,10 +440,13 @@
       }).catch(() => { retryAt = Date.now() + 15000; }).finally(() => { loading = false; });
     }
     connected();
+    if (loadedFor) bringBack();
     if (!chats.size) return;
+    if (view && view.pop && view.pop.win.closed) closeReader();
     if (Date.now() - channelCheck > CHANNEL_CHECK_MS) { channelCheck = Date.now(); fillAll(isChannel); }
     notice();
-    if (!doc.hidden) { onActive(activeChat()); if (view) place(); }
+    if (!doc.hidden) onActive(activeChat());
+    if (view && !asleep()) place();
   }
   root.__wrNewsLockChanged = () => { if (root.__whatrustLocked) reset(); else tick(); };
   setInterval(tick, 2000);
@@ -451,7 +459,7 @@
     if (starting) return;
     listen();
     starting = true;
-    toast(L("Carregando as notícias…", "Loading stories…"), null, 60000);
+    toast(L("Carregando as notícias…", "Loading stories…"), null, 60000, true);
     const unread = countBeforeOpen && countBeforeOpen.chat === chat ? countBeforeOpen.count : unreadCount(chat);
     try {
       const at = epoch;
@@ -462,7 +470,7 @@
       hideToast();
       openReader(chat);
     } catch (error) {
-      if (!/context_changed/.test(String(error && error.message))) toast(L("Não foi possível abrir como notícias. Tente de novo.", "Could not open this chat as news. Try again."));
+      if (!/context_changed/.test(String(error && error.message))) toast(L("Não foi possível abrir como notícias. Tente de novo.", "Could not open this chat as news. Try again."), null, 0, true);
       else hideToast();
     } finally { starting = false; }
   }
@@ -566,7 +574,7 @@
     const target = event.target, row = rowOf(target);
     if (!row) {
       // Another part of WhatsApp was chosen in the bar beside the chat list.
-      if (view && target && target.closest && !target.closest("[id^='__whatrust'], [data-whatrust]") && event.clientX > 0 && event.clientX < view.edge) closeReader();
+      if (view && !view.pop && target && target.closest && !target.closest("[id^='__whatrust'], [data-whatrust]") && event.clientX > 0 && event.clientX < view.edge) closeReader();
       return;
     }
     // A control inside the row, such as its menu arrow.
@@ -582,12 +590,13 @@
     }
     listClick = { at: Date.now(), search: searching() };
     countBeforeOpen = chat && eligible(chat) ? { chat, count: activeChat() === chat && countBeforeOpen && countBeforeOpen.chat === chat ? countBeforeOpen.count : unreadCount(chat) } : null;
-    closeReader();
+    if (!view || !view.pop) closeReader();
   }
   ["pointerdown", "mousedown", "pointerup", "mouseup", "click"].forEach(name => root.addEventListener(name, onPointer, true));
 
   function onActive(id) {
-    if (view) {
+    // In its own window the reader stays, whatever chat is open here.
+    if (view && !view.pop) {
       if (id && id !== view.under) closeReader();
       else if (!id) view.under = "";
       if (view) return;
@@ -609,7 +618,7 @@
     if (!chats.size) { if (observer) { observer.disconnect(); observer = null; } return; }
     if (observer || !doc.documentElement) return;
     observer = new (root.__wrPageObserver || root.MutationObserver)(() => {
-      if (!rowTimer) rowTimer = setTimeout(() => { rowTimer = 0; paintRows(); if (view && !doc.hidden) place(); }, 250);
+      if (!rowTimer) rowTimer = setTimeout(() => { rowTimer = 0; paintRows(); if (view && !asleep()) place(); }, 250);
     });
     observer.observe(doc, { childList: true, subtree: true, attributes: true, attributeFilter: ["title"], wrIgnore: ["composer", "messages"], wrVisible: true });
   }
@@ -640,7 +649,7 @@
         const hint = chat.unread ? countLabel(chat.unread) : L("Abre no leitor", "Opens in the reader");
         if (chip.getAttribute("aria-label") !== hint) { chip.setAttribute("aria-label", hint); chip.setAttribute("role", "img"); }
         seen.add(chip);
-        const open = !!view && view.chat === id;
+        const open = !!view && !view.pop && view.chat === id;
         if (row.hasAttribute("data-wr-news-open") !== open) {
           row.toggleAttribute("data-wr-news-open", open);
           row.style.backgroundColor = open ? "rgba(134,150,160,.2)" : "";
@@ -666,7 +675,8 @@
     search: "M10.5 4a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13zM15.5 15.5L20 20", play: "M8 5l11 7-11 7z", close: "M6 6l12 12M18 6L6 18",
     plus: "M12 5v14M5 12h14", minus: "M5 12h14",
     listen: "M4 15v-3a8 8 0 0 1 16 0v3M4 14h3v6H5a1 1 0 0 1-1-1zM20 14h-3v6h2a1 1 0 0 0 1-1z", pause: "M8 5v14M16 5v14", before: "M6 5v14M19 5L9 12l10 7z", after: "M18 5v14M5 5l10 7-10 7z", turn: "M12 4.5a8 8 0 1 1-7.6 5.5M12 4.5L9 1.5M12 4.5L9 7.5",
-    pop: "M14 4h6v6M20 4l-8 8M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5"
+    pop: "M14 4h6v6M20 4l-8 8M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5",
+    dock: "M20 4l-8 8M12 6v6h6M18 15v4a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h4"
   };
   function icon(name, size) {
     const ns = "http://www.w3.org/2000/svg", svg = doc.createElementNS(ns, "svg"), path = doc.createElementNS(ns, "path");
@@ -930,7 +940,7 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
     return bytes && bytes.byteLength ? new Blob([bytes], { type }) : null;
   }
   async function firstFrame(blob) {
-    const url = URL.createObjectURL(blob), video = doc.createElement("video");
+    const url = URL.createObjectURL(blob), video = paper().createElement("video");
     const happens = (name, ms) => bounded(new Promise((done, fail) => {
       video.addEventListener(name, done, { once: true });
       video.addEventListener("error", () => fail(new Error("video")), { once: true });
@@ -962,28 +972,29 @@ article.story{max-width:640px;margin:0 auto;padding:12px 8px 48px}.story h2{marg
   let frames = Promise.resolve(), frameLogged = false;
   // Safari's engine loads no video in a hidden page, so those wait for it to show.
   let framesWaiting = [], hiddenAt = 0;
-  doc.addEventListener("visibilitychange", () => {
-    if (doc.hidden) { hiddenAt = Date.now(); return; }
+  function framesAwake() {
+    if (asleep()) { hiddenAt = Date.now(); return; }
     const boxes = framesWaiting;
     framesWaiting = [];
     if (view && view.seen) boxes.forEach(box => { if (box.isConnected && view.boxes.has(box)) view.seen.observe(box); });
-  });
+  }
+  doc.addEventListener("visibilitychange", framesAwake);
   function still(raw, item, box) {
     const at = epoch;
     const work = frames.then(async () => {
-      if (doc.hidden) { framesWaiting.push(box); return ""; }
+      if (asleep()) { framesWaiting.push(box); return ""; }
       if (at !== epoch || !box.isConnected || passedBy(box)) return "";
       if (pictures.has(item.id)) return pictures.get(item.id);
       const video = await savedVideo(raw) || (mayDownload(raw) ? await download(item) : null);
       if (!video || at !== epoch) return "";
-      if (doc.hidden) { framesWaiting.push(box); return ""; }
+      if (asleep()) { framesWaiting.push(box); return ""; }
       const started = Date.now();
       let frame = null;
       try { frame = await firstFrame(video); }
       catch (error) {
-        if (!doc.hidden && hiddenAt < started) throw error;
+        if (!asleep() && hiddenAt < started) throw error;
         // Hidden partway. If the page is back already, nothing else will ask again.
-        if (doc.hidden) framesWaiting.push(box); else if (view && view.seen && view.boxes.has(box)) view.seen.observe(box);
+        if (asleep()) framesWaiting.push(box); else if (view && view.seen && view.boxes.has(box)) view.seen.observe(box);
         return "";
       }
       if (!frame || at !== epoch) return "";
@@ -1056,7 +1067,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     if (!photoView) return;
     const old = photoView;
     photoView = null;
-    root.removeEventListener("resize", old.fit);
+    old.win.removeEventListener("resize", old.fit);
     old.host.remove();
     if (!view) return;
     // The list may have been redrawn meanwhile.
@@ -1069,7 +1080,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     const img = el("img", { alt: title, draggable: "false", hidden: true }), note = el("div", { class: "note", role: "status", text: L("Carregando a foto…", "Loading photo…") });
     const stage = el("div", { class: "stage" }, img, note), level = el("output");
     // scale is screen pixels for one pixel of the photo; x and y place its corner.
-    const now = photoView = { host, from, fit: () => {} };
+    const now = photoView = { host, from, win: home(), fit: () => {} };
     let width = 0, height = 0, scale = 1, least = 1, most = 1, x = 0, y = 0, sharp = false;
     const zoomed = () => scale > least * 1.001;
     const inside = (value, size, room) => size <= room ? (room - size) / 2 : Math.min(0, Math.max(room - size, value));
@@ -1192,8 +1203,8 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     const shadow = host.attachShadow({ mode: "open" });
     shadow.append(el("style", { text: PHOTO_CSS }), el("div", { class: "ph" }, el("div", { class: "top" }, el("b", { dir: "auto", text: title }), out, level, closer, close), stage));
     paint();
-    doc.body.append(host);
-    root.addEventListener("resize", now.fit);
+    paper().body.append(host);
+    now.win.addEventListener("resize", now.fit);
     close.focus({ preventScroll: true });
     (async () => {
       const small = from.querySelector("img");
@@ -1287,13 +1298,13 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
   // Follow a menu while it opens, moves and closes.
   let following = 0, followUntil = 0;
   function followMenus() {
-    if (!view) return;
+    if (!view || view.pop) return;
     followUntil = Date.now() + 700;
     if (following) return;
     let last = 0;
     const step = now => {
       following = 0;
-      if (!view || view.host.hidden) return;
+      if (!view || view.pop || view.host.hidden) return;
       // Every frame only while a menu is open. Looking for one can wait a bit.
       let open = !!view.clip;
       if (open || now - last > 70) { last = now; open = cutHoles(area()); }
@@ -1307,6 +1318,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
 
   function place() {
     if (!view) return;
+    if (view.pop) { dress(view); return; }
     const box = area(), style = view.host.style;
     const next = [box.left, box.top, box.right - box.left, box.bottom - box.top].map(Math.round);
     ["left", "top", "width", "height"].forEach((name, i) => { if (style[name] !== next[i] + "px") style[name] = next[i] + "px"; });
@@ -1332,10 +1344,12 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     if (!view.placed) { view.placed = true; log("shown over=" + (doc.getElementById("main") ? "chat" : "empty") + " visible=" + !!view.raised + " z=" + style.zIndex + " width=" + next[2]); }
   }
 
-  function openReader(chat, row) {
+  // `own` is a new window to show it in. A reader that already has one keeps it.
+  function openReader(chat, row, own) {
     if (!chats.has(chat) || !usable()) return;
-    if (view && view.chat === chat) { if (view.story) { view.story = null; render(); } return; }
-    closeReader();
+    if (view && view.chat === chat) { if (view.pop) bringForward(); else if (view.story) { view.story = null; render(); } return; }
+    const pop = own || view && view.pop || null;
+    closeReader(false, pop);
     hidePill();
     hideToast();
     nativeWanted = "";
@@ -1353,19 +1367,11 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       if (!view || !view.clip) event.stopPropagation();
     }));
     const now = view = { chat, host, frame, column: column(row), filter: "unread", query: "", items: [], more: false, busy: false, story: null,
-      under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "", cards: new WeakMap(), stories: new WeakMap(), fresh: new Set() };
-    putAway(now);
-    if (typeof root.IntersectionObserver === "function") {
-      view.seen = new root.IntersectionObserver(entries => {
-        entries.forEach(entry => {
-          if (!entry.isIntersecting) return;
-          now.seen.unobserve(entry.target);
-          wanted.push({ box: entry.target, item: now.boxes.get(entry.target) });
-        });
-        nextPicture();
-      }, { rootMargin: "300px" });
-    }
-    doc.body.append(host);
+      under: "", scrollTop: 0, olderDone: false, picture: rowPicture(row), boxes: new WeakMap(), seen: null, edge: 0, menuClosed: 0, typed: "", cards: new WeakMap(), stories: new WeakMap(), fresh: new Set(), pop, resume: null };
+    if (!pop) putAway(now);
+    watchPictures(now);
+    if (pop) fillWindow(now);
+    paper().body.append(host);
     root.addEventListener("resize", place);
     root.addEventListener("resize", settle);
     render();
@@ -1373,31 +1379,208 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     paintRows();
     setTimeout(() => { if (view === now) place(); }, 300);
     load(true).then(() => fill(chat)).then(() => clearCount(chat));
+    if (pop) { remember(chat); if (!own) bringForward(); }
+  }
+  // Pictures are loaded once they come near the part of the page in view.
+  function watchPictures(now) {
+    if (now.seen) now.seen.disconnect();
+    now.seen = null;
+    const Observer = home().IntersectionObserver;
+    if (typeof Observer !== "function") return;
+    const seen = now.seen = new Observer(entries => {
+      entries.forEach(entry => {
+        if (!entry.isIntersecting) return;
+        seen.unobserve(entry.target);
+        wanted.push({ box: entry.target, item: now.boxes.get(entry.target) });
+      });
+      nextPicture();
+    }, { rootMargin: "300px" });
   }
   // An open group behind the reader could take what is typed. The channel
   // being read has no message box, and can stay.
-  function putAway(now) {
+  function putAway(now, all) {
     const active = activeChat();
     if (!active) return;
     now.under = active;
-    if (active === now.chat && isChannel(active)) return;
+    if (active === now.chat && isChannel(active) && !all) return;
     try { Promise.resolve(root.WPP.chat.closeChat()).then(() => { log("closed open chat=" + (activeChat() !== active) + ", " + kindOf(active)); if (view === now) place(); }, () => {}); } catch (_) {}
   }
-  function closeReader(gone) {
+  // `keep` is a window that goes on to show another chat.
+  function closeReader(gone, keep) {
     if (!view) return;
     const old = view;
     closePhoto();
     stopListening();
     // After a lock or an account change the marks have nowhere safe to go.
-    if (gone) skimmed = []; else { passed(old); sendPassed(); }
+    if (gone) skimmed = []; else { if (!old.pop || !old.pop.win.closed) passed(old); sendPassed(); }
     view = null;
     if (old.seen) old.seen.disconnect();
     root.removeEventListener("resize", place);
     root.removeEventListener("resize", settle);
     old.host.remove();
+    if (old.pop && old.pop !== keep) { remember(""); closeWindow(old.pop); }
     wanted.length = 0;
     paintRows();
   }
+
+  // ---- Its own window ----------------------------------------------------
+
+  const POP_URL = "about:blank#whatrust-news-popout-", POP_KEY = "__whatrust_news_window";
+  const askWindow = (action, pop) => native("news_popout", { action, id: pop ? pop.id : "" });
+  const closeWindow = pop => { if (pop.watch) pop.watch.disconnect(); askWindow("close", pop).catch(() => {}); };
+  const bringForward = () => { askWindow("front", view.pop).catch(() => {}); };
+  // The chat in the window, so that it comes back after the page is loaded again.
+  function remember(chat) {
+    try { if (chat) root.sessionStorage.setItem(POP_KEY, chat); else root.sessionStorage.removeItem(POP_KEY); } catch (_) {}
+  }
+
+  function newWindow() {
+    if (root.__whatrustLocked) return null;
+    const id = [...root.crypto.getRandomValues(new Uint8Array(16))].map(byte => byte.toString(16).padStart(2, "0")).join("");
+    const pop = { id };
+    try {
+      pop.win = root.open(POP_URL + id, "_blank", "popup,width=860,height=760");
+      if (!pop.win) return null;
+      pop.doc = pop.win.document;
+      furnish(pop);
+      return pop;
+    } catch (_) { closeWindow(pop); return null; }
+  }
+  // The engine blocks a window that no click asked for. The app can run the
+  // script that opens it instead.
+  let retry = null;
+  function windowWithoutClick() {
+    return new Promise(done => {
+      const finish = pop => { clearTimeout(timer); retry = null; done(pop); };
+      const timer = setTimeout(finish, 3000, null);
+      retry = () => finish(newWindow());
+      askWindow("open").catch(() => finish(null));
+    });
+  }
+  root.__wrNewsPopoutRetry = () => { if (retry) retry(); };
+  root.__wrNewsPopoutClosed = id => { if (view && view.pop && view.pop.id === id) closeReader(); };
+
+  function furnish(pop) {
+    const { win, doc: page } = pop, html = page.documentElement;
+    pop.blur = page.createElement("style");
+    const style = page.createElement("style");
+    style.textContent = "html,body{margin:0;height:100%;overflow:hidden}";
+    page.head.append(style, pop.blur);
+    html.lang = root.__WR_LANG === "en" ? "en" : "pt-BR";
+    const mine = () => view && view.pop === pop;
+    win.addEventListener("keydown", event => {
+      if (!mine()) return;
+      const held = /Mac/.test(root.navigator.platform || "") ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey, key = event.key.toLowerCase();
+      // Loading this window again would leave it empty.
+      if (key === "f5" || held && key === "r") { event.preventDefault(); return; }
+      if (held && key === "w") { event.preventDefault(); closeReader(); return; }
+      onKey(event);
+      if (event.defaultPrevented || !held || event.altKey) return;
+      const zoom = { "+": "in", "=": "in", "-": "out", "0": "reset" }[key];
+      if (zoom) { event.preventDefault(); native("zoom_step", { action: zoom }).catch(() => {}); }
+    }, true);
+    win.addEventListener("pointerdown", awayFromHere, true);
+    win.addEventListener("blur", closeHere);
+    win.addEventListener("resize", () => { if (mine()) settle(); });
+    page.addEventListener("visibilitychange", () => { if (mine()) { framesAwake(); awake(); } });
+    // The engine's own menu offers to load the page again. It is of use only
+    // on what can be copied.
+    win.addEventListener("contextmenu", event => {
+      const on = event.composedPath()[0];
+      if (!on.closest || !on.closest(".text, .t, .linkcard, a, img, input")) event.preventDefault();
+    }, true);
+    // If that happens anyway, the reader is gone with the old page.
+    win.addEventListener("pagehide", () => setTimeout(() => { if (mine() && (win.closed || win.document !== page)) closeReader(); }, 0));
+    // Someone reading there is using the app: it neither blurs nor reconnects.
+    ["mousemove", "mousedown", "keydown", "wheel", "touchstart"].forEach(name => win.addEventListener(name, () => {
+      if (name !== "mousemove") root.__wrNewsInput = Date.now();
+      if (root.__whatrustPrivacy) root.__whatrustPrivacy.onActivity();
+    }, { capture: true, passive: true }));
+    // Privacy blur is set on the page. The window follows it.
+    const from = doc.documentElement, names = ["data-wr-privacy", "data-wr-idle"];
+    const follow = () => {
+      names.forEach(name => { if (from.hasAttribute(name)) html.setAttribute(name, from.getAttribute(name)); else html.removeAttribute(name); });
+      const css = root.__whatrustPrivacy && root.__whatrustPrivacy.css ? root.__whatrustPrivacy.css() : "";
+      if (pop.blur.textContent !== css) pop.blur.textContent = css;
+      if (mine()) dress(view);
+    };
+    pop.watch = new root.MutationObserver(follow);
+    pop.watch.observe(from, { attributes: true, attributeFilter: names });
+    follow();
+  }
+  // The window's colors and name. Nothing can blur the name in a title bar.
+  function dress(now) {
+    const look = theme(), html = now.pop.doc.documentElement;
+    if (now.frame.dataset.theme !== look) now.frame.dataset.theme = look;
+    if (ear) ear.bar.dataset.theme = look;
+    html.style.background = look === "dark" ? "#1d1f1f" : "#fff";
+    html.style.colorScheme = look;
+    const hidden = root.__whatrustPrivacy && root.__whatrustPrivacy.masksNotifications();
+    const name = !hidden && chatName(now.chat) || L("Notícias", "News");
+    if (now.pop.doc.title !== name) now.pop.doc.title = name;
+  }
+  function fillWindow(now) {
+    now.clip = "";
+    now.host.hidden = false;
+    now.host.style.cssText = "left:0;top:0;width:100%;height:100%";
+  }
+  /* The same reader goes to its window or back, with its list, open story and
+   * reading aloud. Moving it resets how far it was scrolled. */
+  function moveTo(pop) {
+    const now = view;
+    closePhoto();
+    closeHere();
+    if (now.menu) toggleMenu();
+    if (!now.showing) passed(now);
+    now.resume = { top: now.scroll ? now.scroll.scrollTop : 0, keep: now.showing ? null : anchor(now) };
+    now.pop = pop;
+    now.focused = false;
+    if (pop) fillWindow(now); else { now.host.style.cssText = ""; now.raised = now.placed = false; }
+    watchPictures(now);
+    paper().body.append(now.host);
+    place();
+    render();
+    paintRows();
+  }
+  let opening = false;
+  async function popOut() {
+    const now = view;
+    if (opening || now.pop) return;
+    opening = true;
+    let pop = null;
+    try { pop = newWindow() || await windowWithoutClick(); } finally { opening = false; }
+    log("own window ok=" + !!pop);
+    if (!pop) { toast(L("Não foi possível abrir a janela.", "Could not open the window.")); return; }
+    if (view !== now) { closeWindow(pop); return; }
+    moveTo(pop);
+    remember(now.chat);
+    // The channel can be open behind the reader. Leave this page free.
+    if (activeChat() === now.chat) putAway(now, true);
+  }
+  function putBack() {
+    const now = view, pop = now.pop;
+    if (!pop) return;
+    putAway(now);
+    moveTo(null);
+    remember("");
+    closeWindow(pop);
+    askWindow("chats").catch(() => {});
+  }
+  // Once for each time the page is loaded.
+  let broughtBack = false;
+  async function bringBack() {
+    if (broughtBack) return;
+    broughtBack = true;
+    let chat = "";
+    try { chat = root.sessionStorage.getItem(POP_KEY) || ""; } catch (_) {}
+    if (!chat || view && view.pop) return;
+    const pop = chats.has(chat) && !view ? await windowWithoutClick() : null;
+    log("own window back ok=" + !!pop);
+    if (pop && !view && chats.has(chat) && usable()) { openReader(chat, null, pop); return; }
+    if (pop) closeWindow(pop);
+    if (!view || !view.pop) remember("");
+  }
+
   function rowPicture(row) {
     const img = row && row.querySelector("img");
     return img && /^(?:https:|blob:|data:image\/)/.test(img.src) ? img.src : "";
@@ -1518,6 +1701,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     view.count = el("div", { class: "count", role: "status" });
     return el("header", {}, avatar, el("div", { class: "who" }, el("h1", { dir: "auto", text: name }), view.count),
       button("act small fold", L("Ver como conversa", "Chat view"), () => openNative(view.chat, view.story && view.story.id), icon("bubble", 18), el("span", { text: L("Ver conversa", "Chat view") })),
+      view.pop ? iconButton("dock", L("Voltar para a janela do WhatsApp", "Put back in the WhatsApp window"), putBack) : iconButton("pop", L("Abrir o leitor em outra janela", "Open the reader in its own window"), popOut),
       iconButton("more", L("Opções", "Options"), () => { if (Date.now() - view.menuClosed > 50) toggleMenu(); }));
   }
   function toggleMenu() {
@@ -1555,7 +1739,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
    * selection and an open dialog are left alone. */
   function redraw() {
     const now = view;
-    if (!now || doc.hidden || now.showing || !now.list || !now.list.isConnected || now.shape !== shape(now)) { render(); return; }
+    if (!now || asleep() || now.resume || now.showing || !now.list || !now.list.isConnected || now.shape !== shape(now)) { render(); return; }
     passed(now);
     const keep = anchor(now);
     fillList(now);
@@ -1661,8 +1845,12 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
   function render(jump) {
     const now = view;
     if (!now) return;
-    if (doc.hidden) { now.dirty = true; return; }
+    if (asleep()) { now.dirty = true; return; }
     now.dirty = false;
+    // Moved to another window: the place kept there counts, not this one.
+    const back = now.resume;
+    now.resume = null;
+    if (back) { jump = true; if (!now.story && !now.showing) now.scrollTop = back.top; }
     closeHere();
     if (!jump) passed(now);
     const wasList = now.scroll && !now.showing, keep = wasList && !jump && !now.story ? anchor(now) : null;
@@ -1677,9 +1865,9 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     now.frame.replaceChildren(header(), ...(now.story ? storyPage() : listPage()));
     now.frame.append(...[menu, veil].filter(Boolean));
     paintCounts();
-    if (now.story) { now.scroll.focus({ preventScroll: true }); return; }
+    if (now.story) { if (back) now.scroll.scrollTop = back.top; now.scroll.focus({ preventScroll: true }); return; }
     now.scroll.scrollTop = now.scrollTop;
-    restore(now, keep);
+    restore(now, keep || back && back.keep);
     paintFresh(now);
     if (veil) { now.focused = true; nearEnd(); return; }
     if (typing && now.search) { now.search.focus(); now.search.setSelectionRange(caret, caret); }
@@ -1687,7 +1875,11 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     now.focused = true;
     nearEnd();
   }
-  doc.addEventListener("visibilitychange", () => { if (!doc.hidden) { if (view && view.dirty) render(); if (view) clearCount(view.chat); if (chats.size) paintRows(); } });
+  function awake() {
+    if (view && !asleep()) { if (view.dirty) render(); clearCount(view.chat); }
+    if (!doc.hidden && chats.size) paintRows();
+  }
+  doc.addEventListener("visibilitychange", awake);
 
   function setFilter(filter) {
     Object.assign(view, { filter, story: null, scrollTop: 0, items: [], more: false, fresh: new Set() });
@@ -1880,11 +2072,11 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     if (item.link) {
       let site = item.link;
       try { site = new URL(item.link).hostname.replace(/^www\./, ""); } catch (_) {}
-      article.append(button("linkcard", "", () => root.open(item.link, "_blank", "noopener"), el("b", { dir: "auto", text: item.link_title || L("Abrir o link", "Open the link") }), el("small", { text: site })));
+      article.append(button("linkcard", "", () => home().open(item.link, "_blank", "noopener"), el("b", { dir: "auto", text: item.link_title || L("Abrir o link", "Open the link") }), el("small", { text: site })));
     }
     article.addEventListener("click", event => {
       const link = event.target.closest && event.target.closest("a[href]");
-      if (link) { event.preventDefault(); root.open(link.href, "_blank", "noopener"); }
+      if (link) { event.preventDefault(); home().open(link.href, "_blank", "noopener"); }
     });
   }
   function playable(box, item, tag) {
@@ -1897,7 +2089,10 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
         if (!box.isConnected) return;
         const url = URL.createObjectURL(blob);
         keepPicture("play " + item.id, url);
-        const player = el(tag, { controls: true, src: url });
+        // Made in the page that shows it: Safari's engine loads nothing for a hidden one.
+        const player = paper().createElement(tag);
+        player.controls = true;
+        player.src = url;
         box.replaceChildren(player);
         if (tag === "video") poppable(box, player, blob);
         player.play().catch(() => {});
@@ -1922,7 +2117,8 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
      * player is already paused. */
     let popped = false;
     const leave = () => {
-      if (doc.pictureInPictureElement) doc.exitPictureInPicture().catch(() => {});
+      const page = player.ownerDocument;
+      if (page.pictureInPictureElement) page.exitPictureInPicture().catch(() => {});
       else if (player.webkitPresentationMode === "picture-in-picture") player.webkitSetPresentationMode("inline");
     };
     player.addEventListener("webkitpresentationmodechanged", () => {
@@ -2435,7 +2631,8 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     view.here = null;
     if (focused && view.scroll) view.scroll.focus({ preventScroll: true });
   }
-  root.addEventListener("pointerdown", event => { if (view && view.here && !event.composedPath().includes(view.here)) closeHere(); }, true);
+  function awayFromHere(event) { if (view && view.here && !event.composedPath().includes(view.here)) closeHere(); }
+  root.addEventListener("pointerdown", awayFromHere, true);
   root.addEventListener("blur", closeHere);
 
   /* Opening a news chat clears WhatsApp's own count at once, as opening any
@@ -2454,7 +2651,9 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
       if (at !== epoch || !chats.has(chat)) return;
       let by = "command";
       try { await bounded(Promise.resolve(root.WPP.chat.markIsRead(chat)), 15000); } catch (_) {}
-      if (!await waitFor(() => !hasCount(chat), 1500) && at === epoch && isChannel(chat) && view && view.chat === chat) {
+      const cleared = await waitFor(() => !hasCount(chat), 1500), own = !!(view && view.pop);
+      // From its own window, only while nothing else is going on in this page.
+      if (!cleared && at === epoch && isChannel(chat) && view && view.chat === chat && !(own && (activeChat() || doc.hasFocus()))) {
         // Otherwise let WhatsApp open it behind the reader, which clears it.
         // A channel has no message box there that could take what is typed.
         by = "opening";
@@ -2462,7 +2661,8 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
         listClick = null;
         nativeWanted = chat;
         if (await openInWhatsApp(chat)) await waitFor(() => !hasCount(chat), 4000);
-        if (view && view.chat === chat && !view.picker && !view.finding) view.scroll.focus({ preventScroll: true });
+        if (own) { if (view && view.pop && activeChat() === chat) putAway(view, true); }
+        else if (view && view.chat === chat && !view.picker && !view.finding) view.scroll.focus({ preventScroll: true });
       }
       if (at === epoch) log("cleared count=" + !hasCount(chat) + " by=" + by + ", " + kindOf(chat));
     })().catch(() => {}).finally(() => { if (clearing.get(chat) === work) clearing.delete(chat); });
@@ -2502,13 +2702,13 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
   }
 
   async function writeClipboard(text) {
-    try { await root.navigator.clipboard.writeText(text); return true; } catch (_) {}
+    try { await home().navigator.clipboard.writeText(text); return true; } catch (_) {}
     const box = el("textarea", { style: "position:fixed;opacity:0" });
     box.value = text;
-    doc.body.append(box);
+    paper().body.append(box);
     box.select();
     let ok = false;
-    try { ok = doc.execCommand("copy"); } catch (_) {}
+    try { ok = paper().execCommand("copy"); } catch (_) {}
     box.remove();
     return ok;
   }
@@ -2596,7 +2796,7 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     if (onMac() && FILE_NAMES()[item.kind]) { emailFile(item); return; }
     // Windows hands the address over on a command line of about 2,000 characters.
     const mail = mailto(item, root.__WHATRUST_WINDOWS__ ? 1900 : 12000);
-    const open = () => root.open(mail.url, "_blank", "noopener");
+    const open = () => home().open(mail.url, "_blank", "noopener");
     if (!mail.cut) { open(); toast(L("Abrindo um rascunho no seu e-mail", "Opening a draft in your mail app")); return; }
     // Both need the click that asked for them, so neither waits for the other.
     const copied = writeClipboard(emailText(item));
@@ -2666,14 +2866,15 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     return "";
   }
   async function openNative(chat, message) {
-    closeReader();
+    const own = !!(view && view.pop);
+    if (own) askWindow("chats").catch(() => {}); else closeReader();
     nativeWanted = chat;
     const by = await openInWhatsApp(chat, message);
     if (by) { log("chat view by=" + by + ", " + kindOf(chat)); showPill(chat); return; }
     log("chat view failed, " + kindOf(chat));
     nativeWanted = "";
-    toast(L("Não foi possível abrir a conversa.", "Could not open the chat view."));
-    openReader(chat);
+    toast(L("Não foi possível abrir a conversa.", "Could not open the chat view."), null, 0, own);
+    if (!own) openReader(chat);
   }
   function pressRow(row) {
     if (!row) throw new Error("no row");
@@ -2703,18 +2904,19 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
   }
   function hidePill() { const pill = doc.getElementById(PILL_ID); if (pill) pill.remove(); }
 
-  let toastTimer = 0;
-  function hideToast() { clearTimeout(toastTimer); const old = doc.getElementById("__whatrust_news_toast"); if (old) old.remove(); }
-  function toast(message, undo, ms) {
+  let toastTimer = 0, toasted = null;
+  function hideToast() { clearTimeout(toastTimer); if (toasted) toasted.remove(); toasted = null; }
+  // `here` is for what was asked for in this page, not in the reader's window.
+  function toast(message, undo, ms, here) {
     hideToast();
-    const box = view ? view.host.getBoundingClientRect() : { left: 0, width: root.innerWidth };
-    const node = el("div", { id: "__whatrust_news_toast", role: "status", style: "position:fixed;z-index:100010;bottom:" + (24 + (ear ? ear.bar.offsetHeight : 0)) + "px;left:" + Math.round(box.left + box.width / 2) + "px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;min-height:44px;max-width:min(520px,calc(100vw - 32px));box-sizing:border-box;padding:8px 16px;border-radius:10px;background:#233138;color:#fff;font:14px/1.4 -apple-system,'Segoe UI',Roboto,sans-serif;box-shadow:0 4px 18px #0005" }, el("span", { text: message }));
+    const page = here ? doc : paper(), box = view && page === paper() ? view.host.getBoundingClientRect() : { left: 0, width: root.innerWidth };
+    const node = toasted = el("div", { id: "__whatrust_news_toast", role: "status", style: "position:fixed;z-index:100010;bottom:" + (24 + (ear ? ear.bar.offsetHeight : 0)) + "px;left:" + Math.round(box.left + box.width / 2) + "px;transform:translateX(-50%);display:flex;align-items:center;gap:12px;min-height:44px;max-width:min(520px,calc(100vw - 32px));box-sizing:border-box;padding:8px 16px;border-radius:10px;background:#233138;color:#fff;font:14px/1.4 -apple-system,'Segoe UI',Roboto,sans-serif;box-shadow:0 4px 18px #0005" }, el("span", { text: message }));
     if (undo) node.append(el("button", { type: "button", text: L("Desfazer", "Undo"), style: "border:0;background:none;color:#21c063;font:inherit;font-weight:700;cursor:pointer;padding:6px 8px", on: { click: () => { hideToast(); undo(); } } }));
-    doc.body.append(node);
+    page.body.append(node);
     toastTimer = setTimeout(hideToast, ms || (undo ? 7000 : 3000));
   }
 
-  root.addEventListener("keydown", event => {
+  function onKey(event) {
     if (photoView) {
       if (event.isComposing) return;
       // With Cmd or Ctrl only the zoom keys are taken, in place of the app's own.
@@ -2726,13 +2928,13 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     }
     if (!view || view.host.hidden || event.metaKey || event.ctrlKey || event.altKey || event.isComposing) return;
     if (view.picker || view.clip) return;
-    const focus = doc.activeElement;
+    const focus = paper().activeElement;
     if (focus && focus !== view.host && (focus.isContentEditable || /^(?:INPUT|TEXTAREA|SELECT)$/.test(focus.tagName))) return;
     const inner = view.host.shadowRoot.activeElement;
     // Letters typed in a menu of the player choose from it.
     if (inner && (inner === view.search || inner.tagName === "SELECT")) return;
     const key = event.key.length === 1 ? event.key.toLowerCase() : event.key, story = currentStory(), whole = readable(view);
-    if (key === "Escape") { if (view.here) closeHere(); else if (view.menu) toggleMenu(); else if (view.story) closeStory(); else closeReader(); }
+    if (key === "Escape") { if (view.here) closeHere(); else if (view.menu) toggleMenu(); else if (view.story) closeStory(); else if (!view.pop) closeReader(); else return; }
     else if (whole && (key === "j" || key === "k")) stepList(key === "j" ? 1 : -1);
     else if (key === "j") { if (story) step(1); else if (view.items[0]) openStory(view.items[0]); }
     else if (key === "k" && story) step(-1);
@@ -2741,7 +2943,8 @@ button{all:unset;box-sizing:border-box;width:40px;height:40px;border-radius:50%;
     else return;
     event.preventDefault();
     event.stopImmediatePropagation();
-  }, true);
+  }
+  root.addEventListener("keydown", event => { if (!view || !view.pop) onKey(event); }, true);
 
   const relang = root.__wrRelang;
   root.__wrRelang = function () {

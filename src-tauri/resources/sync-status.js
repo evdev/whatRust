@@ -656,7 +656,8 @@
     // What a reload would interrupt, as a fixed word for the log.
     function busyWith(now) {
       if (target.__whatrustLocked) return "lock";
-      if (now - lastInput < RECONNECT_QUIET_MS) return "input";
+      // The news reader's own window keeps the time of what is done there.
+      if (now - Math.max(lastInput, Number(target.__wrNewsInput) || 0) < RECONNECT_QUIET_MS) return "input";
       streams = streams.filter(function (stream) {
         return stream && stream.getTracks && stream.getTracks().some(function (track) { return track.readyState === "live"; });
       });

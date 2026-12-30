@@ -70,6 +70,12 @@ window.__TAURI__ = { core: { invoke: async (command, args) => {
     if (args.length === 4 + size) { calls.mail.push(head.url); return "text"; }
     calls.files.push({ ...head, size: args.length - 4 - size }); return mailApp;
   }
+  if (command === "news_popout") {
+    own.actions.push(args.action);
+    if (args.action === "open") { const was = own.blocked; own.blocked = false; window.__wrNewsPopoutRetry(); own.blocked = was; }
+    if (args.action === "close" && args.id === own.id) closeOwn();
+    return;
+  }
   if (command === "media_interruption_event") { calls.interrupt.push(args.event); return; }
   if (command === "news_listen") {
     if (args.save) speech.prefs = structuredClone(args.save);
@@ -119,7 +125,21 @@ window.__TAURI__ = { core: { invoke: async (command, args) => {
   await wait(delayReply(request));
   return reply;
 } } };
-window.open = url => { calls.mail.push(url); };
+// The reader's own window: a frame stands in for it, opened and closed as window.rs does.
+const own = { frame: null, blocked: false, opened: 0, actions: [], width: 860 };
+const ownDoc = () => own.frame && own.frame.contentDocument, ownUi = () => { const node = ownDoc() && ownDoc().getElementById("__whatrust_news"); return node && node.shadowRoot; };
+function closeOwn() { const id = own.id; if (!own.frame) return; own.frame.remove(); own.frame = null; window.__wrNewsPopoutClosed(id); }
+window.open = url => {
+  if (!url.startsWith("about:blank#whatrust-news-popout-")) { calls.mail.push(url); return; }
+  if (own.blocked || own.frame) return null;
+  own.opened++; own.id = url.slice(-32); own.frame = document.createElement("iframe");
+  own.frame.style.cssText = "position:fixed;left:0;top:0;border:0;z-index:99999;height:700px;width:" + own.width + "px"; document.body.append(own.frame);
+  const inner = own.frame.contentWindow; inner.open = link => { calls.mail.push(link); };
+  Object.defineProperty(inner.navigator, "clipboard", { value: { writeText: async text => { calls.copied.push(text); } } });
+  // Headless Chrome under virtual time can stop drawing frames, and then its own observer never reports.
+  inner.IntersectionObserver = class { constructor(run) { this.run = run; this.on = new Set(); } observe(node) { this.on.add(node); setTimeout(() => { if (this.on.has(node)) this.run([{ target: node, isIntersecting: node.ownerDocument === inner.document && node.isConnected }]); }, 20); } unobserve(node) { this.on.delete(node); } disconnect() { this.on.clear(); } };
+  return inner;
+};
 Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { calls.copied.push(text); } } });
 drawRows();
 const wait = (ms = 60) => new Promise(done => setTimeout(done, ms));

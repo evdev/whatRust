@@ -198,6 +198,8 @@
     panel: togglePanel,
     masksNotifications: masksNotifications,
     onActivity: onActivity,
+    // For the news reader's own window, which follows the same attributes.
+    css: css,
     videoPopoutCss: function () {
       if (!cfg.on) return "";
       var idle = cfg.idle.on && document.documentElement.getAttribute("data-wr-idle") === "on";

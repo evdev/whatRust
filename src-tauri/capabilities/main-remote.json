@@ -24,6 +24,7 @@
     "allow-gap-recovery-report",
     "allow-close-video-popout",
     "allow-open-video-popout",
+    "allow-news-popout",
     "allow-media-interruption-event",
     "allow-zoom-step",
     "allow-paste-clipboard",
