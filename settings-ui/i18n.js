@@ -15,7 +15,7 @@
     "Transcribe with": "Transcrever com",
     "This computer": "Este computador",
     "Audio stays on this computer.": "O áudio fica neste computador.",
-    "The audio of voice notes and videos is sent to {0}.": "O áudio das notas de voz e dos vídeos é enviado para {0}.",
+    "New voice notes are sent to {0}. Older ones and videos are sent when you press Transcribe.": "As novas notas de voz são enviadas para {0}. As mais antigas e os vídeos são enviados quando você pressiona Transcrever.",
     "Shows the transcript under each voice note.": "Mostra a transcrição embaixo de cada nota de voz.",
     "Shows a button on each video.": "Mostra um botão em cada vídeo.",
     "Cloud transcription model": "Modelo de transcrição na nuvem",

@@ -967,6 +967,84 @@ await settle();
 for (let n = 0; n < 20 && sendTimers.length; n++) { sendTimers.shift().fn(); await settle(); }
 assert(sending.__whatrustAudioSmoke.view(neverUploads).status === "error" && sendDownloads[neverUploads] === 8, "a note that never becomes readable stops retrying and shows the error");
 
+// Switching to a cloud service sends only what arrives afterwards. Older notes
+// and notes that already failed wait for a press.
+const cloudListeners = {}, cloudSent = [], cloudDownloads = [];
+const switchedAt = 1_800_000_000_500;
+const cloudStored = {};
+let holdDownload = null;
+const cloudLive = {
+  location: { origin: "https://web.whatsapp.com" },
+  __WHATRUST_AUDIO_SMOKE: true,
+  WPP: { isReady: true, on: (event, fn) => { cloudListeners[event] = fn; }, chat: {
+    getMessageById: async (id) => ({ id, type: "ptt", t: 1_700_000_000 }),
+    downloadMedia: async (id) => {
+      cloudDownloads.push(id);
+      if (holdDownload) await holdDownload;
+      return new Blob(["audio"]);
+    },
+  } },
+  __TAURI__: { core: { invoke: async (cmd, args) => {
+    if (cmd === "voice_prefs") return { enabled: true, cloud_since: switchedAt };
+    if (cmd === "voice_lookup") return cloudStored[args.id] ? { ...cloudStored[args.id], id: args.id } : { id: args.id, status: "missing" };
+    if (cmd === "voice_transcript_text") return null;
+    if (cmd === "summarize_voice") return { summary: "point" };
+    if (cmd === "transcribe_voice") {
+      const length = args[0] * 256 + args[1];
+      const id = new TextDecoder().decode(args.slice(2, 2 + length));
+      cloudSent.push(id);
+      return { id, status: "ready", text: "words" };
+    }
+  } } },
+  setInterval: () => 1, clearInterval() {}, setTimeout: (fn, ms) => { if (ms === 500) setImmediate(fn); return 1; }, clearTimeout() {},
+  Blob, Uint8Array, TextEncoder, Promise,
+};
+cloudLive.window = cloudLive;
+runInNewContext(source, cloudLive);
+await settle();
+const cloudView = (id) => cloudLive.__whatrustAudioSmoke.view(id);
+const cloudNote = async (name, t) => {
+  const id = "false_321@c.us_" + name;
+  cloudListeners["chat.new_message"]({ id, type: "ptt", t });
+  await settle();
+  return id;
+};
+const backlogNote = await cloudNote("BACKLOG", 1_799_999_999);
+assert(cloudView(backlogNote).status === "offer" && !cloudDownloads.includes(backlogNote), "a note from before the switch is offered, not downloaded or sent");
+const undatedNote = await cloudNote("UNDATED");
+assert(cloudView(undatedNote).status === "offer", "a note with no known time is not sent on its own");
+const freshNote = await cloudNote("FRESH", 1_800_000_000);
+assert(cloudView(freshNote).text === "words", "a note from the second of the switch onward is sent");
+const offerHost = new El("div");
+api.renderBox(offerHost, { id: backlogNote, status: "offer" }, {});
+let offerPressed = "";
+globalThis.__whatrustVoiceRetry = (id) => { offerPressed = id; };
+offerHost.querySelector("[data-wr-voice]").children[0].listeners.click.forEach(fn => fn({ stopPropagation() {} }));
+assert(offerPressed === backlogNote, "the button on an older voice note asks for that note");
+cloudLive.__whatrustVoiceRetry(backlogNote);
+await settle();
+assert(cloudView(backlogNote).text === "words", "pressing Transcribe sends the older note");
+cloudStored["false_321@c.us_FAILED"] = { status: "error", notice: "fluidvoice_down" };
+const failedNote = await cloudNote("FAILED", 1_800_000_100);
+assert(cloudView(failedNote).status === "error" && !cloudSent.includes(failedNote), "a saved failure is shown and not sent again");
+cloudLive.__whatrustVoiceRetry(failedNote);
+await settle();
+assert(cloudSent.filter(id => id === failedNote).length === 1, "Try again sends a saved failure once");
+const translatedNote = await cloudNote("TRANSLATE", 1_700_000_000);
+assert(await cloudLive.__whatrustVoiceTranscript(translatedNote) === "words", "translating an older note sends it");
+const summarizedNote = await cloudNote("SUMMARIZE", 1_700_000_000);
+assert(await cloudLive.__whatrustVoiceSummarize(summarizedNote) === "point", "summarizing an older note sends it");
+// Notes waiting for the local service must not follow the switch to the cloud.
+cloudLive.__whatrustVoicePrefs({ enabled: true, cloud_since: 0 });
+let releaseDownload;
+holdDownload = new Promise(resolve => { releaseDownload = resolve; });
+const waitingNote = await cloudNote("WAITING", 1_700_000_000);
+assert(cloudDownloads.includes(waitingNote), "a local service still transcribes older notes by itself");
+cloudLive.__whatrustVoicePrefs({ enabled: true, cloud_since: switchedAt });
+releaseDownload();
+await settle();
+assert(!cloudSent.includes(waitingNote), "a note waiting for the local service is not sent to the cloud after the switch");
+
 if (failures) {
   console.error(`\n${failures} failed`);
   process.exit(1);

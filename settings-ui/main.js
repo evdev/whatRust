@@ -1690,7 +1690,7 @@ function showTranscribeBackend() {
   show("transcription_model_choice_row", !cloud && hostCohere && !hostGeniex);
   show("transcription_repair_row", !cloud && hostCohere);
   document.getElementById("transcribe_backend_hint").textContent = cloud
-    ? t("The audio of voice notes and videos is sent to {0}.", [TRANSCRIBE_NAMES[backend]])
+    ? t("New voice notes are sent to {0}. Older ones and videos are sent when you press Transcribe.", [TRANSCRIBE_NAMES[backend]])
     : "Audio stays on this computer.";
   const [voice, video] = cloud
     ? ["Shows the transcript under each voice note.", "Shows a button on each video."]

@@ -88,6 +88,9 @@ pub struct Settings {
     /// Where audio is transcribed: `local`, or a provider in [`crate::cloud_asr`].
     /// Local until the user picks a provider, since a provider receives the audio.
     pub transcribe_backend: String,
+    /// When voice notes started going to a provider, or 0. Set on save, never by
+    /// the form. Older voice notes are sent only when the user asks.
+    pub transcribe_cloud_since_ms: u64,
     pub transcribe_model_openrouter: String,
     pub transcribe_model_openai: String,
     pub transcribe_model_gemini: String,
@@ -261,6 +264,7 @@ impl Default for Settings {
             voice_transcribe: true,
             video_transcribe: false,
             transcribe_backend: crate::cloud_asr::LOCAL.into(),
+            transcribe_cloud_since_ms: 0,
             transcribe_model_openrouter: crate::cloud_asr::DEFAULT_OPENROUTER.into(),
             transcribe_model_openai: crate::cloud_asr::DEFAULT_OPENAI.into(),
             transcribe_model_gemini: crate::cloud_asr::DEFAULT_GEMINI.into(),
@@ -1219,11 +1223,28 @@ pub fn preserve_chat_summary_consent(incoming: &mut Settings, stored: &Settings)
         .clone_from(&stored.chat_summary_consent_provider);
 }
 
+/// Keep the time voice notes started going to a provider, or record it when this
+/// save starts that. Changing from one provider to another keeps the time.
+fn stamp_cloud_start(incoming: &mut Settings, stored: &Settings) {
+    let sends =
+        |s: &Settings| s.voice_transcribe && s.transcribe_backend != crate::cloud_asr::LOCAL;
+    incoming.transcribe_cloud_since_ms = if !sends(incoming) {
+        0
+    } else if sends(stored) && stored.transcribe_cloud_since_ms > 0 {
+        stored.transcribe_cloud_since_ms
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |since| since.as_millis() as u64)
+    };
+}
+
 fn save_preserving_consent(path: &std::path::Path, incoming: &Settings) -> std::io::Result<()> {
     let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
     let stored = read_for_update(path)?;
     let mut updated = incoming.clone();
     preserve_chat_summary_consent(&mut updated, &stored);
+    stamp_cloud_start(&mut updated, &stored);
     crate::jsonfile::save(path, &updated)
 }
 
@@ -1248,6 +1269,7 @@ pub(crate) fn restore_transaction_at<R>(
     let mut save = |incoming: &Settings| {
         let mut updated = incoming.clone();
         preserve_chat_summary_consent(&mut updated, &current);
+        stamp_cloud_start(&mut updated, &current);
         crate::jsonfile::save(path, &updated).map_err(|error| error.to_string())?;
         cancel_media = !updated.pause_external_media;
         Ok(())
@@ -1282,6 +1304,7 @@ fn save_form_at(
     let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
     let stored = read_for_update(path)?;
     preserve_chat_summary_consent(incoming, &stored);
+    stamp_cloud_start(incoming, &stored);
     // The icon is controlled by its picker/reset commands, never by the form.
     incoming.custom_icon = stored.custom_icon;
     if let Some(accounts) = incoming.mention_accounts.as_mut() {
@@ -1603,6 +1626,7 @@ mod tests {
         assert!(!settings.auto_update_check);
         assert!(!settings.auto_update_install);
     }
+    use super::stamp_cloud_start;
     use super::{
         legacy_mention_prefs, mention_alert_plan, resolved_sound_file, sanitize_zoom, step_zoom,
         MentionAccountPrefs, MentionAlertPlan, MentionMatch, Settings, ZoomAction,
@@ -2378,6 +2402,37 @@ mod tests {
         assert_eq!(s.transcribe_model(), "cohere/transcribe-2");
         let s: Settings = serde_json::from_str(r#"{"transcribe_backend":"nope"}"#).unwrap();
         assert_eq!(s.sanitized().transcribe_backend, "local");
+    }
+
+    #[test]
+    fn the_start_of_cloud_transcription_is_recorded_once() {
+        let mut local = Settings::default();
+        stamp_cloud_start(&mut local, &Settings::default());
+        assert_eq!(local.transcribe_cloud_since_ms, 0);
+        let mut cloud = Settings {
+            transcribe_backend: "openrouter".into(),
+            ..Settings::default()
+        };
+        stamp_cloud_start(&mut cloud, &local);
+        assert!(cloud.transcribe_cloud_since_ms > 1_600_000_000_000);
+        cloud.transcribe_cloud_since_ms = 5;
+        // The form cannot move it, and another provider keeps it.
+        let mut other = Settings {
+            transcribe_backend: "gemini".into(),
+            transcribe_cloud_since_ms: 1,
+            ..Settings::default()
+        };
+        stamp_cloud_start(&mut other, &cloud);
+        assert_eq!(other.transcribe_cloud_since_ms, 5);
+        // Voice notes that came while transcription was off are older ones too.
+        let mut off = Settings {
+            voice_transcribe: false,
+            ..other.clone()
+        };
+        stamp_cloud_start(&mut off, &other);
+        assert_eq!(off.transcribe_cloud_since_ms, 0);
+        stamp_cloud_start(&mut other, &off);
+        assert!(other.transcribe_cloud_since_ms > 5);
     }
 
     #[test]

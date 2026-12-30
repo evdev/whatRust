@@ -131,6 +131,9 @@ pub struct VoicePrefs {
     /// Whether the page should turn a video into WAV. Not every cloud
     /// provider takes the M4A that is otherwise cut out of it here.
     pub video_wav: bool,
+    /// When audio started going to a cloud service, or 0 while it stays local.
+    /// The page sends older voice notes only when asked.
+    pub cloud_since: u64,
     pub video: bool,
     pub translate: bool,
     pub replace_original: bool,
@@ -192,6 +195,7 @@ fn prefs_for(app: &AppHandle, settings: &Settings) -> VoicePrefs {
             && TextBackend::load(app, settings).is_ok(),
         geniex: cfg!(windows),
         video_wav: settings.transcribe_backend != crate::cloud_asr::LOCAL,
+        cloud_since: settings.transcribe_cloud_since_ms,
         video: settings.video_transcribe && crate::lock::is_unlocked(app),
         translate: settings.translate_enabled,
         replace_original: settings.translate_replace_original,
@@ -1509,6 +1513,15 @@ fn loading(id: String) -> VoiceView {
     }
 }
 
+/// The last attempt failed. The page shows why and waits for Try again.
+fn failed(id: String, code: String) -> VoiceView {
+    VoiceView {
+        status: "error".into(),
+        notice: Some(code),
+        ..loading(id)
+    }
+}
+
 fn transcription_failure(
     dir: &Path,
     account: &str,
@@ -1517,7 +1530,7 @@ fn transcription_failure(
     code: &str,
 ) -> Result<VoiceView, String> {
     // A newer claim may have taken over; never remove that replacement.
-    if !transcript_store::release(dir, account, &id, generation).unwrap_or(false) {
+    if !transcript_store::fail(dir, account, &id, generation, code).unwrap_or(false) {
         return Ok(loading(id));
     }
     Err(code.into())
@@ -1584,6 +1597,9 @@ async fn lookup_stored(app: &AppHandle, account: &str, id: String) -> Result<Voi
     let Some(note) = transcript_store::read(&dir, account, &id)? else {
         return Ok(missing(id));
     };
+    if note.state == transcript_store::FAILED {
+        return Ok(failed(id, note.text));
+    }
     if note.state != "ready" {
         // A crashed transcription leaves a running row. Let the page start
         // again once the claim is older than a FluidVoice call.

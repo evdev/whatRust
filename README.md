@@ -90,7 +90,7 @@ Needs Attention uses available voice transcripts to find items and to check whet
 - **Windows ARM64:** Use the configured local Cohere Transcribe 2 bundle, or use **GenieX CLI** with **Qwen3-ASR 0.6B Q8** from Transcription settings. The GenieX setup requires a supported Snapdragon NPU and about 1.1 GiB for the model.
 - **Other builds that use FluidVoice:** Run FluidVoice with its local API enabled. The default port is `47733`.
 
-To use a cloud service instead, choose it under **Transcribe with**. The audio of voice notes and videos is then sent to that provider, and recordings longer than four minutes are sent in parts. **Test connection** sends a short built-in recording.
+To use a cloud service instead, choose it under **Transcribe with**. Voice notes that arrive from then on are sent to that provider. Older ones show a **Transcribe** button and, like videos, are sent only when you press it. Recordings longer than four minutes are sent in parts. **Test connection** sends a short built-in recording.
 
 | Service | Models | Key or sign-in |
 | --- | --- | --- |

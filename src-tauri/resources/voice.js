@@ -744,7 +744,9 @@
 
     if (view.status === "offer") {
       addButton(L("Transcrever", "Transcribe"), function () {
-        if (typeof root.__whatrustVideoTranscribe === "function") root.__whatrustVideoTranscribe(view.id);
+        if (view.media !== "video") {
+          if (typeof root.__whatrustVoiceRetry === "function") root.__whatrustVoiceRetry(view.id);
+        } else if (typeof root.__whatrustVideoTranscribe === "function") root.__whatrustVideoTranscribe(view.id);
       });
       return box;
     }
@@ -1267,6 +1269,7 @@
   root.__whatrustVoiceRetry = function (id) {
     syncVoiceScope();
     id = resolveVoiceId(id);
+    if (!(known[id] && known[id].media === "video" ? prefs.video : prefs.enabled)) return;
     delete retryToken[id];
     delete retryCount[id];
     var view = known[id];
@@ -1333,6 +1336,11 @@
         function waitForTranscript() {
           if (!sameVoiceScope(scope)) { reject(new Error("account_unavailable")); return; }
           var view = known[id];
+          if (view && view.status === "offer" && view.media !== "video") {
+            // The user asked for this note, so an older one may be sent too.
+            root.__whatrustVoiceRetry(id);
+            view = known[id];
+          }
           if (view && (view.status === "error" || view.skip)) {
             reject(new Error(view.notice || "no_transcript"));
           } else if (view && view.status === "ready") {
@@ -1364,10 +1372,18 @@
       queue.forget(id);
     }
     var started = Date.now();
+    var asked = false;
     var request = new Promise(function (resolve, reject) {
       function waitForTranscript() {
         if (!sameVoiceScope(scope)) { reject(new Error("account_unavailable")); return; }
         var view = known[id];
+        // The user asked for this note, so an older one, or one whose failure
+        // was saved, is sent once.
+        if (view && !asked && view.media !== "video" && (view.status === "offer" || view.stored)) {
+          asked = true;
+          root.__whatrustVoiceRetry(id);
+          view = known[id];
+        }
         if (view && (view.status === "error" || view.skip)) {
           reject(new Error(view.notice || "no_transcript"));
           return;
@@ -1442,6 +1458,12 @@
       watchLoading(id);
       return;
     }
+    if (looked.status === "error") {
+      looked.media = "video";
+      known[id] = looked;
+      paint(id);
+      return;
+    }
     if (looked.status === "missing") {
       known[id] = { id: id, status: "offer", media: "video", bytes: bytes || 0 };
       paint(id);
@@ -1497,8 +1519,23 @@
         watchLoading(id);
         return;
       }
+      if (looked.status === "error") {
+        // The last attempt failed. Only Try again sends it.
+        times[id] = at;
+        looked.stored = true;
+        known[id] = looked;
+        paint(id);
+        return;
+      }
       if (looked.status === "missing") {
         times[id] = at;
+        // Turning on a cloud service must not upload the voice notes that
+        // were already there. WhatsApp's time is in whole seconds.
+        if (prefs.cloud_since && at < Math.floor(prefs.cloud_since / 1000) * 1000) {
+          known[id] = { id: id, status: "offer" };
+          paint(id);
+          return;
+        }
         // A previous attempt can still be marked done: the row was missing
         // after a crash, or another caller owned it and then dropped it.
         known[id] = { id: id, status: "loading" };
@@ -1810,6 +1847,7 @@
         && !!next.replace_original !== !!prefs.replace_original
         && !!next.enabled === prefs.enabled && !!next.video === prefs.video
         && !!next.translate === prefs.translate && (next.translation_key || "") === (prefs.translation_key || "")
+        && (next.cloud_since || 0) === (prefs.cloud_since || 0)
         && !!next.geniex === !!prefs.geniex && !!next.video_wav === !!prefs.video_wav && (next.target || "English") === prefs.target) {
       prefs.replace_original = !!next.replace_original;
       return;
@@ -1817,6 +1855,19 @@
     prefsReady = true;
     released.length = 0;
     if (next && typeof next === "object") {
+      if ((next.cloud_since || 0) !== (prefs.cloud_since || 0)) {
+        // Work that was waiting for the previous service is looked at again.
+        voiceEpoch++;
+        videoEpoch++;
+        Object.keys(retryToken).forEach(function (id) {
+          if (known[id] && known[id].status === "loading") delete known[id];
+        });
+        retryToken = Object.create(null);
+        retryCount = Object.create(null);
+        Object.keys(known).forEach(function (id) {
+          if (known[id] && known[id].status === "offer" && known[id].media !== "video") delete known[id];
+        });
+      }
       if (!!next.enabled !== prefs.enabled || !!next.geniex !== !!prefs.geniex) voiceEpoch++;
       if (!!next.video !== prefs.video || !!next.geniex !== !!prefs.geniex) videoEpoch++;
       prefs = {
@@ -1827,6 +1878,7 @@
         translation_key: next.translation_key || "",
         geniex: !!next.geniex,
         video_wav: !!next.video_wav,
+        cloud_since: Number(next.cloud_since) || 0,
         target: next.target || "English",
       };
     }

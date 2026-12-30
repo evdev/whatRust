@@ -99,6 +99,9 @@ CREATE TABLE IF NOT EXISTS message_edit (
 );
 ";
 
+/// State of a note whose last transcription failed. See [`fail`].
+pub const FAILED: &str = "failed";
+
 #[derive(Clone, Debug)]
 pub struct Note {
     pub token: String,
@@ -830,6 +833,20 @@ fn claim_in(conn: &Connection, seed: &NewNote, now: u64, stale_ms: u64) -> Resul
         }
         return Ok(Claim::Ready(Box::new(note)));
     }
+    if note.state == FAILED {
+        let updated = conn
+            .execute(
+                "UPDATE note SET state = 'running', text = '', claimed_ms = ?1
+                 WHERE storage_key = ?2 AND state = ?3",
+                params![now, note.id, FAILED],
+            )
+            .map_err(|err| err.to_string())?;
+        return Ok(if updated == 1 {
+            Claim::Owned(now)
+        } else {
+            Claim::Busy
+        });
+    }
     if now.saturating_sub(note.claimed_ms) >= stale_ms {
         let updated = conn
             .execute(
@@ -897,7 +914,16 @@ pub fn refresh_claim(
     Ok((updated == 1).then_some(now))
 }
 
-pub fn release(dir: &Path, account: &str, id: &str, generation: u64) -> Result<bool, String> {
+/// End a claim that failed. The row stays, with the error code as its text, so
+/// the note is not sent again until the user asks. Anything that reads
+/// transcripts only looks at `ready` rows.
+pub fn fail(
+    dir: &Path,
+    account: &str,
+    id: &str,
+    generation: u64,
+    code: &str,
+) -> Result<bool, String> {
     let path = db_path(dir, account)?;
     if !path.exists() {
         return Ok(false);
@@ -908,8 +934,9 @@ pub fn release(dir: &Path, account: &str, id: &str, generation: u64) -> Result<b
     };
     let updated = conn
         .execute(
-            "DELETE FROM note WHERE storage_key = ?1 AND state = 'running' AND claimed_ms = ?2",
-            params![note.id, generation],
+            "UPDATE note SET state = ?1, text = ?2
+             WHERE storage_key = ?3 AND state = 'running' AND claimed_ms = ?4",
+            params![FAILED, code, note.id, generation],
         )
         .map_err(|err| err.to_string())?;
     Ok(updated == 1)
@@ -2795,6 +2822,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_note_keeps_its_error_until_it_is_tried_again() {
+        let dir = scratch();
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let Claim::Owned(first) = claim(&dir, "default", &seed(id, 1), 1_000, 180_000).unwrap()
+        else {
+            panic!("first claim");
+        };
+        assert!(fail(&dir, "default", id, first, "fluidvoice_down").unwrap());
+        // A restart only clears work that was cut off.
+        recover_interrupted(&dir).unwrap();
+        let note = read(&dir, "default", id).unwrap().unwrap();
+        assert_eq!(
+            (note.state.as_str(), note.text.as_str()),
+            (FAILED, "fluidvoice_down")
+        );
+        assert!(by_chats(&dir, "default", &["1555@c.us".into()])
+            .unwrap()
+            .is_empty());
+        assert!(search(&dir, "default", "fluidvoice")
+            .unwrap()
+            .hits
+            .is_empty());
+        let Claim::Owned(second) = claim(&dir, "default", &seed(id, 1), 1_001, 180_000).unwrap()
+        else {
+            panic!("a retry takes the note at once");
+        };
+        assert!(load(&dir, "default", id).unwrap().unwrap().text.is_empty());
+        assert!(finish(&dir, "default", id, "words", 1, 1_002, second).unwrap());
+        assert_eq!(load(&dir, "default", id).unwrap().unwrap().text, "words");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_late_failure_does_not_drop_the_replacement_claim() {
         let dir = scratch();
         let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
@@ -2807,7 +2867,7 @@ mod tests {
         else {
             panic!("second claim");
         };
-        assert!(!release(&dir, "default", id, first).unwrap());
+        assert!(!fail(&dir, "default", id, first, "cloud_down").unwrap());
         assert!(!finish(&dir, "default", id, "stale", 1, 9, first).unwrap());
         let note = load(&dir, "default", id).unwrap().unwrap();
         assert_eq!(note.state, "running");
