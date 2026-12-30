@@ -168,6 +168,8 @@ select option { background: var(--bg); color: var(--fg); }
 
 .back-button span { font-size:14px;color:inherit; }
 
+#transcribe_key_row { flex-wrap: wrap; }
+#transcribe_key { width: min(240px, 100%); min-width: 0; }
 .row select { max-width:min(280px,100%);text-overflow:ellipsis;white-space:nowrap;overflow:hidden; }
 .model-choice { width: min(280px, 100%); }
 /* Leave room for readable labels even when the sidebar narrows this pane. */

@@ -1180,11 +1180,18 @@ window.addEventListener("DOMContentLoaded", () => {
   });
   document.getElementById("transcribe_custom").addEventListener("input", resetTranscribeStatus);
   document.getElementById("test_transcribe").addEventListener("click", testTranscribe);
-  // The OpenAI key is saved in the Needs Attention section.
+  document.getElementById("save_transcribe_key").addEventListener("click", saveTranscribeKey);
+  document.getElementById("transcribe_key").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") saveTranscribeKey();
+  });
+  // The OpenAI key can also be saved in the Needs Attention section.
   window.addEventListener("whatrust-attention-settings-saved", () => {
     invoke("get_settings").then((s) => {
       openaiKey = !!s.ai_key_openai;
-      if (transcribeShown === "openai") resetTranscribeStatus();
+      if (transcribeShown === "openai") {
+        resetTranscribeStatus();
+        showTranscribeKey();
+      }
     }).catch(() => {});
   });
   document.getElementById("setup_transcription").addEventListener("click", () => setupTranscription(false));
@@ -1589,8 +1596,9 @@ function paintKeyPreviews() {
 
 function updateSavedKey(provider, report) {
   keyFlags[provider] = !!report.stored;
-  if (TRANSCRIBE_MODELS[transcribeShown]) resetTranscribeStatus();
   keyPreviews[provider] = report.key_preview || null;
+  if (TRANSCRIBE_MODELS[transcribeShown]) resetTranscribeStatus();
+  if (transcribeShown === provider) showTranscribeKey();
   paintKeyPreviews();
   window.dispatchEvent(new CustomEvent("whatrust-ai-key-changed", {
     detail: { provider, preview: keyPreviews[provider] },
@@ -1666,11 +1674,70 @@ function commitTranscribeModel() {
 function resetTranscribeStatus() {
   transcribeCheck += 1;
   const backend = document.getElementById("transcribe_backend").value;
-  const keyed = { openrouter: keyFlags.openrouter, gemini: keyFlags.gemini, openai: openaiKey }[backend];
+  const keyed = transcribeKeySaved(backend);
   document.getElementById("test_transcribe").disabled = false;
   document.getElementById("transcribe_status").textContent = keyed !== false ? "Not checked yet."
-    : backend === "openai" ? "Save an OpenAI API key under Needs Attention first."
-    : t("Save a key first: choose {0} under AI provider below.", [backend === "gemini" ? "Gemini API" : "OpenRouter API"]);
+    : "Save an API key above first.";
+}
+
+// Undefined for a service that needs no key.
+function transcribeKeySaved(backend) {
+  return { openrouter: keyFlags.openrouter, gemini: keyFlags.gemini, openai: openaiKey }[backend];
+}
+
+function showTranscribeKey(text, tone) {
+  const state = document.getElementById("transcribe_key_state");
+  state.textContent = text
+    || (transcribeKeySaved(transcribeShown) ? "Key saved on this computer." : "No key saved.");
+  state.className = "row-subtitle" + (tone && tone !== "ok" ? " key-status " + tone : "");
+  document.getElementById("transcribe_key").placeholder = keyPreviews[transcribeShown] || "";
+}
+
+// The same saved keys as under AI provider and Needs Attention.
+async function saveTranscribeKey() {
+  const backend = transcribeShown;
+  const input = document.getElementById("transcribe_key");
+  const button = document.getElementById("save_transcribe_key");
+  const key = input.value.trim();
+  if (!key) {
+    showTranscribeKey("Enter the API key.", "warn");
+    return;
+  }
+  button.disabled = true;
+  showTranscribeKey("Checking the key…");
+  let text = "Key saved. Press Test connection to check it.";
+  let tone = "ok";
+  let saved = true;
+  try {
+    if (backend === "openai") {
+      await invoke("attention_set_key", { provider: "openai", key });
+      openaiKey = true;
+      if (transcribeShown === backend) resetTranscribeStatus();
+    } else {
+      const result = await invoke("set_ai_key", { provider: backend, key, remove: false });
+      saved = result.accepted;
+      if (saved && usesModelList(backend)) {
+        modelCatalogs[backend] = Array.isArray(result.models) ? result.models : [];
+      }
+      updateSavedKey(backend, result);
+      if (!shownCli && shownProvider === backend) {
+        refreshKeyState();
+        syncModelControls();
+      }
+      text = result.detail || text;
+      tone = result.tone;
+    }
+  } catch (e) {
+    saved = false;
+    text = backend === "openai" ? "Could not save the key." : errorText(e);
+    tone = "bad";
+  } finally {
+    button.disabled = false;
+  }
+  // The user may have picked another service while the key was checked.
+  if (transcribeShown !== backend) return;
+  if (saved && input.value.trim() === key) input.value = "";
+  showTranscribeKey(text, tone);
 }
 
 function showTranscribeBackend() {
@@ -1681,6 +1748,9 @@ function showTranscribeBackend() {
   const show = (id, shown) => { document.getElementById(id).hidden = !shown; };
   show("transcribe_model_row", cloud);
   show("transcribe_test_row", cloud);
+  show("transcribe_key_row", cloud && backend !== "antigravity_cli");
+  document.getElementById("transcribe_key").value = "";
+  showTranscribeKey();
   show("fluidvoice_status_row", !cloud);
   show("fluidvoice_install_row", !cloud && hostPlatform === "windows" && !hostGeniex && !hostCohere);
   show("fluidvoice_port_row", !cloud && !hostGeniex && !hostCohere);

@@ -90,13 +90,13 @@ Needs Attention uses available voice transcripts to find items and to check whet
 - **Windows ARM64:** Use the configured local Cohere Transcribe 2 bundle, or use **GenieX CLI** with **Qwen3-ASR 0.6B Q8** from Transcription settings. The GenieX setup requires a supported Snapdragon NPU and about 1.1 GiB for the model.
 - **Other builds that use FluidVoice:** Run FluidVoice with its local API enabled. The default port is `47733`.
 
-To use a cloud service instead, choose it under **Transcribe with**. Voice notes that arrive from then on are sent to that provider. Older ones show a **Transcribe** button and, like videos, are sent only when you press it. If a cloud service fails on a voice note, the note waits for **Try again**. Local transcription tries it again by itself, and stops once the note has failed twice. Recordings longer than four minutes are sent in parts. **Test connection** sends a short built-in recording.
+To use a cloud service instead, choose it under **Transcribe with**. Voice notes that arrive from then on are sent to that provider. Older ones show a **Transcribe** button and, like videos, are sent only when you press it. If a cloud service fails on a voice note, the note waits for **Try again**. Local transcription tries it again by itself, and stops once the note has failed twice. Recordings longer than four minutes are sent in parts. Save the API key in the field that appears there. **Test connection** sends a short built-in recording.
 
 | Service | Models | Key or sign-in |
 | --- | --- | --- |
-| OpenRouter API | Qwen ASR 3.1 Flash, Cohere Transcribe 2, Cohere Transcribe 2 Nano, or any [transcription model ID](https://openrouter.ai/collections/speech-to-text-models) | The OpenRouter key saved under **AI provider** |
-| OpenAI API | GPT Transcribe | The OpenAI key saved under **Needs Attention** |
-| Gemini API | Gemini 3.5 Flash-Lite | The Gemini key saved under **AI provider** |
+| OpenRouter API | Qwen ASR 3.1 Flash, Cohere Transcribe 2, Cohere Transcribe 2 Nano, or any [transcription model ID](https://openrouter.ai/collections/speech-to-text-models) | Your OpenRouter key, shared with **AI provider** |
+| OpenAI API | GPT Transcribe | Your OpenAI key, shared with **Needs Attention** |
+| Gemini API | Gemini 3.5 Flash-Lite | Your Gemini key, shared with **AI provider** |
 | Antigravity CLI | The lowest-cost Gemini model your account offers | Your CLI sign-in; needs a version that accepts audio |
 
 Each service also accepts a custom model. Claude models do not take audio, and Codex takes it only with its largest model, so neither is offered.

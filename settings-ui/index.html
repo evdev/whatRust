@@ -165,6 +165,12 @@
               <span class="row-subtitle" id="transcribe_custom_hint"></span></span>
             <input type="text" id="transcribe_custom" maxlength="120" spellcheck="false" autocapitalize="off" aria-label="Model ID" />
           </label>
+          <div class="row" id="transcribe_key_row" hidden>
+            <span class="row-text"><span class="row-title">API key</span>
+              <span class="row-subtitle" id="transcribe_key_state" role="status">No key saved.</span></span>
+            <input type="password" id="transcribe_key" maxlength="512" autocomplete="off" aria-label="API key for transcription" />
+            <button type="button" id="save_transcribe_key" class="secondary">Save key</button>
+          </div>
           <div class="row" id="transcribe_test_row" hidden>
             <span class="row-text"><span class="row-title">Cloud connection</span>
               <span class="row-subtitle" id="transcribe_status" role="status">Not checked yet.</span></span>
