@@ -323,7 +323,7 @@ pub fn list_main_models(provider: &str, key: &str) -> Result<Vec<ModelChoice>, A
 pub fn inspect_key(provider: &str, key: &str, probe_model: &str) -> Result<Inspection, ApiError> {
     if provider == OPENROUTER {
         let model = if probe_model.is_empty() {
-            "google/gemini-2.5-flash"
+            crate::settings::DEFAULT_MODEL_OPENROUTER
         } else {
             probe_model
         };

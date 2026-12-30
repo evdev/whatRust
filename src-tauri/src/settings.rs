@@ -224,8 +224,12 @@ pub struct Settings {
 }
 
 pub const FLUIDVOICE_PORT_DEFAULT: u16 = 47_733;
-pub const DEFAULT_MODEL_OPENROUTER: &str = "google/gemini-2.5-flash";
-pub const DEFAULT_MODEL_GEMINI: &str = "gemini-2.5-flash";
+pub const DEFAULT_MODEL_OPENROUTER: &str = "google/gemini-3.5-flash-lite";
+pub const DEFAULT_MODEL_GEMINI: &str = "gemini-3.5-flash-lite";
+/// The defaults before those. OpenRouter has no provider for it any more, and
+/// Google closed it to new users. Settings files hold it as if it were chosen.
+const RETIRED_MODEL_OPENROUTER: &str = "google/gemini-2.5-flash";
+const RETIRED_MODEL_GEMINI: &str = "gemini-2.5-flash";
 pub const DEFAULT_MODEL_ANTHROPIC: &str = "claude-haiku-4-5";
 
 impl Default for Settings {
@@ -798,6 +802,29 @@ impl Settings {
         }
     }
 
+    fn replace_retired_models(&mut self) {
+        let openrouter = [
+            Some(&mut self.ai_model_openrouter),
+            self.summary_model_openrouter.as_mut(),
+            self.standin_model_openrouter.as_mut(),
+        ];
+        for model in openrouter.into_iter().flatten() {
+            if model.trim() == RETIRED_MODEL_OPENROUTER {
+                *model = DEFAULT_MODEL_OPENROUTER.into();
+            }
+        }
+        let gemini = [
+            Some(&mut self.ai_model_gemini),
+            self.summary_model_gemini.as_mut(),
+            self.standin_model_gemini.as_mut(),
+        ];
+        for model in gemini.into_iter().flatten() {
+            if model.trim() == RETIRED_MODEL_GEMINI {
+                *model = DEFAULT_MODEL_GEMINI.into();
+            }
+        }
+    }
+
     pub fn translation_model(&self) -> &str {
         match self.ai_cli_backend.as_str() {
             "claude_cli" => &self.ai_model_claude_cli,
@@ -931,6 +958,7 @@ impl Settings {
         {
             self.ai_cli_backend.clear();
         }
+        self.replace_retired_models();
         self.ai_model_openrouter =
             sanitize_model(&self.ai_model_openrouter, DEFAULT_MODEL_OPENROUTER);
         self.ai_model_gemini = sanitize_model(&self.ai_model_gemini, DEFAULT_MODEL_GEMINI);
@@ -2436,18 +2464,35 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_default_that_was_retired_is_replaced() {
+        let s: Settings = serde_json::from_str(
+            r#"{"ai_provider":"openrouter","ai_model_openrouter":"google/gemini-2.5-flash","summary_model_openrouter":"google/gemini-2.5-flash","standin_model_openrouter":"openai/gpt-6-luna","ai_model_gemini":"gemini-2.5-flash","standin_model_gemini":"gemini-2.5-flash"}"#,
+        )
+        .unwrap();
+        let s = s.sanitized();
+        assert_eq!(s.ai_model(), DEFAULT_MODEL_OPENROUTER);
+        assert_eq!(s.summary_model(), DEFAULT_MODEL_OPENROUTER);
+        assert_eq!(s.standin_model(), "openai/gpt-6-luna");
+        assert_eq!(s.ai_model_gemini, super::DEFAULT_MODEL_GEMINI);
+        assert_eq!(
+            s.standin_model_gemini.as_deref(),
+            Some(super::DEFAULT_MODEL_GEMINI)
+        );
+    }
+
+    #[test]
     fn voice_settings_are_repaired() {
         let s: Settings = serde_json::from_str(
-            r#"{"fluidvoice_port":0,"ai_provider":"nope","ai_model_gemini":"  gemini-2.5-flash  ","translate_target_lang":"português"}"#,
+            r#"{"fluidvoice_port":0,"ai_provider":"nope","ai_model_gemini":"  gemini-3.8-flash  ","translate_target_lang":"português"}"#,
         )
         .unwrap();
         let s = s.sanitized();
         assert_eq!(s.fluidvoice_port, FLUIDVOICE_PORT_DEFAULT);
         assert_eq!(s.ai_provider, "openrouter");
-        assert_eq!(s.ai_model_gemini, "gemini-2.5-flash");
+        assert_eq!(s.ai_model_gemini, "gemini-3.8-flash");
         assert_eq!(s.translate_target_lang, "português");
         assert_eq!(s.ai_model(), DEFAULT_MODEL_OPENROUTER);
-        assert_eq!(s.summary_model_gemini.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(s.summary_model_gemini.as_deref(), Some("gemini-3.8-flash"));
         assert_eq!(s.summary_model(), DEFAULT_MODEL_OPENROUTER);
     }
 
