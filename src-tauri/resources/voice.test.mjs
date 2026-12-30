@@ -1049,6 +1049,73 @@ releaseDownload();
 await settle();
 assert(!cloudSent.includes(waitingNote), "a note waiting for the local service is not sent to the cloud after the switch");
 
+// With the local service, a failed note on screen is tried again when Rust says
+// so, without a press. A cloud service waits for Try again.
+let againClock = 10_000_000, againLookup = { status: "missing" }, againFail = "fluidvoice", againSent = 0;
+const againId = "false_654@c.us_AGAIN", againTimers = [], againEvery = {};
+const againRow = new El("div"), againMain = new El("div"), againIcon = new El("span");
+againRow.setAttribute("data-id", againId);
+againIcon.setAttribute("data-icon", "ptt-status");
+againRow.appendChild(againIcon);
+againMain.appendChild(againRow);
+againRow.getBoundingClientRect = () => ({ top: 0, left: 0, right: 100, bottom: 50, height: 50 });
+againMain.querySelectorAll = (selector) => selector === "[data-id]" ? [againRow] : [];
+const againLive = {
+  location: { origin: "https://web.whatsapp.com" },
+  __WHATRUST_AUDIO_SMOKE: true,
+  document: {
+    documentElement: {}, addEventListener() {}, createElement: tag => new El(tag),
+    getElementById: () => againMain,
+    querySelectorAll: selector => selector === `[data-id="${againId}"]` ? [againRow] : [],
+  },
+  MutationObserver: class { observe() {} },
+  WPP: { isReady: true, on() {}, chat: {
+    getMessageById: async (id) => ({ id, type: "ptt", t: 1_700_000_000 }),
+    downloadMedia: async () => { return new Blob(["audio"]); },
+  } },
+  __TAURI__: { core: { invoke: async (cmd) => {
+    if (cmd === "voice_prefs") return { enabled: true, cloud_since: 0 };
+    if (cmd === "voice_lookup") return { ...againLookup, id: againId };
+    if (cmd === "transcribe_voice") {
+      againSent++;
+      if (againFail) { againLookup = { status: "error", notice: againFail }; throw againFail; }
+      return { id: againId, status: "ready", text: "words" };
+    }
+  } } },
+  Date: class extends Date { static now() { return againClock; } },
+  setInterval: (fn, ms) => { againEvery[ms] = fn; return 1; }, clearInterval() {}, clearTimeout() {},
+  setTimeout: (fn, ms) => { if (ms === 300) againTimers.push(fn); return 1; },
+  Blob, Uint8Array, TextEncoder, Promise,
+};
+againLive.window = againLive;
+runInNewContext(source, againLive);
+const againTick = async (ms) => {
+  againClock += ms;
+  againEvery[30000]();
+  for (let n = 0; n < 3; n++) { againTimers.splice(0).forEach(fn => fn()); await settle(); }
+};
+const againView = () => againLive.__whatrustAudioSmoke.view(againId);
+await settle();
+await againTick(0);
+assert(againSent === 1 && againView().status === "error", "a note fails while the local app is closed");
+await againTick(61_000);
+assert(againSent === 1 && againView().status === "error", "it is not sent while Rust says to wait");
+againLookup = { status: "missing" };
+againLive.__whatrustVoicePrefs({ enabled: true, cloud_since: 5 });
+await againTick(61_000);
+assert(againSent === 1 && againView().status === "error", "a cloud service does not retry it by itself");
+againLive.__whatrustVoicePrefs({ enabled: true, cloud_since: 0 });
+againFail = "";
+await againTick(61_000);
+assert(againSent === 2 && againView().text === "words", "it is transcribed by itself once the local app is back");
+// Audio that WhatsApp cannot give is not asked for forever.
+let againDownloads = 0;
+againLive.WPP.chat.downloadMedia = async () => { againDownloads++; throw { code: "media_not_found" }; };
+againLive.__whatrustVoiceRetry(againId);
+await settle();
+for (let n = 0; n < 5; n++) await againTick(61_000);
+assert(againDownloads === 2, "a note whose audio cannot be read stops after two failures");
+
 if (failures) {
   console.error(`\n${failures} failed`);
   process.exit(1);

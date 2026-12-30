@@ -1584,6 +1584,51 @@ pub async fn lookup_for(
     lookup_stored(app, &storage, id).await
 }
 
+/// Local failures of one note before it waits for Try again.
+const LOCAL_FAILURE_LIMIT: u32 = 2;
+/// How long to leave a transcriber that is not set up before looking again.
+const SETUP_RETRY_MS: u64 = 10 * 60 * 1000;
+
+/// The transcriber was closed or not set up, so the note itself never failed.
+fn transcriber_absent(code: &str) -> bool {
+    matches!(
+        code,
+        "fluidvoice"
+            | "cohere_config"
+            | "geniex_missing"
+            | "geniex_model_missing"
+            | "geniex_unavailable"
+    )
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum LocalRetry {
+    No,
+    Now,
+    /// Once FluidVoice answers again.
+    WhenOpen,
+}
+
+/// Whether a failed voice note is tried again without a press.
+fn local_retry(code: &str, failures: transcript_store::Failures, now: u64) -> LocalRetry {
+    let waited = now.saturating_sub(failures.last_ms);
+    if failures.count >= LOCAL_FAILURE_LIMIT {
+        LocalRetry::No
+    } else if code == "fluidvoice" {
+        LocalRetry::WhenOpen
+    } else if waited
+        >= if transcriber_absent(code) {
+            SETUP_RETRY_MS
+        } else {
+            transcript_store::FAILURE_SERIES_MS
+        }
+    {
+        LocalRetry::Now
+    } else {
+        LocalRetry::No
+    }
+}
+
 /// A saved note, including a translation refresh. `missing` means there is no transcript yet.
 async fn lookup_stored(app: &AppHandle, account: &str, id: String) -> Result<VoiceView, String> {
     let settings = settings::load(app);
@@ -1591,14 +1636,34 @@ async fn lookup_stored(app: &AppHandle, account: &str, id: String) -> Result<Voi
     {
         return Ok(disabled(id));
     }
-    let _account_guard = active_account_guard(app, account)?;
+    let account_guard = active_account_guard(app, account)?;
     prepare_store(app);
     let dir = transcripts_dir(app)?;
     let Some(note) = transcript_store::read(&dir, account, &id)? else {
         return Ok(missing(id));
     };
     if note.state == transcript_store::FAILED {
-        return Ok(failed(id, note.text));
+        // A cloud service, and a video, wait for the user.
+        if settings.transcribe_backend != crate::cloud_asr::LOCAL || note.media == "video" {
+            return Ok(failed(id, note.text));
+        }
+        let failures = transcript_store::local_failures(&dir, account, &id)?;
+        drop(account_guard);
+        let again = match local_retry(&note.text, failures, now_ms()) {
+            LocalRetry::No => false,
+            LocalRetry::Now => true,
+            LocalRetry::WhenOpen => {
+                let port = settings.fluidvoice_port;
+                tauri::async_runtime::spawn_blocking(move || probe_health(port).is_ok())
+                    .await
+                    .unwrap_or(false)
+            }
+        };
+        return Ok(if again {
+            missing(id)
+        } else {
+            failed(id, note.text)
+        });
     }
     if note.state != "ready" {
         // A crashed transcription leaves a running row. Let the page start
@@ -1651,6 +1716,7 @@ async fn transcribe_locked(
             #[cfg(windows)]
             let backend_app = app.clone();
             let cloud = crate::cloud_asr::load(app, settings);
+            let local = settings.transcribe_backend == crate::cloud_asr::LOCAL;
             let mut worker = tauri::async_runtime::spawn_blocking(move || {
                 if let Some(job) = cloud? {
                     return job.transcribe(audio);
@@ -1700,7 +1766,21 @@ async fn transcribe_locked(
                 Ok(text) => text,
                 Err(code) => {
                     crate::dlog::log(&format!("voice: transcribe bytes={bytes} err={code}"));
-                    return transcription_failure(&dir, account, id, generation, code);
+                    let failure =
+                        transcription_failure(&dir, account, id.clone(), generation, code);
+                    if local && failure.is_err() {
+                        let tried = !transcriber_absent(code);
+                        if let Err(err) = transcript_store::record_local_failure(
+                            &dir,
+                            account,
+                            &id,
+                            tried,
+                            now_ms(),
+                        ) {
+                            crate::dlog::log(&format!("voice: failure count {err}"));
+                        }
+                    }
+                    return failure;
                 }
             };
             crate::dlog::log(&format!("voice: transcribed bytes={bytes}"));
@@ -2463,6 +2543,9 @@ fn fluid_transcribe(port: u16, audio: &[u8], filename: &str) -> Result<String, &
     // once the decoder is free, so wait in line and try a refusal again.
     static GATE: Mutex<()> = Mutex::new(());
     let _hold = GATE.lock().unwrap_or_else(|err| err.into_inner());
+    // A failure with FluidVoice running is about this note, even one that takes
+    // the app down. Without this, such a note would be sent again at each start.
+    let open = probe_health(port).is_ok();
     let mut failures = 0;
     loop {
         match fluid_transcribe_once(port, audio, filename) {
@@ -2478,6 +2561,7 @@ fn fluid_transcribe(port: u16, audio: &[u8], filename: &str) -> Result<String, &
                     None => return Err("bad_audio_refused"),
                 }
             }
+            Err("fluidvoice") if open => return Err("fluidvoice_failed"),
             result => return result,
         }
     }
@@ -2626,6 +2710,82 @@ mod tests {
             Some("account_unavailable")
         );
         assert!(!path.join("acct-3.sqlite").exists());
+    }
+
+    #[test]
+    fn local_notes_are_retried_until_they_have_failed_twice() {
+        use super::{local_retry, LocalRetry};
+        let failed = |count, last_ms| crate::transcript_store::Failures { count, last_ms };
+        let later = 1_000 + crate::transcript_store::FAILURE_SERIES_MS;
+        assert_eq!(
+            local_retry("fluidvoice", failed(0, 1_000), 1_001),
+            LocalRetry::WhenOpen
+        );
+        assert_eq!(
+            local_retry("bad_audio_refused", failed(1, 1_000), later - 1),
+            LocalRetry::No
+        );
+        assert_eq!(
+            local_retry("fluidvoice_failed", failed(1, 1_000), later),
+            LocalRetry::Now
+        );
+        assert_eq!(
+            local_retry("fluidvoice_failed", failed(2, 1_000), u64::MAX),
+            LocalRetry::No
+        );
+        assert_eq!(
+            local_retry("fluidvoice", failed(2, 1_000), u64::MAX),
+            LocalRetry::No
+        );
+        // A note that a cloud service refused has no local failures yet.
+        assert_eq!(
+            local_retry("cloud_down", failed(0, 0), later),
+            LocalRetry::Now
+        );
+        assert_eq!(
+            local_retry("geniex_missing", failed(0, 1_000), later),
+            LocalRetry::No
+        );
+    }
+
+    #[test]
+    fn a_closed_fluidvoice_is_told_apart_from_a_failed_note() {
+        use std::io::{Read, Write};
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = closed.local_addr().unwrap().port();
+        drop(closed);
+        assert_eq!(
+            super::fluid_transcribe(port, b"ID3 audio", "note.mp3"),
+            Err("fluidvoice")
+        );
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut head = Vec::new();
+                let mut buf = [0; 1024];
+                while !head.windows(4).any(|part| part == b"\r\n\r\n") {
+                    match stream.read(&mut buf) {
+                        Ok(read) if read > 0 => head.extend_from_slice(&buf[..read]),
+                        _ => break,
+                    }
+                }
+                // Healthy, then gone as soon as it is given the note.
+                if head.starts_with(b"GET") {
+                    let body = r#"{"status":"ok"}"#;
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+        });
+        assert_eq!(
+            super::fluid_transcribe(port, b"ID3 audio", "note.mp3"),
+            Err("fluidvoice_failed")
+        );
     }
 
     #[test]

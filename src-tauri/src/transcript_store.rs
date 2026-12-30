@@ -93,6 +93,12 @@ CREATE TABLE IF NOT EXISTS message_expiry (
   token TEXT PRIMARY KEY,
   expires_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS voice_failure (
+  storage_key TEXT PRIMARY KEY,
+  token TEXT NOT NULL,
+  failures INTEGER NOT NULL DEFAULT 0,
+  failed_ms INTEGER NOT NULL DEFAULT 0
+);
 CREATE TABLE IF NOT EXISTS message_edit (
   token TEXT PRIMARY KEY,
   edited_ms INTEGER NOT NULL
@@ -457,6 +463,7 @@ pub struct MessageLifetime {
 fn purge_expired(conn: &Connection, now: u64) -> Result<(), String> {
     for table in [
         "note",
+        "voice_failure",
         "message_translation",
         "message_summary",
         "auto_translate_job",
@@ -888,6 +895,13 @@ pub fn finish(
             params![text, at, now, note.id, generation],
         )
         .map_err(|err| err.to_string())?;
+    if updated == 1 {
+        conn.execute(
+            "DELETE FROM voice_failure WHERE storage_key = ?1",
+            [&note.id],
+        )
+        .map_err(|err| err.to_string())?;
+    }
     Ok(updated == 1)
 }
 
@@ -915,8 +929,8 @@ pub fn refresh_claim(
 }
 
 /// End a claim that failed. The row stays, with the error code as its text, so
-/// the note is not sent again until the user asks. Anything that reads
-/// transcripts only looks at `ready` rows.
+/// a cloud service is not sent the note again until the user asks. Anything
+/// that reads transcripts only looks at `ready` rows.
 pub fn fail(
     dir: &Path,
     account: &str,
@@ -940,6 +954,66 @@ pub fn fail(
         )
         .map_err(|err| err.to_string())?;
     Ok(updated == 1)
+}
+
+/// The page tries a refused note again for a few minutes, at most a minute
+/// apart. Failures this close together are one failure.
+pub const FAILURE_SERIES_MS: u64 = 120_000;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Failures {
+    pub count: u32,
+    pub last_ms: u64,
+}
+
+/// How often local transcription has failed on this note since it last worked.
+pub fn local_failures(dir: &Path, account: &str, id: &str) -> Result<Failures, String> {
+    let conn = open_account(dir, account)?;
+    let Some(note) = find_in_table(&conn, "note", id)? else {
+        return Ok(Failures::default());
+    };
+    failures_of(&conn, &note.id)
+}
+
+fn failures_of(conn: &Connection, key: &str) -> Result<Failures, String> {
+    conn.query_row(
+        "SELECT failures, failed_ms FROM voice_failure WHERE storage_key = ?1",
+        [key],
+        |row| {
+            Ok(Failures {
+                count: row.get(0)?,
+                last_ms: row.get(1)?,
+            })
+        },
+    )
+    .optional()
+    .map(Option::unwrap_or_default)
+    .map_err(|err| err.to_string())
+}
+
+/// Record a local failure. One where the transcriber was not there to try
+/// (`tried` is false) only moves the time.
+pub fn record_local_failure(
+    dir: &Path,
+    account: &str,
+    id: &str,
+    tried: bool,
+    now: u64,
+) -> Result<(), String> {
+    let conn = open_account(dir, account)?;
+    let Some(note) = find_in_table(&conn, "note", id)? else {
+        return Ok(());
+    };
+    let before = failures_of(&conn, &note.id)?;
+    let separate = before.count == 0 || now.saturating_sub(before.last_ms) >= FAILURE_SERIES_MS;
+    let count = before.count + u32::from(tried && separate);
+    conn.execute(
+        "INSERT INTO voice_failure(storage_key, token, failures, failed_ms) VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(storage_key) DO UPDATE SET failures = excluded.failures, failed_ms = excluded.failed_ms",
+        params![note.id, note.token, count, now],
+    )
+    .map_err(|err| err.to_string())?;
+    Ok(())
 }
 
 pub fn save_summary(
@@ -2713,9 +2787,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = db_path(&dir, "default").unwrap();
         let old = Connection::open(&path).unwrap();
-        let schema = SCHEMA.replace(
+        let schema = SCHEMA.replacen(
             "storage_key TEXT PRIMARY KEY,\n  token TEXT NOT NULL,",
             "token TEXT PRIMARY KEY,",
+            1,
         );
         old.execute_batch(&schema).unwrap();
         old.execute("INSERT INTO note(token,id,chat,from_me,state,text,at_ms,saved_ms,summary) VALUES(?1,?2,?3,0,'ready','preserved',1,2,'summary')",
@@ -2851,6 +2926,37 @@ mod tests {
         assert!(load(&dir, "default", id).unwrap().unwrap().text.is_empty());
         assert!(finish(&dir, "default", id, "words", 1, 1_002, second).unwrap());
         assert_eq!(load(&dir, "default", id).unwrap().unwrap().text, "words");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn local_failures_are_counted_once_per_series_and_cleared_by_success() {
+        let dir = scratch();
+        let id = "false_1555@c.us_ABCDEFGHIJKLMNOP";
+        let attempt = |tried: bool, at: u64| {
+            let Claim::Owned(own) = claim(&dir, "default", &seed(id, 1), at, 180_000).unwrap()
+            else {
+                panic!("claim");
+            };
+            assert!(fail(&dir, "default", id, own, "x").unwrap());
+            record_local_failure(&dir, "default", id, tried, at).unwrap();
+            local_failures(&dir, "default", id).unwrap().count
+        };
+        assert_eq!(attempt(false, 1_000), 0, "the app was closed");
+        assert_eq!(attempt(true, 2_000), 1);
+        assert_eq!(attempt(true, 60_000), 1, "the same series");
+        assert_eq!(attempt(false, 900_000), 1);
+        assert_eq!(attempt(true, 900_000 + FAILURE_SERIES_MS), 2);
+        let at = 2_000_000;
+        assert!(matches!(
+            claim(&dir, "default", &seed(id, 1), at, 180_000).unwrap(),
+            Claim::Owned(_)
+        ));
+        assert!(finish(&dir, "default", id, "words", 1, at, at).unwrap());
+        assert_eq!(
+            local_failures(&dir, "default", id).unwrap(),
+            Failures::default()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

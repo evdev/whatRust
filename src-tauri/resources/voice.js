@@ -611,6 +611,7 @@
   function explain(code) {
     var text = code && code.message ? code.message : code;
     text = String(text || "error");
+    if (text === "fluidvoice_failed") return L("O FluidVoice não conseguiu transcrever esta nota.", "FluidVoice could not transcribe this note.");
     if (text.indexOf("fluidvoice") !== -1) return L("FluidVoice não respondeu. Abra o FluidVoice e ative a API local.", "FluidVoice did not respond. Open FluidVoice and turn on its local API.");
     if (text.indexOf("geniex_missing") !== -1 || text.indexOf("geniex_model_missing") !== -1) return L("Instale o GenieX e o modelo Q8 em Configurações → Transcrição.", "Install GenieX and the Q8 model in Settings → Transcription.");
     if (text.indexOf("geniex_") !== -1) return L("A transcrição local falhou. Verifique o GenieX e a NPU nas configurações.", "Local transcription failed. Check GenieX and NPU availability in Settings.");
@@ -955,6 +956,11 @@
   var retryAt = Object.create(null);
   var retryCount = Object.create(null);
   var retryToken = Object.create(null);
+  // A failed note is looked at again while the local service is selected. Rust
+  // counts the failures it saw; pageFailures counts those before the audio got there.
+  var recheckAt = Object.create(null);
+  var pageFailures = Object.create(null);
+  var RECHECK_MS = 60000;
   var lifetimeSent = Object.create(null);
   var lifetimeAt = 0;
   var translationRequests = Object.create(null);
@@ -969,6 +975,7 @@
     known = Object.create(null); anchors = Object.create(null); released = [];
     times = Object.create(null); checking = Object.create(null); retryAt = Object.create(null);
     retryCount = Object.create(null); retryToken = Object.create(null);
+    recheckAt = Object.create(null); pageFailures = Object.create(null);
     translationRequests = Object.create(null); summaryRequests = Object.create(null);
     lifetimeSent = Object.create(null); lifetimeAt = 0;
     storedVoiceRequests = Object.create(null); storedVoiceChecked = Object.create(null);
@@ -1314,6 +1321,9 @@
     var failed = { id: id, status: "error", notice: notice };
     if (media) failed.media = media;
     known[id] = failed;
+    recheckAt[id] = Date.now() + RECHECK_MS;
+    // Rust rejects with a plain string.
+    if (typeof error !== "string") pageFailures[id] = (pageFailures[id] || 0) + 1;
     // Only our own short codes are logged; other errors may quote the page.
     crumb((media === "video" ? "video: fail " : "voice: fail ") + (/^[a-z_]{1,40}$/.test(notice) ? notice : "other"));
     paint(id);
@@ -1524,6 +1534,7 @@
         times[id] = at;
         looked.stored = true;
         known[id] = looked;
+        recheckAt[id] = Date.now() + RECHECK_MS;
         paint(id);
         return;
       }
@@ -1547,6 +1558,23 @@
     }).then(function () {
       if (checking[id] === check) delete checking[id];
     });
+  }
+
+  // Local transcription tries a failed note again by itself. Rust says when: not
+  // while the app is closed, and not after the note itself has failed twice.
+  function recheckFailed(id) {
+    var view = known[id];
+    if (!prefs.enabled || prefs.cloud_since || !view || view.status !== "error" || view.media === "video") return;
+    if (checking[id] || recheckAt[id] > Date.now() || pageFailures[id] >= 2) return;
+    recheckAt[id] = Date.now() + RECHECK_MS;
+    var work = mediaWork(false);
+    invoke("voice_lookup", { id: id }).then(function (looked) {
+      if (!mediaWorkCurrent(work, false) || known[id] !== view || !looked) return;
+      if (looked.status === "error" || looked.status === "disabled") return;
+      delete known[id];
+      delete retryAt[id];
+      consider(id);
+    }).catch(function () {});
   }
 
   function considerVideo(id) {
@@ -1624,6 +1652,8 @@
       if (!(retryAt[id] > now)) delete retryAt[id];
     });
     capIdMap(retryAt, null, MARKER_CAP);
+    capIdMap(recheckAt, null, MARKER_CAP);
+    capIdMap(pageFailures, null, MARKER_CAP);
   }
 
   function scan() {
@@ -1640,6 +1670,7 @@
         setAnchor(id, rows[i]);
         noteChat(id);
         consider(id);
+        recheckFailed(id);
       }
     }
     var controls = prefs.enabled ? main.querySelectorAll("button,[role='button']") : [];
@@ -1653,6 +1684,7 @@
       setAnchor(voiceId, voiceRow);
       noteChat(voiceId);
       consider(voiceId);
+      recheckFailed(voiceId);
     }
     if (prefs.video) {
       for (var v = 0; v < rows.length; v++) {
@@ -1864,6 +1896,8 @@
         });
         retryToken = Object.create(null);
         retryCount = Object.create(null);
+        recheckAt = Object.create(null);
+        pageFailures = Object.create(null);
         Object.keys(known).forEach(function (id) {
           if (known[id] && known[id].status === "offer" && known[id].media !== "video") delete known[id];
         });
@@ -1916,6 +1950,12 @@
   root.setInterval(function () {
     try { if (chatApiReady(root.WPP)) sweepLifetimes(); } catch (_) {}
   }, 10000);
+  // The local app can be opened while the chat on screen stays as it is.
+  root.setInterval(function () {
+    if (armed && prefs.enabled && !prefs.cloud_since && Object.keys(known).some(function (id) {
+      return known[id] && known[id].status === "error";
+    })) schedule();
+  }, 30000);
   var prefsAttempt = 0;
   function loadPrefs() {
     if (prefsReady) return;
