@@ -2454,11 +2454,14 @@ pub fn antigravity_context_size(program: &Path, model: &str) -> Option<(usize, S
 /// The lowest-cost model in Antigravity's list that takes audio, or `None` to
 /// stay on the program's own default.
 fn antigravity_audio_model<'a>(ids: &[&'a str]) -> Option<&'a str> {
-    ["flash-lite", "flash"].into_iter().find_map(|family| {
-        let mut found = ids.iter().copied().filter(|id| id.contains(family));
-        let first = found.clone().next()?;
-        Some(found.find(|id| id.contains("low")).unwrap_or(first))
-    })
+    // Cheapest first. Helium and Hydrogen cost the same.
+    ["flash-lite", "flash", "helium", "hydrogen"]
+        .into_iter()
+        .find_map(|family| {
+            let mut found = ids.iter().copied().filter(|id| id.contains(family));
+            let first = found.clone().next()?;
+            Some(found.find(|id| id.ends_with("-low")).unwrap_or(first))
+        })
 }
 
 /// Send one recording to Antigravity CLI and return the words in it. Its
@@ -4155,6 +4158,15 @@ TURN
             .replace("TURN", turn);
             std::fs::write(&script, body).unwrap();
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+            // Another test's child can briefly hold the new file open for
+            // writing, and Linux then refuses to run it ("Text file busy").
+            while std::process::Command::new(&script)
+                .arg("models")
+                .output()
+                .is_err_and(|err| err.kind() == std::io::ErrorKind::ExecutableFileBusy)
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
             script
         };
         let run = |script: &Path, model: &str| {
@@ -4177,5 +4189,24 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'"#;
             run(&mock("ask", true, &format!("{ask}\n{words}")), ""),
             Err("cli_failed")
         );
+    }
+
+    #[test]
+    fn antigravity_audio_uses_the_cheapest_family_at_low_effort() {
+        // Part of the list a real account offered on 2026-12-30.
+        let account = [
+            "gemini-4-neon-low",
+            "gemini-4-neon-high",
+            "gemini-4-hydrogen-low",
+            "gemini-helium-high",
+            "gemini-helium-low",
+            "claude-sonnet-5-5-low",
+        ];
+        assert_eq!(antigravity_audio_model(&account), Some("gemini-helium-low"));
+        assert_eq!(
+            antigravity_audio_model(&["gemini-4-hydrogen-high", "gemini-3.8-flash-high"]),
+            Some("gemini-3.8-flash-high")
+        );
+        assert_eq!(antigravity_audio_model(&["claude-sonnet-5-5-low"]), None);
     }
 }

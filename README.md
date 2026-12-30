@@ -97,7 +97,7 @@ To use a cloud service instead, choose it under **Transcribe with**. The audio o
 | OpenRouter API | Qwen ASR 3.1 Flash, Cohere Transcribe 2, Cohere Transcribe 2 Nano, or any [transcription model ID](https://openrouter.ai/collections/speech-to-text-models) | The OpenRouter key saved under **AI provider** |
 | OpenAI API | GPT Transcribe | The OpenAI key saved under **Needs Attention** |
 | Gemini API | Gemini 3.5 Flash-Lite | The Gemini key saved under **AI provider** |
-| Antigravity CLI | The lowest-cost Gemini Flash model your account offers | Your CLI sign-in; needs a version that accepts audio |
+| Antigravity CLI | The lowest-cost Gemini model your account offers | Your CLI sign-in; needs a version that accepts audio |
 
 Each service also accepts a custom model. Claude models do not take audio, and Codex takes it only with its largest model, so neither is offered.
 
