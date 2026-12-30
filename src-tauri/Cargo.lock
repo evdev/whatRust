@@ -5274,7 +5274,7 @@ dependencies = [
 
 [[package]]
 name = "whatrust"
-version = "0.7.22"
+version = "0.7.23"
 dependencies = [
  "argon2",
  "base64 0.22.1",
