@@ -136,6 +136,8 @@ window.open = url => {
   own.frame.style.cssText = "position:fixed;left:0;top:0;border:0;z-index:99999;height:700px;width:" + own.width + "px"; document.body.append(own.frame);
   const inner = own.frame.contentWindow; inner.open = link => { calls.mail.push(link); };
   Object.defineProperty(inner.navigator, "clipboard", { value: { writeText: async text => { calls.copied.push(text); } } });
+  // Headless Chrome under virtual time can stop drawing frames, and then its own observer never reports.
+  inner.IntersectionObserver = class { constructor(run) { this.run = run; this.on = new Set(); } observe(node) { this.on.add(node); setTimeout(() => { if (this.on.has(node)) this.run([{ target: node, isIntersecting: node.ownerDocument === inner.document && node.isConnected }]); }, 20); } unobserve(node) { this.on.delete(node); } disconnect() { this.on.clear(); } };
   return inner;
 };
 Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => { calls.copied.push(text); } } });
