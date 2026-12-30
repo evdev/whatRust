@@ -19,6 +19,7 @@ mod calendar_event;
 mod capture_prompt;
 mod chat_summary;
 mod clipboard;
+mod cloud_asr;
 #[cfg(windows)]
 mod cohere_asr;
 mod commands;
@@ -402,6 +403,7 @@ pub fn run() {
             news_speech::news_speak,
             chat_summary::clear_chat_summary_consent,
             voice::fluidvoice_status,
+            voice::test_cloud_transcription,
             voice::open_fluidvoice_windows,
             voice::geniex_download,
             voice::setup_transcription,

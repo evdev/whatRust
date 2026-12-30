@@ -222,6 +222,8 @@ pub struct SettingsView {
     pub ai_key_openrouter: bool,
     pub ai_key_gemini: bool,
     pub ai_key_anthropic: bool,
+    /// The OpenAI key saved for Needs Attention, which transcription can use.
+    pub ai_key_openai: bool,
     /// Masked prefixes for the bundled Settings page.
     pub ai_key_previews: std::collections::BTreeMap<&'static str, String>,
     /// False inside Flatpak, where the host CLIs are not visible.
@@ -238,6 +240,7 @@ pub fn get_settings(window: tauri::Webview, app: tauri::AppHandle) -> Result<Set
         ai_key_openrouter: crate::keys::has_key(&app, "openrouter"),
         ai_key_gemini: crate::keys::has_key(&app, "gemini"),
         ai_key_anthropic: crate::keys::has_key(&app, "anthropic"),
+        ai_key_openai: crate::keys::has_key(&app, "attention_openai"),
         ai_key_previews: if window.label() == "settings" {
             ["openrouter", "gemini", "anthropic"]
                 .into_iter()
@@ -467,6 +470,10 @@ fn merge_backup(
         "auto_star_todos",
         "voice_transcribe",
         "video_transcribe",
+        "transcribe_model_openrouter",
+        "transcribe_model_openai",
+        "transcribe_model_gemini",
+        "transcribe_model_antigravity",
         "fluidvoice_port",
         "translate_enabled",
         "translate_replace_original",
@@ -521,6 +528,10 @@ fn merge_backup(
     // Approval to send chat contents is granted and revoked locally, never by
     // restoring a file from this or another installation.
     crate::settings::preserve_chat_summary_consent(&mut settings, stored);
+    // The same goes for sending audio to a provider.
+    settings
+        .transcribe_backend
+        .clone_from(&stored.transcribe_backend);
     // Sound files are local assets; never use a filename from another machine.
     settings.mention_alert_sound_file = stored.mention_alert_sound_file.clone();
     // Machine-specific: keep this computer's icon and download folder.

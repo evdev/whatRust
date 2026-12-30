@@ -369,6 +369,15 @@ async function watchTranscript(watchId) {
     setTranscript(transcriptText(view), false);
     return;
   }
+  if (view.status === "error") {
+    // It is sent again only from the chat, so stop saying it is on its way.
+    if (transcriptPlaceholder) {
+      node.hidden = true;
+      schedulePopupResize();
+    }
+    transcriptTimer = setTimeout(() => watchTranscript(watchId), 15000);
+    return;
+  }
   // Keep looking while the popup is open: long notes can take more than 40
   // seconds. Back off after the initial wait and hide the temporary label.
   if (transcriptTries < 20 && (transcriptPlaceholder || !node.textContent)) {

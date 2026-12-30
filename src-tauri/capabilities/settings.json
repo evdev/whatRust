@@ -51,6 +51,7 @@
     "allow-test-notification",
     "allow-open-notification-settings",
     "allow-fluidvoice-status",
+    "allow-test-cloud-transcription",
     "allow-setup-transcription",
     "allow-claim-transcription-offer",
     "allow-complete-transcription-offer",

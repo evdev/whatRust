@@ -145,12 +145,43 @@
               <span class="row-subtitle" id="video_backend_desc">Shows a button on each video. The audio stays on this computer and is transcribed by FluidVoice.</span></span>
             <input type="checkbox" class="switch" id="video_transcribe" />
           </label>
+          <label class="row">
+            <span class="row-text"><span class="row-title">Transcribe with</span>
+              <span class="row-subtitle" id="transcribe_backend_hint">Audio stays on this computer.</span></span>
+            <select id="transcribe_backend" aria-label="Transcribe with">
+              <option value="local">This computer</option>
+              <option value="openrouter">OpenRouter API</option>
+              <option value="openai">OpenAI API</option>
+              <option value="gemini">Gemini API</option>
+              <option value="antigravity_cli">Antigravity CLI</option>
+            </select>
+          </label>
+          <label class="row" id="transcribe_model_row" hidden>
+            <span class="row-text"><span class="row-title">Cloud transcription model</span></span>
+            <select id="transcribe_model" aria-label="Cloud transcription model"></select>
+          </label>
+          <label class="row" id="transcribe_custom_row" hidden>
+            <span class="row-text"><span class="row-title">Model ID</span>
+              <span class="row-subtitle" id="transcribe_custom_hint"></span></span>
+            <input type="text" id="transcribe_custom" maxlength="120" spellcheck="false" autocapitalize="off" aria-label="Model ID" />
+          </label>
+          <div class="row" id="transcribe_key_row" hidden>
+            <span class="row-text"><span class="row-title">API key</span>
+              <span class="row-subtitle" id="transcribe_key_state" role="status">No key saved.</span></span>
+            <input type="password" id="transcribe_key" maxlength="512" autocomplete="off" aria-label="API key for transcription" />
+            <button type="button" id="save_transcribe_key" class="secondary">Save key</button>
+          </div>
+          <div class="row" id="transcribe_test_row" hidden>
+            <span class="row-text"><span class="row-title">Cloud connection</span>
+              <span class="row-subtitle" id="transcribe_status" role="status">Not checked yet.</span></span>
+            <button type="button" id="test_transcribe" class="secondary">Test connection</button>
+          </div>
           <label class="row" id="fluidvoice_port_row">
             <span class="row-text"><span class="row-title">FluidVoice port</span>
               <span class="row-subtitle">FluidVoice's local API. The default is 47733; the Windows beta uses 47610 automatically.</span></span>
             <input type="number" id="fluidvoice_port" min="1" max="65535" value="47733" aria-label="FluidVoice port" />
           </label>
-          <div class="row">
+          <div class="row" id="fluidvoice_status_row">
             <span class="row-text"><span class="row-title">Connection</span>
               <span class="row-subtitle" id="fluidvoice_status">Not checked yet.</span></span>
             <button type="button" id="test_fluidvoice" class="secondary">Test connection</button>

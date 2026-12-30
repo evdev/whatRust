@@ -67,8 +67,8 @@
 
   // Mono 16 kHz PCM WAV, as required by GenieX. No audio leaves this webview
   // until it is sent to the local application.
-  function pcmWav(samples) {
-    if (samples.length * 2 + 44 > MAX_WAV_BYTES) throw new Error("too_large");
+  function pcmWav(samples, maxBytes) {
+    if (samples.length * 2 + 44 > (maxBytes || MAX_WAV_BYTES)) throw new Error("too_large");
     var buffer = new ArrayBuffer(44 + samples.length * 2);
     var view = new DataView(buffer);
     function tag(at, text) { for (var i = 0; i < text.length; i++) view.setUint8(at + i, text.charCodeAt(i)); }
@@ -84,7 +84,7 @@
     return new Uint8Array(buffer);
   }
 
-  function checkAudioDuration(buffer) {
+  function checkAudioDuration(buffer, maxBytes) {
     return new Promise(function (resolve, reject) {
       var media = root.document.createElement("audio");
       var url = root.URL.createObjectURL(new Blob([buffer]));
@@ -101,7 +101,7 @@
       media.onloadedmetadata = function () {
         var seconds = media.duration;
         if (!isFinite(seconds) || seconds <= 0) return finish("audio_decode");
-        if (Math.ceil(seconds * 16000) * 2 + 44 > MAX_WAV_BYTES) return finish("too_large");
+        if (Math.ceil(seconds * 16000) * 2 + 44 > maxBytes) return finish("too_large");
         finish();
       };
       media.onerror = function () { finish("audio_decode"); };
@@ -109,23 +109,24 @@
     });
   }
 
-  async function toWav(buffer) {
+  async function toWav(buffer, maxBytes) {
+    maxBytes = maxBytes || MAX_WAV_BYTES;
     var Context = root.AudioContext || root.webkitAudioContext;
     var Offline = root.OfflineAudioContext || root.webkitOfflineAudioContext;
     if (!Context || !Offline) throw new Error("audio_decode");
-    await checkAudioDuration(buffer);
+    await checkAudioDuration(buffer, maxBytes);
     var context = new Context();
     try {
       var decoded = await context.decodeAudioData(buffer);
       var frames = Math.ceil(decoded.duration * 16000);
-      if (!frames || frames * 2 + 44 > MAX_WAV_BYTES) throw new Error("too_large");
+      if (!frames || frames * 2 + 44 > maxBytes) throw new Error("too_large");
       var offline = new Offline(1, frames, 16000);
       var source = offline.createBufferSource();
       source.buffer = decoded;
       source.connect(offline.destination);
       source.start(0);
       var rendered = await offline.startRendering();
-      return pcmWav(rendered.getChannelData(0));
+      return pcmWav(rendered.getChannelData(0), maxBytes);
     } catch (e) {
       if (e && e.message === "too_large") throw e;
       throw new Error("audio_decode");
@@ -610,6 +611,7 @@
   function explain(code) {
     var text = code && code.message ? code.message : code;
     text = String(text || "error");
+    if (text === "fluidvoice_failed") return L("O FluidVoice não conseguiu transcrever esta nota.", "FluidVoice could not transcribe this note.");
     if (text.indexOf("fluidvoice") !== -1) return L("FluidVoice não respondeu. Abra o FluidVoice e ative a API local.", "FluidVoice did not respond. Open FluidVoice and turn on its local API.");
     if (text.indexOf("geniex_missing") !== -1 || text.indexOf("geniex_model_missing") !== -1) return L("Instale o GenieX e o modelo Q8 em Configurações → Transcrição.", "Install GenieX and the Q8 model in Settings → Transcription.");
     if (text.indexOf("geniex_") !== -1) return L("A transcrição local falhou. Verifique o GenieX e a NPU nas configurações.", "Local transcription failed. Check GenieX and NPU availability in Settings.");
@@ -618,6 +620,14 @@
     if (text.indexOf("no_audio") !== -1) return L("Este vídeo não tem áudio para transcrever.", "This video has no audio to transcribe.");
     if (text.indexOf("too_large") !== -1) return L("Esta nota é longa demais para transcrever.", "This note is too long to transcribe.");
     if (text.indexOf("no_key") !== -1) return L("Falta a chave da API nas configurações.", "The API key is missing in Settings.");
+    if (text === "cloud_key") return L("O provedor de transcrição recusou a chave da API. Confira-a nas configurações.", "The transcription provider refused the API key. Check it in Settings.");
+    if (text === "cloud_credit") return L("A conta do provedor de transcrição está sem créditos.", "The transcription provider account is out of credit.");
+    if (text === "cloud_model") return L("O modelo de transcrição não foi encontrado. Confira-o em Configurações → Transcrição.", "The transcription model was not found. Check it in Settings → Transcription.");
+    if (text === "cloud_refused") return L("O provedor recusou este áudio ou o modelo escolhido.", "The transcription provider refused this audio or the chosen model.");
+    if (text === "cloud_busy") return L("O provedor de transcrição está ocupado. Tente de novo em instantes.", "The transcription provider is busy. Try again shortly.");
+    if (text === "cloud_offline") return L("Não foi possível contactar o provedor de transcrição.", "Could not reach the transcription provider.");
+    if (text.indexOf("cloud_") === 0) return L("O provedor de transcrição não respondeu corretamente.", "The transcription provider did not answer properly.");
+    if (text === "cli_no_audio") return L("Atualize o Antigravity CLI para uma versão que aceite áudio.", "Update Antigravity CLI to a version that accepts audio.");
     if (text === "cli_missing") return L("Programa não encontrado. Confira o caminho nas configurações.", "CLI executable not found. Check the program path in Settings.");
     if (text === "cli_auth") return L("Entre na sua conta no Antigravity CLI.", "Sign in to your account in Antigravity CLI.");
     if (text === "cli_flags") return L("Atualize o programa para usar o modo restrito.", "Update the CLI to use the required restricted mode.");
@@ -735,7 +745,9 @@
 
     if (view.status === "offer") {
       addButton(L("Transcrever", "Transcribe"), function () {
-        if (typeof root.__whatrustVideoTranscribe === "function") root.__whatrustVideoTranscribe(view.id);
+        if (view.media !== "video") {
+          if (typeof root.__whatrustVoiceRetry === "function") root.__whatrustVoiceRetry(view.id);
+        } else if (typeof root.__whatrustVideoTranscribe === "function") root.__whatrustVideoTranscribe(view.id);
       });
       return box;
     }
@@ -944,6 +956,11 @@
   var retryAt = Object.create(null);
   var retryCount = Object.create(null);
   var retryToken = Object.create(null);
+  // A failed note is looked at again while the local service is selected. Rust
+  // counts the failures it saw; pageFailures counts those before the audio got there.
+  var recheckAt = Object.create(null);
+  var pageFailures = Object.create(null);
+  var RECHECK_MS = 60000;
   var lifetimeSent = Object.create(null);
   var lifetimeAt = 0;
   var translationRequests = Object.create(null);
@@ -958,6 +975,7 @@
     known = Object.create(null); anchors = Object.create(null); released = [];
     times = Object.create(null); checking = Object.create(null); retryAt = Object.create(null);
     retryCount = Object.create(null); retryToken = Object.create(null);
+    recheckAt = Object.create(null); pageFailures = Object.create(null);
     translationRequests = Object.create(null); summaryRequests = Object.create(null);
     lifetimeSent = Object.create(null); lifetimeAt = 0;
     storedVoiceRequests = Object.create(null); storedVoiceChecked = Object.create(null);
@@ -1171,7 +1189,11 @@
       return blob.arrayBuffer();
     }).then(function (buffer) {
       if (!buffer || !current()) return null;
-      return prefs.geniex ? toWav(buffer) : new Uint8Array(buffer);
+      if (prefs.geniex) return toWav(buffer);
+      if (!prefs.video_wav) return new Uint8Array(buffer);
+      // A video this webview cannot decode still goes to Rust, which cuts out
+      // the sound as M4A. Several cloud providers take that too.
+      return toWav(buffer, MAX_VIDEO_BYTES).catch(function () { return new Uint8Array(buffer); });
     }).then(function (bytes) {
       if (!bytes || !current()) return null;
       if (!bytes.length) throw new Error("bad_audio");
@@ -1254,6 +1276,7 @@
   root.__whatrustVoiceRetry = function (id) {
     syncVoiceScope();
     id = resolveVoiceId(id);
+    if (!(known[id] && known[id].media === "video" ? prefs.video : prefs.enabled)) return;
     delete retryToken[id];
     delete retryCount[id];
     var view = known[id];
@@ -1298,6 +1321,9 @@
     var failed = { id: id, status: "error", notice: notice };
     if (media) failed.media = media;
     known[id] = failed;
+    recheckAt[id] = Date.now() + RECHECK_MS;
+    // Rust rejects with a plain string.
+    if (typeof error !== "string") pageFailures[id] = (pageFailures[id] || 0) + 1;
     // Only our own short codes are logged; other errors may quote the page.
     crumb((media === "video" ? "video: fail " : "voice: fail ") + (/^[a-z_]{1,40}$/.test(notice) ? notice : "other"));
     paint(id);
@@ -1320,6 +1346,11 @@
         function waitForTranscript() {
           if (!sameVoiceScope(scope)) { reject(new Error("account_unavailable")); return; }
           var view = known[id];
+          if (view && view.status === "offer" && view.media !== "video") {
+            // The user asked for this note, so an older one may be sent too.
+            root.__whatrustVoiceRetry(id);
+            view = known[id];
+          }
           if (view && (view.status === "error" || view.skip)) {
             reject(new Error(view.notice || "no_transcript"));
           } else if (view && view.status === "ready") {
@@ -1351,10 +1382,18 @@
       queue.forget(id);
     }
     var started = Date.now();
+    var asked = false;
     var request = new Promise(function (resolve, reject) {
       function waitForTranscript() {
         if (!sameVoiceScope(scope)) { reject(new Error("account_unavailable")); return; }
         var view = known[id];
+        // The user asked for this note, so an older one, or one whose failure
+        // was saved, is sent once.
+        if (view && !asked && view.media !== "video" && (view.status === "offer" || view.stored)) {
+          asked = true;
+          root.__whatrustVoiceRetry(id);
+          view = known[id];
+        }
         if (view && (view.status === "error" || view.skip)) {
           reject(new Error(view.notice || "no_transcript"));
           return;
@@ -1429,6 +1468,12 @@
       watchLoading(id);
       return;
     }
+    if (looked.status === "error") {
+      looked.media = "video";
+      known[id] = looked;
+      paint(id);
+      return;
+    }
     if (looked.status === "missing") {
       known[id] = { id: id, status: "offer", media: "video", bytes: bytes || 0 };
       paint(id);
@@ -1484,8 +1529,24 @@
         watchLoading(id);
         return;
       }
+      if (looked.status === "error") {
+        // The last attempt failed. Only Try again sends it.
+        times[id] = at;
+        looked.stored = true;
+        known[id] = looked;
+        recheckAt[id] = Date.now() + RECHECK_MS;
+        paint(id);
+        return;
+      }
       if (looked.status === "missing") {
         times[id] = at;
+        // Turning on a cloud service must not upload the voice notes that
+        // were already there. WhatsApp's time is in whole seconds.
+        if (prefs.cloud_since && at < Math.floor(prefs.cloud_since / 1000) * 1000) {
+          known[id] = { id: id, status: "offer" };
+          paint(id);
+          return;
+        }
         // A previous attempt can still be marked done: the row was missing
         // after a crash, or another caller owned it and then dropped it.
         known[id] = { id: id, status: "loading" };
@@ -1497,6 +1558,23 @@
     }).then(function () {
       if (checking[id] === check) delete checking[id];
     });
+  }
+
+  // Local transcription tries a failed note again by itself. Rust says when: not
+  // while the app is closed, and not after the note itself has failed twice.
+  function recheckFailed(id) {
+    var view = known[id];
+    if (!prefs.enabled || prefs.cloud_since || !view || view.status !== "error" || view.media === "video") return;
+    if (checking[id] || recheckAt[id] > Date.now() || pageFailures[id] >= 2) return;
+    recheckAt[id] = Date.now() + RECHECK_MS;
+    var work = mediaWork(false);
+    invoke("voice_lookup", { id: id }).then(function (looked) {
+      if (!mediaWorkCurrent(work, false) || known[id] !== view || !looked) return;
+      if (looked.status === "error" || looked.status === "disabled") return;
+      delete known[id];
+      delete retryAt[id];
+      consider(id);
+    }).catch(function () {});
   }
 
   function considerVideo(id) {
@@ -1574,6 +1652,8 @@
       if (!(retryAt[id] > now)) delete retryAt[id];
     });
     capIdMap(retryAt, null, MARKER_CAP);
+    capIdMap(recheckAt, null, MARKER_CAP);
+    capIdMap(pageFailures, null, MARKER_CAP);
   }
 
   function scan() {
@@ -1590,6 +1670,7 @@
         setAnchor(id, rows[i]);
         noteChat(id);
         consider(id);
+        recheckFailed(id);
       }
     }
     var controls = prefs.enabled ? main.querySelectorAll("button,[role='button']") : [];
@@ -1603,6 +1684,7 @@
       setAnchor(voiceId, voiceRow);
       noteChat(voiceId);
       consider(voiceId);
+      recheckFailed(voiceId);
     }
     if (prefs.video) {
       for (var v = 0; v < rows.length; v++) {
@@ -1797,13 +1879,29 @@
         && !!next.replace_original !== !!prefs.replace_original
         && !!next.enabled === prefs.enabled && !!next.video === prefs.video
         && !!next.translate === prefs.translate && (next.translation_key || "") === (prefs.translation_key || "")
-        && !!next.geniex === !!prefs.geniex && (next.target || "English") === prefs.target) {
+        && (next.cloud_since || 0) === (prefs.cloud_since || 0)
+        && !!next.geniex === !!prefs.geniex && !!next.video_wav === !!prefs.video_wav && (next.target || "English") === prefs.target) {
       prefs.replace_original = !!next.replace_original;
       return;
     }
     prefsReady = true;
     released.length = 0;
     if (next && typeof next === "object") {
+      if ((next.cloud_since || 0) !== (prefs.cloud_since || 0)) {
+        // Work that was waiting for the previous service is looked at again.
+        voiceEpoch++;
+        videoEpoch++;
+        Object.keys(retryToken).forEach(function (id) {
+          if (known[id] && known[id].status === "loading") delete known[id];
+        });
+        retryToken = Object.create(null);
+        retryCount = Object.create(null);
+        recheckAt = Object.create(null);
+        pageFailures = Object.create(null);
+        Object.keys(known).forEach(function (id) {
+          if (known[id] && known[id].status === "offer" && known[id].media !== "video") delete known[id];
+        });
+      }
       if (!!next.enabled !== prefs.enabled || !!next.geniex !== !!prefs.geniex) voiceEpoch++;
       if (!!next.video !== prefs.video || !!next.geniex !== !!prefs.geniex) videoEpoch++;
       prefs = {
@@ -1813,6 +1911,8 @@
         replace_original: !!next.replace_original,
         translation_key: next.translation_key || "",
         geniex: !!next.geniex,
+        video_wav: !!next.video_wav,
+        cloud_since: Number(next.cloud_since) || 0,
         target: next.target || "English",
       };
     }
@@ -1850,6 +1950,12 @@
   root.setInterval(function () {
     try { if (chatApiReady(root.WPP)) sweepLifetimes(); } catch (_) {}
   }, 10000);
+  // The local app can be opened while the chat on screen stays as it is.
+  root.setInterval(function () {
+    if (armed && prefs.enabled && !prefs.cloud_since && Object.keys(known).some(function (id) {
+      return known[id] && known[id].status === "error";
+    })) schedule();
+  }, 30000);
   var prefsAttempt = 0;
   function loadPrefs() {
     if (prefsReady) return;

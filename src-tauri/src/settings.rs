@@ -85,6 +85,17 @@ pub struct Settings {
     /// Transcribe WhatsApp videos with the local FluidVoice API.
     /// Off until the user turns it on, including settings saved by an older build.
     pub video_transcribe: bool,
+    /// Where audio is transcribed: `local`, or a provider in [`crate::cloud_asr`].
+    /// Local until the user picks a provider, since a provider receives the audio.
+    pub transcribe_backend: String,
+    /// When voice notes started going to a provider, or 0. Set on save, never by
+    /// the form. Older voice notes are sent only when the user asks.
+    pub transcribe_cloud_since_ms: u64,
+    pub transcribe_model_openrouter: String,
+    pub transcribe_model_openai: String,
+    pub transcribe_model_gemini: String,
+    /// Empty picks the lowest-cost model the program offers that takes audio.
+    pub transcribe_model_antigravity: String,
     /// FluidVoice local API port. `47733` is FluidVoice's own default.
     pub fluidvoice_port: u16,
     /// Retained for compatibility with older settings; automatic transcript translation is retired.
@@ -213,8 +224,12 @@ pub struct Settings {
 }
 
 pub const FLUIDVOICE_PORT_DEFAULT: u16 = 47_733;
-pub const DEFAULT_MODEL_OPENROUTER: &str = "google/gemini-2.5-flash";
-pub const DEFAULT_MODEL_GEMINI: &str = "gemini-2.5-flash";
+pub const DEFAULT_MODEL_OPENROUTER: &str = "google/gemini-3.5-flash-lite";
+pub const DEFAULT_MODEL_GEMINI: &str = "gemini-3.5-flash-lite";
+/// The defaults before those. OpenRouter has no provider for it any more, and
+/// Google closed it to new users. Settings files hold it as if it were chosen.
+const RETIRED_MODEL_OPENROUTER: &str = "google/gemini-2.5-flash";
+const RETIRED_MODEL_GEMINI: &str = "gemini-2.5-flash";
 pub const DEFAULT_MODEL_ANTHROPIC: &str = "claude-haiku-4-5";
 
 impl Default for Settings {
@@ -252,6 +267,12 @@ impl Default for Settings {
             language: crate::i18n::EN.to_string(),
             voice_transcribe: true,
             video_transcribe: false,
+            transcribe_backend: crate::cloud_asr::LOCAL.into(),
+            transcribe_cloud_since_ms: 0,
+            transcribe_model_openrouter: crate::cloud_asr::DEFAULT_OPENROUTER.into(),
+            transcribe_model_openai: crate::cloud_asr::DEFAULT_OPENAI.into(),
+            transcribe_model_gemini: crate::cloud_asr::DEFAULT_GEMINI.into(),
+            transcribe_model_antigravity: String::new(),
             fluidvoice_port: FLUIDVOICE_PORT_DEFAULT,
             translate_enabled: false,
             translate_replace_original: false,
@@ -781,6 +802,29 @@ impl Settings {
         }
     }
 
+    fn replace_retired_models(&mut self) {
+        let openrouter = [
+            Some(&mut self.ai_model_openrouter),
+            self.summary_model_openrouter.as_mut(),
+            self.standin_model_openrouter.as_mut(),
+        ];
+        for model in openrouter.into_iter().flatten() {
+            if model.trim() == RETIRED_MODEL_OPENROUTER {
+                *model = DEFAULT_MODEL_OPENROUTER.into();
+            }
+        }
+        let gemini = [
+            Some(&mut self.ai_model_gemini),
+            self.summary_model_gemini.as_mut(),
+            self.standin_model_gemini.as_mut(),
+        ];
+        for model in gemini.into_iter().flatten() {
+            if model.trim() == RETIRED_MODEL_GEMINI {
+                *model = DEFAULT_MODEL_GEMINI.into();
+            }
+        }
+    }
+
     pub fn translation_model(&self) -> &str {
         match self.ai_cli_backend.as_str() {
             "claude_cli" => &self.ai_model_claude_cli,
@@ -796,6 +840,16 @@ impl Settings {
             "codex_cli" => &self.summary_model_codex_cli,
             "antigravity_cli" => &self.summary_model_antigravity_cli,
             _ => self.summary_model(),
+        }
+    }
+
+    /// Model used by the selected cloud transcription provider.
+    pub fn transcribe_model(&self) -> &str {
+        match self.transcribe_backend.as_str() {
+            crate::cloud_asr::OPENAI => &self.transcribe_model_openai,
+            crate::cloud_asr::GEMINI => &self.transcribe_model_gemini,
+            crate::cloud_asr::ANTIGRAVITY => &self.transcribe_model_antigravity,
+            _ => &self.transcribe_model_openrouter,
         }
     }
 
@@ -880,6 +934,20 @@ impl Settings {
         }
         self.language = crate::i18n::sanitize_code(&self.language);
         self.fluidvoice_port = sanitize_port(self.fluidvoice_port);
+        self.transcribe_backend = crate::cloud_asr::sanitize_backend(&self.transcribe_backend);
+        self.transcribe_model_openrouter = sanitize_model(
+            &self.transcribe_model_openrouter,
+            crate::cloud_asr::DEFAULT_OPENROUTER,
+        );
+        self.transcribe_model_openai = sanitize_model(
+            &self.transcribe_model_openai,
+            crate::cloud_asr::DEFAULT_OPENAI,
+        );
+        self.transcribe_model_gemini = sanitize_model(
+            &self.transcribe_model_gemini,
+            crate::cloud_asr::DEFAULT_GEMINI,
+        );
+        self.transcribe_model_antigravity = sanitize_model(&self.transcribe_model_antigravity, "");
         self.translate_target_lang = sanitize_label(&self.translate_target_lang, "English");
         self.ai_provider = sanitize_provider(&self.ai_provider);
         if !cli_backends_allowed()
@@ -890,6 +958,7 @@ impl Settings {
         {
             self.ai_cli_backend.clear();
         }
+        self.replace_retired_models();
         self.ai_model_openrouter =
             sanitize_model(&self.ai_model_openrouter, DEFAULT_MODEL_OPENROUTER);
         self.ai_model_gemini = sanitize_model(&self.ai_model_gemini, DEFAULT_MODEL_GEMINI);
@@ -1182,11 +1251,28 @@ pub fn preserve_chat_summary_consent(incoming: &mut Settings, stored: &Settings)
         .clone_from(&stored.chat_summary_consent_provider);
 }
 
+/// Keep the time voice notes started going to a provider, or record it when this
+/// save starts that. Changing from one provider to another keeps the time.
+fn stamp_cloud_start(incoming: &mut Settings, stored: &Settings) {
+    let sends =
+        |s: &Settings| s.voice_transcribe && s.transcribe_backend != crate::cloud_asr::LOCAL;
+    incoming.transcribe_cloud_since_ms = if !sends(incoming) {
+        0
+    } else if sends(stored) && stored.transcribe_cloud_since_ms > 0 {
+        stored.transcribe_cloud_since_ms
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |since| since.as_millis() as u64)
+    };
+}
+
 fn save_preserving_consent(path: &std::path::Path, incoming: &Settings) -> std::io::Result<()> {
     let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
     let stored = read_for_update(path)?;
     let mut updated = incoming.clone();
     preserve_chat_summary_consent(&mut updated, &stored);
+    stamp_cloud_start(&mut updated, &stored);
     crate::jsonfile::save(path, &updated)
 }
 
@@ -1211,6 +1297,7 @@ pub(crate) fn restore_transaction_at<R>(
     let mut save = |incoming: &Settings| {
         let mut updated = incoming.clone();
         preserve_chat_summary_consent(&mut updated, &current);
+        stamp_cloud_start(&mut updated, &current);
         crate::jsonfile::save(path, &updated).map_err(|error| error.to_string())?;
         cancel_media = !updated.pause_external_media;
         Ok(())
@@ -1245,6 +1332,7 @@ fn save_form_at(
     let _guard = SETTINGS_WRITE.lock().unwrap_or_else(|err| err.into_inner());
     let stored = read_for_update(path)?;
     preserve_chat_summary_consent(incoming, &stored);
+    stamp_cloud_start(incoming, &stored);
     // The icon is controlled by its picker/reset commands, never by the form.
     incoming.custom_icon = stored.custom_icon;
     if let Some(accounts) = incoming.mention_accounts.as_mut() {
@@ -1566,6 +1654,7 @@ mod tests {
         assert!(!settings.auto_update_check);
         assert!(!settings.auto_update_install);
     }
+    use super::stamp_cloud_start;
     use super::{
         legacy_mention_prefs, mention_alert_plan, resolved_sound_file, sanitize_zoom, step_zoom,
         MentionAccountPrefs, MentionAlertPlan, MentionMatch, Settings, ZoomAction,
@@ -2329,18 +2418,81 @@ mod tests {
     }
 
     #[test]
+    fn cloud_transcription_is_off_until_chosen() {
+        let old: Settings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.transcribe_backend, "local");
+        let s: Settings = serde_json::from_str(
+            r#"{"transcribe_backend":"openrouter","transcribe_model_openrouter":" cohere/transcribe-2 "}"#,
+        )
+        .unwrap();
+        let s = s.sanitized();
+        assert_eq!(s.transcribe_backend, "openrouter");
+        assert_eq!(s.transcribe_model(), "cohere/transcribe-2");
+        let s: Settings = serde_json::from_str(r#"{"transcribe_backend":"nope"}"#).unwrap();
+        assert_eq!(s.sanitized().transcribe_backend, "local");
+    }
+
+    #[test]
+    fn the_start_of_cloud_transcription_is_recorded_once() {
+        let mut local = Settings::default();
+        stamp_cloud_start(&mut local, &Settings::default());
+        assert_eq!(local.transcribe_cloud_since_ms, 0);
+        let mut cloud = Settings {
+            transcribe_backend: "openrouter".into(),
+            ..Settings::default()
+        };
+        stamp_cloud_start(&mut cloud, &local);
+        assert!(cloud.transcribe_cloud_since_ms > 1_600_000_000_000);
+        cloud.transcribe_cloud_since_ms = 5;
+        // The form cannot move it, and another provider keeps it.
+        let mut other = Settings {
+            transcribe_backend: "gemini".into(),
+            transcribe_cloud_since_ms: 1,
+            ..Settings::default()
+        };
+        stamp_cloud_start(&mut other, &cloud);
+        assert_eq!(other.transcribe_cloud_since_ms, 5);
+        // Voice notes that came while transcription was off are older ones too.
+        let mut off = Settings {
+            voice_transcribe: false,
+            ..other.clone()
+        };
+        stamp_cloud_start(&mut off, &other);
+        assert_eq!(off.transcribe_cloud_since_ms, 0);
+        stamp_cloud_start(&mut other, &off);
+        assert!(other.transcribe_cloud_since_ms > 5);
+    }
+
+    #[test]
+    fn a_saved_default_that_was_retired_is_replaced() {
+        let s: Settings = serde_json::from_str(
+            r#"{"ai_provider":"openrouter","ai_model_openrouter":"google/gemini-2.5-flash","summary_model_openrouter":"google/gemini-2.5-flash","standin_model_openrouter":"openai/gpt-6-luna","ai_model_gemini":"gemini-2.5-flash","standin_model_gemini":"gemini-2.5-flash"}"#,
+        )
+        .unwrap();
+        let s = s.sanitized();
+        assert_eq!(s.ai_model(), DEFAULT_MODEL_OPENROUTER);
+        assert_eq!(s.summary_model(), DEFAULT_MODEL_OPENROUTER);
+        assert_eq!(s.standin_model(), "openai/gpt-6-luna");
+        assert_eq!(s.ai_model_gemini, super::DEFAULT_MODEL_GEMINI);
+        assert_eq!(
+            s.standin_model_gemini.as_deref(),
+            Some(super::DEFAULT_MODEL_GEMINI)
+        );
+    }
+
+    #[test]
     fn voice_settings_are_repaired() {
         let s: Settings = serde_json::from_str(
-            r#"{"fluidvoice_port":0,"ai_provider":"nope","ai_model_gemini":"  gemini-2.5-flash  ","translate_target_lang":"português"}"#,
+            r#"{"fluidvoice_port":0,"ai_provider":"nope","ai_model_gemini":"  gemini-3.8-flash  ","translate_target_lang":"português"}"#,
         )
         .unwrap();
         let s = s.sanitized();
         assert_eq!(s.fluidvoice_port, FLUIDVOICE_PORT_DEFAULT);
         assert_eq!(s.ai_provider, "openrouter");
-        assert_eq!(s.ai_model_gemini, "gemini-2.5-flash");
+        assert_eq!(s.ai_model_gemini, "gemini-3.8-flash");
         assert_eq!(s.translate_target_lang, "português");
         assert_eq!(s.ai_model(), DEFAULT_MODEL_OPENROUTER);
-        assert_eq!(s.summary_model_gemini.as_deref(), Some("gemini-2.5-flash"));
+        assert_eq!(s.summary_model_gemini.as_deref(), Some("gemini-3.8-flash"));
         assert_eq!(s.summary_model(), DEFAULT_MODEL_OPENROUTER);
     }
 

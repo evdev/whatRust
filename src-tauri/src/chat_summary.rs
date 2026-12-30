@@ -294,7 +294,10 @@ fn context_limit(model: &str) -> Option<usize> {
         "gpt-6-luna" => 1_050_000,
         "claude-haiku-4-5" | "claude-haiku-4-5-20251001" => 200_000,
         "claude-haiku-5-5" | "claude-sonnet-5-5" | "claude-opus-5-5" => 1_000_000,
-        "gemini-3.8-flash" | "gemini-2.5-flash" | "gemini-2.5-flash-lite" => 1_000_000,
+        "gemini-3.8-flash"
+        | "gemini-3.5-flash-lite"
+        | "gemini-2.5-flash"
+        | "gemini-2.5-flash-lite" => 1_000_000,
         _ => return None,
     })
 }
