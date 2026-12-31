@@ -139,7 +139,9 @@ jobs:
 
       - name: device.js tests — source-device icon
         if: matrix.js
-        run: node src-tauri/resources/device.test.mjs
+        run: |
+          node src-tauri/resources/device.test.mjs
+          node src-tauri/resources/device-spacing.browser.test.mjs
 
       - name: message actions tests
         if: matrix.js

@@ -145,7 +145,14 @@
     for (var i = nodes.length - 1; i >= 0; i--) {
       var el = nodes[i];
       if (layer && (el === layer || (layer.contains && layer.contains(el)))) continue;
-      if (classText(el).indexOf(" selectable-text ") !== -1) return el;
+      if (classText(el).indexOf(" selectable-text ") === -1) continue;
+      // A mention inside the message is marked selectable-text too. The body
+      // is the outermost one, or the words after the mention are missed.
+      for (var up = el.parentElement; up && up !== row; up = up.parentElement) {
+        if (layer && up.contains && up.contains(layer)) break;
+        if (classText(up).indexOf(" selectable-text ") !== -1) el = up;
+      }
+      return el;
     }
     // Deleted messages sometimes keep the words next to the time with no
     // selectable-text class. The row beside the corner time is that line.
@@ -154,6 +161,14 @@
       if (prev && !attr(prev, "data-wr-device") && !attr(prev, "data-wr-device-spacer")) return prev;
     }
     return null;
+  }
+
+  function hasOwnWords(el) {
+    var nodes = el.childNodes || [];
+    for (var i = 0; i < nodes.length; i++) {
+      if (nodes[i].nodeType === 3 && String(nodes[i].textContent || "").trim()) return true;
+    }
+    return false;
   }
 
   // A spacer on an outer wrapper sits under a flex or block row and does not
@@ -171,7 +186,10 @@
         count++;
         only = child;
       }
-      if (count !== 1) break;
+      // Words beside a single mention, link or emoji belong to this same line.
+      if (count !== 1 || hasOwnWords(node)) break;
+      // Inline emoji are pictures, which cannot hold the spacer.
+      if (/^(?:img|svg)$/i.test(only.tagName || "")) break;
       node = only;
     }
     return node;
@@ -188,49 +206,59 @@
     }
   }
 
-  function lastTextRect(host) {
+  // Every piece of the last line. A bold mention or an emoji can reach lower
+  // than the plain words after it, so the lowest piece alone is not enough.
+  function lastLineRects(host) {
     var doc = root.document;
-    if (!host || !doc || typeof doc.createRange !== "function") return null;
+    if (!host || !doc || typeof doc.createRange !== "function") return [];
     var range;
-    try { range = doc.createRange(); } catch (e) { return null; }
-    var best = null;
-    function consider(node) {
-      if (!node || node.nodeType !== 3 || !String(node.textContent || "").trim()) return;
-      try {
-        range.selectNodeContents(node);
-        var rects = range.getClientRects ? range.getClientRects() : [];
-        for (var i = 0; i < rects.length; i++) {
-          var r = rects[i];
-          if (!r || r.width < 1 || r.height < 1) continue;
-          if (!best || r.bottom > best.bottom + 0.5 || (Math.abs(r.bottom - best.bottom) <= 0.5 && r.right > best.right)) best = r;
-        }
-      } catch (e) {}
+    try { range = doc.createRange(); } catch (e) { return []; }
+    var rects = [];
+    var lowest = null;
+    function add(r) {
+      if (!r || r.width < 1 || r.height < 1) return;
+      rects.push(r);
+      if (!lowest || r.bottom > lowest.bottom) lowest = r;
     }
     function walk(el) {
       var nodes = el.childNodes || [];
       for (var i = 0; i < nodes.length; i++) {
         var n = nodes[i];
-        if (n.nodeType === 3) consider(n);
-        else if (n.nodeType === 1 && !attr(n, "data-wr-device") && !attr(n, "data-wr-device-spacer")) walk(n);
+        if (n.nodeType === 3) {
+          if (!String(n.textContent || "").trim()) continue;
+          try {
+            range.selectNodeContents(n);
+            var found = range.getClientRects ? range.getClientRects() : [];
+            for (var j = 0; j < found.length; j++) add(found[j]);
+          } catch (e) {}
+        } else if (n.nodeType === 1 && !attr(n, "data-wr-device") && !attr(n, "data-wr-device-spacer")) {
+          if (/^img$/i.test(n.tagName || "")) add(rectOf(n));
+          else walk(n);
+        }
       }
     }
     walk(host);
     try { if (range.detach) range.detach(); } catch (e) {}
-    return best;
+    if (!lowest) return [];
+    var middle = (lowest.top + lowest.bottom) / 2;
+    return rects.filter(function (r) { return r.bottom > middle; });
   }
 
   // Check the whole clock, including a little breathing room around it.
   function clockClearance(icon, clock, host) {
-    var text = lastTextRect(host);
+    var line = lastLineRects(host);
     var boxes = [rectOf(clock), rectOf(icon)];
-    if (!text || (!boxes[0] && !boxes[1])) return null;
+    if (!line.length || (!boxes[0] && !boxes[1])) return null;
     var clearance = 0;
     for (var i = 0; i < boxes.length; i++) {
       var box = boxes[i];
       if (!box) continue;
-      var y = Math.min(box.bottom, text.bottom) - Math.max(box.top, text.top);
-      if (y > 0.5 && text.right > box.left - 4 && text.left < box.right + 4) {
-        clearance = Math.max(clearance, Math.ceil(text.right - box.left + 4));
+      for (var j = 0; j < line.length; j++) {
+        var text = line[j];
+        var y = Math.min(box.bottom, text.bottom) - Math.max(box.top, text.top);
+        if (y > 0.5 && text.right > box.left - BREATHING && text.left < box.right + BREATHING) {
+          clearance = Math.max(clearance, Math.ceil(text.right - box.left + BREATHING));
+        }
       }
     }
     return clearance;
@@ -270,6 +298,8 @@
 
   var paintedStyles = new WeakMap();
   var iconOwners = new WeakMap();
+  var spacerSizes = new WeakMap();
+  var BREATHING = 8; // px between the last word and the icon
   var clockStyles = { display: "inline-flex", alignItems: "center", columnGap: "3px", whiteSpace: "nowrap", width: "max-content", maxWidth: "none", overflow: "visible" };
 
   function restoreLayer(state) {
@@ -347,6 +377,9 @@
       return;
     }
     var spacer = directChild(host, "data-wr-device-spacer");
+    var measured = spacer ? spacerSizes.get(spacer) : null;
+    var settled = !!measured && measured.clearance === width;
+    if (settled) width = measured.width;
     if (!spacer) {
       spacer = root.document.createElement("span");
       spacer.setAttribute("data-wr-device-spacer", "1");
@@ -360,6 +393,22 @@
     for (var k = 0; k < all.length; k++) {
       if (all[k] !== spacer && all[k].parentNode) all[k].parentNode.removeChild(all[k]);
     }
+    if (clearance === null || settled) return;
+    // A bubble kept wide by the sender's name has slack after the words. The
+    // spacer uses that up before it moves the time, so add what is still short.
+    var total = width;
+    for (var pass = 0; pass < 3; pass++) {
+      var left = clockClearance(icon, clock, host);
+      if (!left) break;
+      // The icon and its gap are 16px, needed whatever the slack.
+      total = Math.max(total + left, 16 + BREATHING);
+      spacer.style.width = total + "px";
+    }
+    if (pass === 3 && clockClearance(icon, clock, host)) {
+      total = width;
+      spacer.style.width = total + "px";
+    }
+    spacerSizes.set(spacer, { clearance: clearance, width: total });
   }
 
   function clockSpan(row) {
