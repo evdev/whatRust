@@ -256,8 +256,8 @@
       for (var j = 0; j < line.length; j++) {
         var text = line[j];
         var y = Math.min(box.bottom, text.bottom) - Math.max(box.top, text.top);
-        if (y > 0.5 && text.right > box.left - 4 && text.left < box.right + 4) {
-          clearance = Math.max(clearance, Math.ceil(text.right - box.left + 4));
+        if (y > 0.5 && text.right > box.left - BREATHING && text.left < box.right + BREATHING) {
+          clearance = Math.max(clearance, Math.ceil(text.right - box.left + BREATHING));
         }
       }
     }
@@ -299,6 +299,7 @@
   var paintedStyles = new WeakMap();
   var iconOwners = new WeakMap();
   var spacerSizes = new WeakMap();
+  var BREATHING = 8; // px between the last word and the icon
   var clockStyles = { display: "inline-flex", alignItems: "center", columnGap: "3px", whiteSpace: "nowrap", width: "max-content", maxWidth: "none", overflow: "visible" };
 
   function restoreLayer(state) {
@@ -399,8 +400,8 @@
     for (var pass = 0; pass < 3; pass++) {
       var left = clockClearance(icon, clock, host);
       if (!left) break;
-      // The icon, its gap and the breathing room are 20px, whatever the slack.
-      total = Math.max(total + left, 20);
+      // The icon and its gap are 16px, needed whatever the slack.
+      total = Math.max(total + left, 16 + BREATHING);
       spacer.style.width = total + "px";
     }
     if (pass === 3 && clockClearance(icon, clock, host)) {

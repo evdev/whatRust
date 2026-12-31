@@ -60,7 +60,7 @@ if (!browser) {
           const boxes=[...words.querySelectorAll('img')].map(e=>e.getBoundingClientRect());
           const walker=document.createTreeWalker(words,NodeFilter.SHOW_TEXT);
           while(walker.nextNode()){range.selectNodeContents(walker.currentNode);boxes.push(...range.getClientRects())}
-          for(const b of boxes) if(b.width>1 && b.bottom>at.top+1 && b.top<at.bottom-1 && b.right>at.left-3) {errors.push(id+' touches the icon '+when+' by '+(b.right-at.left).toFixed(1));break}
+          for(const b of boxes) if(b.width>1 && b.bottom>at.top+1 && b.top<at.bottom-1 && b.right>at.left-7) {errors.push(id+' is too close to the icon '+when+' by '+(b.right-at.left).toFixed(1));break}
           if(row.offsetHeight!==height) errors.push(id+' became taller '+when);
         };
         check('at first');

@@ -305,7 +305,7 @@ api.paint(tight.message);
 api.paint(tight.message);
 const tightSpacers = tight.message.querySelectorAll("[data-wr-device-spacer]");
 assert(tightSpacers.length === 1 && tightSpacers[0].parentNode === tightBody, "an overlapping last line keeps a single gap");
-assert(tightSpacers[0].style.display === "inline-block" && tightSpacers[0].style.width === "14px", "the gap reserves only the missing horizontal clearance");
+assert(tightSpacers[0].style.display === "inline-block" && tightSpacers[0].style.width === "18px", "the gap reserves only the missing horizontal clearance");
 
 const digits = row(web, "10:40 AM");
 const digitsBody = digits.message.querySelector("span");
@@ -314,7 +314,7 @@ positions.set(digits.clock, "absolute");
 digits.clock.rect = { left: 70, right: 140, top: 0, bottom: 14, width: 70, height: 14 };
 digitsBody._nodes = [{ nodeType: 3, textContent: "long text", rect: { left: 100, right: 130, top: 0, bottom: 14, width: 30, height: 14 } }];
 api.paint(digits.message);
-assert(digits.message.querySelector("[data-wr-device-spacer]").style.width === "64px", "clearance covers text overlapping the timestamp, not just the icon");
+assert(digits.message.querySelector("[data-wr-device-spacer]").style.width === "68px", "clearance covers text overlapping the timestamp, not just the icon");
 
 const floated = row(web, "10:40 AM");
 globalThis.getComputedStyle = (el) => ({ position: positions.get(el) || "static", color: "", float: el === floated.clock ? "right" : "none", cssFloat: el === floated.clock ? "right" : "none" });
